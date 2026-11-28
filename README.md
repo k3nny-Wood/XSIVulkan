@@ -98,6 +98,9 @@ ground shadow.
   other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
 - Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
 
+**Hotkey:** bind the command `XsiVkSetView` in Softimage's keyboard mapping; it puts the view under the mouse in the
+XsiVulkan mode.
+
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
 `Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes.
 `Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.

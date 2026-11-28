@@ -4,6 +4,7 @@
 //                 depth into XSI's frame, then XSI's own wireframe for selected and non-mesh objects
 #include <windows.h>
 #include <xsi_application.h>
+#include <xsi_command.h>
 #include <xsi_context.h>
 #include <xsi_decl.h>
 #include <xsi_graphicsequencer.h>
@@ -110,6 +111,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterEvent(L"XsiVkSceneOpened", XSI::siOnEndSceneOpen);
     reg.RegisterEvent(L"XsiVkNewScene", XSI::siOnEndNewScene);
     reg.RegisterCommand(L"XsiVkRefresh", L"XsiVkRefresh");
+    reg.RegisterCommand(L"XsiVkSetView", L"XsiVkSetView");
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
     reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
@@ -223,6 +225,48 @@ PLUGIN_EXPORT XSI::CStatus XsiVkNewScene_OnEvent(XSI::CRef&) { MirrorReset(); re
 
 PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Execute(XSI::CRef&) { g_failed = false; MirrorReset(); return XSI::CStatus::OK; }
+
+// For a hotkey: puts the view under the mouse in the XsiVulkan mode. The script sets what Softimage's own SetDisplayMode
+// procedure sets (that one cannot be called from a plug-in): the mode's name on the view's camera, and its display
+// levels (10 = a realtime shader pass).
+const wchar_t* const kSetViewScript = LR"vbs(
+Set vkViews = Application.Desktop.ActiveLayout.Views("vm")
+vkLetter = vkViews.GetAttributeValue("viewportundermouse")
+If vkLetter = "" Then vkLetter = vkViews.GetAttributeValue("focusedviewport")
+vkCamera = vkViews.GetAttributeValue("activecamera:" & vkLetter)
+If Application.Dictionary.GetObject(vkCamera & ".camdisp", False) Is Nothing Then vkCamera = "Views.View" & vkLetter & "." & vkCamera & "Camera"
+vkDisplay = vkCamera & ".camdisp."
+Application.SetValue vkDisplay & "viewportmodename", "XsiVulkan"
+Application.SetValue vkDisplay & "wrfrmdpthcueenab", 0
+vkFast = Application.GetValue(vkDisplay & "fastmanip")
+For Each vkItem In Array("statunselnear", "statunselfar", "statsel")
+    Application.SetValue vkDisplay & vkItem, 10
+Next
+For Each vkItem In Array("intunselnear", "intunselfar", "playbackunselnear", "playbackunselfar", "playbacksel", "intsel")
+    If vkFast Then Application.SetValue vkDisplay & vkItem, 0 Else Application.SetValue vkDisplay & vkItem, 10
+Next
+For Each vkItem In Array("statunselnear_res", "statunselfar_res", "statsel_res", "intsel_res")
+    Application.SetValue vkDisplay & vkItem, 0
+Next
+For Each vkItem In Array("intunselnear_res", "intunselfar_res", "playbackunselnear_res", "playbackunselfar_res", "playbacksel_res")
+    If vkFast Then Application.SetValue vkDisplay & vkItem, 1 Else Application.SetValue vkDisplay & vkItem, 0
+Next
+)vbs";
+
+PLUGIN_EXPORT XSI::CStatus XsiVkSetView_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Command command = context.GetSource();
+    command.PutDescription(L"Put the view under the mouse in the XsiVulkan display mode");
+    command.PutTooltip(L"Vulkan viewport");
+    command.SetFlag(XSI::siSupportsKeyAssignment, true);
+    command.SetFlag(XSI::siCannotBeUsedInBatch, true);
+    return XSI::CStatus::OK;
+}
+PLUGIN_EXPORT XSI::CStatus XsiVkSetView_Execute(XSI::CRef&) {
+    const XSI::CStatus st = XSI::Application().ExecuteScriptCode(kSetViewScript, L"VBScript");
+    if (st != XSI::CStatus::OK) Log("XsiVkSetView: the view mode could not be set");
+    return st;
+}
 
 PLUGIN_EXPORT XSI::CStatus XsiVkTrace_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkTrace_Execute(XSI::CRef&) { MirrorTraceToggle(); return XSI::CStatus::OK; }
