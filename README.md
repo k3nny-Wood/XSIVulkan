@@ -49,8 +49,15 @@ XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn 
 
 ## Mesh renderer: current limits
 
-- One grey material and a headlight: no materials, textures, scene lights or shadows yet.
+- Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
+  current image, per polygon cluster, with that material's current UVs. No specular,
+  transparency, bump (height) maps or shadows yet; no procedural textures or UV tiling settings.
 - No geometry approximation (subdivision) and no ICE instances, hair or particles.
+- Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
+  compound), as tangent-space maps with per-triangle tangents taken from the UVs; the shader's own settings are not
+  read. `Application.XsiVkFlipNormals()` turns the green channel over.
+- Up to 16 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
+  headlight when the scene has none.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
 - A frame change reads the visible meshes and updates those whose points moved; a parameter change re-reads every
   visible mesh; the object list is rebuilt only when objects are added or removed. Triangles are read again only when

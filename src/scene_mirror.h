@@ -21,5 +21,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
 // Diagnostic: while on, each redraw whose selection or mesh state differs from the one before is written to the report.
 void MirrorTraceToggle();
 
+// The scene's lights, read at every redraw so that they can be dragged.
+void MirrorLights(ViewFrame& frame);
+
 // What XSI should still draw itself, as wireframe: selected objects and everything that is not a polygon mesh.
 XSI::CRefArray MirrorOverlayObjects();

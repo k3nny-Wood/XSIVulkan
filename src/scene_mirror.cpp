@@ -1,5 +1,13 @@
 #include <windows.h>
 #include <xsi_application.h>
+#include <xsi_bitarray.h>
+#include <xsi_clusterproperty.h>
+#include <xsi_color.h>
+#include <xsi_image.h>
+#include <xsi_imageclip.h>
+#include <xsi_imageclip2.h>
+#include <xsi_material.h>
+#include <xsi_oglmaterial.h>
 #include <xsi_decl.h>
 #include <xsi_floatarray.h>
 #include <xsi_doublearray.h>
@@ -8,6 +16,9 @@
 #include <xsi_geometryaccessor.h>
 #include <xsi_kinematics.h>
 #include <xsi_kinematicstate.h>
+#include <xsi_light.h>
+#include <xsi_ogllight.h>
+#include <xsi_shader.h>
 #include <xsi_matrix4.h>
 #include <xsi_model.h>
 #include <xsi_parameter.h>
@@ -23,8 +34,10 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <cwctype>
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -32,11 +45,15 @@ using namespace XSI;
 
 namespace {
 
+struct Part { uint32_t first = 0, count = 0, material = 0; };   // the triangles of one material
+
 struct Entry {
     X3DObject object;
     Parameter visibility;   // cached: looking the property up again is slow
     long vertexCount = -1, triangleCount = -1, nodeCount = -1;
-    std::vector<uint32_t> nodeVertex;   // a renderer vertex is an XSI node (a vertex with one normal)
+    std::vector<uint32_t> nodeVertex;   // a renderer vertex is an XSI node (a polygon corner: one normal, one UV)
+    std::vector<Part> parts;
+    std::vector<int> nodeUvSet;         // which of the mesh's UV properties each node uses, by its polygon's material
     bool visible = false, uploaded = false;
     unsigned long long positionsHash = 0;   // of the points last read
 };
@@ -51,6 +68,171 @@ bool g_trace = false;
 int g_traceLines = 0, g_traceSame = 0;
 std::string g_traceLast;
 std::map<uint32_t, unsigned long long> g_traceHashes;
+
+// ---- materials: what XSI's own textured view would use (its OpenGL translation of the render tree) ----
+struct MaterialInfo {
+    float color[4] = {0.72f, 0.72f, 0.72f, 1.0f};   // a: 1 lit, 0 constant
+    uint32_t texture = 0, normalMap = 0;
+    std::wstring uvName;
+};
+std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whenever a parameter may have changed
+std::map<std::wstring, uint32_t> g_textures;        // by clip and file: loaded once (0 = could not be read)
+uint32_t g_nextTexture = 1;
+std::set<uint32_t> g_reportedMaterials;
+
+// The clip's picture as RGBA bytes, bottom row first.
+bool ReadImage(ImageClip2& clip, std::vector<uint8_t>& rgba, int& width, int& height, std::string& note) {
+    Image image = clip.GetImage();
+    if (!image.IsValid()) { note = "no image data"; return false; }
+    LONG w = image.GetResX(), h = image.GetResY();
+    const LONG largest = (std::max)(w, h);
+    if (largest > 4096) { image = clip.GetScaledDownImage((largest + 4095) / 4096); if (!image.IsValid()) { note = "could not be scaled down"; return false; } w = image.GetResX(); h = image.GetResY(); }
+    const LONG channels = image.GetNumChannels(), size = image.GetChannelSize();
+    const uint8_t* data = static_cast<const uint8_t*>(image.GetPixelArray());
+    if (w < 1 || h < 1 || !data || channels < 1 || channels > 4 || (size != 1 && size != 2 && size != 4) || double(image.GetPixelArraySize()) < double(w) * h * channels * size) {
+        note = "unsupported pixel layout (" + std::to_string(w) + "x" + std::to_string(h) + ", " + std::to_string(channels) + " channels of " + std::to_string(size) + " bytes)";
+        return false;
+    }
+    // the order of the channels and rows in the raw array is found by comparing with single pixels read through the SDK
+    bool swapped = false, topDown = false;
+    if (size == 1 && channels >= 3) {
+        int score[4] = {0, 0, 0, 0}, samples = 0;
+        for (int i = 0; i < 64; ++i) {
+            const LONG x = LONG((i * 7919L + 13) % w), y = LONG((i * 6151L + 5) % h);
+            unsigned char r = 0, g = 0, b = 0, a = 0;
+            if (image.GetPixelValue(float(x), float(y), r, g, b, a) != CStatus::OK) continue;
+            ++samples;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t* px = data + (size_t((k & 2) ? h - 1 - y : y) * w + x) * channels;
+                const uint8_t pr = px[(k & 1) ? 2 : 0], pb = px[(k & 1) ? 0 : 2];
+                if (abs(int(pr) - r) <= 1 && abs(int(px[1]) - g) <= 1 && abs(int(pb) - b) <= 1) ++score[k];
+            }
+        }
+        int best = 0;
+        for (int k = 1; k < 4; ++k) if (score[k] > score[best]) best = k;
+        swapped = (best & 1) != 0; topDown = (best & 2) != 0;
+        note = std::string(swapped ? "BGR" : "RGB") + (topDown ? " top-down" : " bottom-up") + ", " + std::to_string(score[best]) + " of " + std::to_string(samples) + " samples match";
+    } else note = std::to_string(size) + " bytes per channel, assumed RGB bottom-up";
+    width = int(w); height = int(h);
+    rgba.assign(size_t(w) * h * 4, 255);
+    for (LONG y = 0; y < h; ++y) {
+        const uint8_t* row = data + size_t(topDown ? h - 1 - y : y) * w * channels * size;
+        uint8_t* out = &rgba[size_t(y) * w * 4];
+        for (LONG x = 0; x < w; ++x) {
+            uint8_t c[4] = {0, 0, 0, 255};
+            for (LONG k = 0; k < channels; ++k) {
+                const uint8_t* v = row + (size_t(x) * channels + k) * size;
+                if (size == 1) c[k] = *v;
+                else if (size == 2) c[k] = v[1];
+                else { float f; std::memcpy(&f, v, 4); c[k] = uint8_t(f <= 0 ? 0 : f >= 1 ? 255 : f * 255.0f + 0.5f); }
+            }
+            if (channels < 3) { c[3] = channels == 2 ? c[1] : 255; c[1] = c[2] = c[0]; }
+            out[x * 4 + 0] = c[swapped ? 2 : 0]; out[x * 4 + 1] = c[1]; out[x * 4 + 2] = c[swapped ? 0 : 2]; out[x * 4 + 3] = c[3];
+        }
+    }
+    return true;
+}
+
+// Loads a clip's picture once. A normal map with its x kept in alpha (the compressed "DXT5nm" layout) is unpacked.
+uint32_t LoadClip(ImageClip2& clip, bool normals, std::string& text) {
+    const std::wstring key = std::wstring(clip.GetFullName().GetWideString()) + L"|" + clip.GetFileName().GetWideString() + (normals ? L"|n" : L"");
+    const std::string file = clip.GetFileName().GetAsciiString();
+    const auto known = g_textures.find(key);
+    if (known != g_textures.end()) { text = "image " + file; return known->second; }
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    std::string note, err;
+    uint32_t id = 0;
+    if (ReadImage(clip, rgba, w, h, note)) {
+        if (normals) {
+            uint8_t low[4] = {255, 255, 255, 255}, high[4] = {0, 0, 0, 0};
+            for (size_t i = 0; i < rgba.size(); ++i) { low[i & 3] = (std::min)(low[i & 3], rgba[i]); high[i & 3] = (std::max)(high[i & 3], rgba[i]); }
+            if (high[0] - low[0] <= 8 && high[3] - low[3] > 32) {
+                for (size_t i = 0; i < rgba.size(); i += 4) {
+                    const float x = rgba[i + 3] / 127.5f - 1.0f, y = rgba[i + 1] / 127.5f - 1.0f, z = std::sqrt((std::max)(0.0f, 1.0f - x * x - y * y));
+                    rgba[i] = rgba[i + 3]; rgba[i + 2] = uint8_t((z + 1.0f) * 127.5f + 0.5f);
+                }
+                note += ", x taken from alpha";
+            }
+        }
+        if (InteropSetTexture(g_nextTexture, rgba.data(), w, h, err)) id = g_nextTexture++;
+        else note = err;
+    }
+    g_textures[key] = id;
+    text = "image " + file + (id ? " " + std::to_string(w) + "x" + std::to_string(h) + " (" + note + ")" : " NOT loaded: " + note);
+    return id;
+}
+
+uint32_t TextureOf(const Material& material, std::string& text) {
+    const ImageClip current = material.GetCurrentImageClip();
+    if (!current.IsValid()) return 0;
+    ImageClip2 clip(current.GetRef());
+    if (!clip.IsValid()) { text = "image clip not readable"; return 0; }
+    return LoadClip(clip, false, text);
+}
+
+// Follows a render tree connection back to the image of a normal map shader (XSINormalMap2 and its relatives),
+// through compounds. `inside` tells that such a shader has been passed.
+bool FindNormalClip(const CRef& source, bool inside, int depth, CRef& found) {
+    if (!source.IsValid() || depth > 8) return false;
+    if (ImageClip2(source).IsValid()) { found = source; return inside; }
+    Shader shader(source);
+    if (!shader.IsValid()) shader = Shader(SIObject(source).GetParent());   // a connection comes from a shader's output
+    if (!shader.IsValid()) return false;
+    std::string program = shader.GetProgID().GetAsciiString();
+    std::transform(program.begin(), program.end(), program.begin(), [](char c) { return char(tolower(static_cast<unsigned char>(c))); });
+    inside = inside || program.find("normalmap") != std::string::npos;
+    CParameterRefArray& params = shader.GetParameters();
+    for (int pass = 0; pass < 2; ++pass)   // the shader's own map first, then whatever else feeds it
+        for (LONG i = 0; i < params.GetCount(); ++i) {
+            const Parameter p(params[i]);
+            if ((std::string(p.GetScriptName().GetAsciiString()) == "Map") != (pass == 0)) continue;
+            if (FindNormalClip(p.GetSource(), inside, depth + 1, found)) return true;
+        }
+    return false;
+}
+
+uint32_t NormalMapOf(const Material& material, std::string& text) {
+    CParameterRefArray& params = material.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (std::string(p.GetScriptName().GetAsciiString()) != "normal") continue;
+        CRef found;
+        if (!FindNormalClip(p.GetSource(), false, 0, found)) return 0;
+        ImageClip2 clip(found);
+        return LoadClip(clip, true, text);
+    }
+    return 0;
+}
+
+const MaterialInfo& MaterialOf(const Material& material) {
+    const uint32_t id = uint32_t(material.GetObjectID());
+    const auto known = g_materials.find(id);
+    if (known != g_materials.end()) return known->second;
+    MaterialInfo info;
+    std::string image;
+    const OGLMaterial ogl = material.GetOGLMaterial();
+    if (ogl.IsValid()) {
+        CColor c = ogl.GetDiffuse();
+        if (ogl.GetShadingModel() == siShadingModelConstant) {
+            info.color[3] = 0.0f;
+            if (c.r + c.g + c.b <= 0.0f) c = ogl.GetAmbient();
+        }
+        info.color[0] = float(c.r); info.color[1] = float(c.g); info.color[2] = float(c.b);
+    }
+    info.texture = TextureOf(material, image);
+    if (info.texture) info.color[0] = info.color[1] = info.color[2] = 1.0f;
+    std::string bumps;
+    info.normalMap = NormalMapOf(material, bumps);
+    const ClusterProperty uv = material.GetCurrentUV();
+    if (uv.IsValid()) info.uvName = uv.GetName().GetWideString();
+    if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
+        char colour[96];
+        snprintf(colour, sizeof colour, "colour %.2f %.2f %.2f%s", info.color[0], info.color[1], info.color[2], info.color[3] > 0.5f ? "" : " constant");
+        Report(std::string("material ") + material.GetName().GetAsciiString() + ": " + colour + (image.empty() ? ", no image" : ", " + image) + (bumps.empty() ? "" : "; normal map " + bumps) + "\n", true);
+    }
+    return g_materials[id] = info;
+}
 
 Parameter VisibilityOf(const X3DObject& o) {
     const Property vis(o.GetProperties().GetItem(L"Visibility"));
@@ -140,30 +322,83 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
     if (onlyIfMoved && !topology && hash == e.positionsHash) return true;
 
     std::vector<uint32_t> indices;
+    CRefArray uvSets = acc.GetUVs();
     if (topology) {
-        CLongArray triVertices, triNodes;
+        CLongArray triVertices, triNodes, triPolygons, polygonMaterials;
         acc.GetTriangleVertexIndices(triVertices);
         acc.GetTriangleNodeIndices(triNodes);
+        acc.GetPolygonTriangleIndices(triPolygons);
+        acc.GetPolygonMaterialIndices(polygonMaterials);
+        const CRefArray materials = acc.GetMaterials();
         if (triVertices.GetCount() != triNodes.GetCount()) return true;
+        const LONG count = triNodes.GetCount() / 3;
+        auto materialOf = [&](LONG t) {
+            const LONG polygon = t < triPolygons.GetCount() ? triPolygons[t] : -1;
+            const LONG m = polygon >= 0 && polygon < polygonMaterials.GetCount() ? polygonMaterials[polygon] : 0;
+            return m >= 0 && m < materials.GetCount() ? m : 0;
+        };
+        std::vector<std::pair<LONG, LONG>> order;   // (material, triangle): triangles of one material end up together
+        order.reserve(size_t(count));
+        for (LONG t = 0; t < count; ++t) order.push_back({materialOf(t), t});
+        std::stable_sort(order.begin(), order.end(), [](const std::pair<LONG, LONG>& a, const std::pair<LONG, LONG>& b) { return a.first < b.first; });
         e.nodeVertex.assign(size_t(nodes), 0);
-        indices.resize(size_t(triNodes.GetCount()));
-        for (LONG i = 0; i < triNodes.GetCount(); ++i) {
-            const LONG n = triNodes[i];
-            if (n < 0 || n >= nodes) return true;
-            indices[size_t(i)] = uint32_t(n);
-            e.nodeVertex[size_t(n)] = uint32_t(triVertices[i]);
+        e.nodeUvSet.assign(size_t(nodes), 0);
+        e.parts.clear();
+        indices.reserve(size_t(count) * 3);
+        LONG current = -1;
+        int uvSet = 0;
+        for (const auto& item : order) {
+            if (item.first != current) {
+                current = item.first;
+                Part part;
+                part.first = uint32_t(indices.size());
+                uvSet = 0;
+                if (current < materials.GetCount()) {
+                    const Material material(materials[current]);
+                    if (material.IsValid()) {
+                        const MaterialInfo& info = MaterialOf(material);
+                        part.material = uint32_t(material.GetObjectID());
+                        for (LONG k = 0; k < uvSets.GetCount(); ++k)
+                            if (info.uvName == ClusterProperty(uvSets[k]).GetName().GetWideString()) uvSet = int(k);
+                    }
+                }
+                e.parts.push_back(part);
+            }
+            for (int corner = 0; corner < 3; ++corner) {
+                const LONG i = item.second * 3 + corner, n = triNodes[i];
+                if (n < 0 || n >= nodes) return true;
+                indices.push_back(uint32_t(n));
+                e.nodeVertex[size_t(n)] = uint32_t(triVertices[i]);
+                e.nodeUvSet[size_t(n)] = uvSet;
+            }
+            e.parts.back().count += 3;
         }
     }
 
     CFloatArray normals;
     acc.GetNodeNormals(normals);
     if (positions.GetCount() < vertices * 3 || normals.GetCount() < nodes * 3) return true;
-    std::vector<float> data(size_t(nodes) * 6);
+    std::vector<float> data(size_t(nodes) * 8, 0.0f);
     for (long n = 0; n < nodes; ++n) {
         const uint32_t v = e.nodeVertex[size_t(n)];
         if (v >= uint32_t(vertices)) return true;
-        float* d = &data[size_t(n) * 6];
+        float* d = &data[size_t(n) * 8];
         for (int k = 0; k < 3; ++k) { d[k] = float(positions[LONG(v * 3 + k)]); d[3 + k] = normals[LONG(n * 3 + k)]; }
+    }
+    // UVs: a cluster property's values come in node order, several numbers (u, v, w) each
+    for (LONG k = 0; k < uvSets.GetCount(); ++k) {
+        if (std::find(e.nodeUvSet.begin(), e.nodeUvSet.end(), int(k)) == e.nodeUvSet.end()) continue;
+        const ClusterProperty uv(uvSets[k]);
+        CFloatArray values;
+        CBitArray set;
+        uv.GetValues(values, set);
+        const LONG width = uv.GetValueSize();
+        if (width < 2 || values.GetCount() < nodes * width) continue;
+        for (long n = 0; n < nodes; ++n) {
+            if (e.nodeUvSet[size_t(n)] != int(k)) continue;
+            data[size_t(n) * 8 + 6] = values[LONG(n * width)];
+            data[size_t(n) * 8 + 7] = values[LONG(n * width + 1)];
+        }
     }
     static const uint32_t none = 0;
     const uint32_t* tri = topology ? (indices.empty() ? &none : indices.data()) : nullptr;
@@ -221,6 +456,7 @@ bool Rescan(std::string& err) {
     const CRefArray all = Application().GetActiveSceneRoot().FindChildren2(L"", L"", CStringArray(), true);
     std::set<uint32_t> present;
     g_others.clear();
+    g_materials.clear();
     for (LONG i = 0; i < all.GetCount(); ++i) {
         const X3DObject o(all[i]);
         if (!o.IsValid()) continue;
@@ -236,7 +472,7 @@ bool Rescan(std::string& err) {
         e.object = o;
         e.visibility = VisibilityOf(o);
         e.visible = IsVisible(e.visibility);
-        if (e.visible && !Upload(id, e, false, err)) return false;
+        if (e.visible && !Upload(id, e, true, err)) return false;
     }
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
         if (present.count(it->first)) { ++it; continue; }
@@ -251,14 +487,14 @@ bool Rescan(std::string& err) {
 bool Update(int what, std::string& err) {
     for (Other& o : g_others) if (o.object.IsValid()) o.visible = IsVisible(o.visibility);
     const bool value = (what & kValueChanged) != 0;
-    const std::set<uint32_t> selected = value ? SelectedObjects(nullptr) : std::set<uint32_t>();
+    if (value) g_materials.clear();
     for (auto& m : g_meshes) {
         Entry& e = m.second;
         if (!e.object.IsValid()) continue;
         e.visible = IsVisible(e.visibility);
         if (!e.visible) continue;
-        // an edit can rewire triangles without changing any count: read them again for what is being worked on
-        if (!Upload(m.first, e, selected.count(m.first) != 0, err, !value)) return false;
+        // a parameter change may have rewired triangles, UVs or materials; a frame change only moves points
+        if (!Upload(m.first, e, value, err, !value)) return false;
     }
     return true;
 }
@@ -285,7 +521,11 @@ void MirrorReset() { g_reset = true; g_pending |= kListChanged; g_summaries = 0;
 
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (g_reset) { InteropClearMeshes(); g_meshes.clear(); g_others.clear(); g_lastObjects.clear(); g_reset = false; }
+    if (g_reset) {
+        InteropClearMeshes(); InteropClearTextures();
+        g_meshes.clear(); g_others.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
+        g_reset = false;
+    }
     const int what = g_pending;
     g_pending = 0;
     const bool full = (what & kListChanged) != 0;
@@ -304,20 +544,28 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     if (g_trace) Trace(what != 0);
     items.clear();
     long vertices = 0, triangles = 0;
+    size_t meshes = 0;
     for (auto& m : g_meshes) {
         const Entry& e = m.second;
         if (!e.visible || !e.uploaded || !e.object.IsValid()) continue;
         DrawItem d{};
         d.mesh = m.first;
         GlobalMatrix(e.object, d.model);
-        d.color[0] = d.color[1] = d.color[2] = 0.72f; d.color[3] = 1.0f;   // one grey until materials are read
-        items.push_back(d);
+        for (const Part& part : e.parts) {
+            if (!part.count) continue;
+            const auto found = g_materials.find(part.material);
+            const MaterialInfo info = found != g_materials.end() ? found->second : MaterialInfo();
+            std::memcpy(d.color, info.color, sizeof d.color);
+            d.texture = info.texture; d.normalMap = info.normalMap; d.firstIndex = part.first; d.indexCount = part.count;
+            items.push_back(d);
+        }
+        ++meshes;
         vertices += e.vertexCount; triangles += e.triangleCount;
     }
     if (full && !items.empty() && g_summaries < 5) {
         ++g_summaries;
         char line[200];
-        snprintf(line, sizeof line, "mirror: %zu meshes drawn, %ld vertices, %ld triangles, synced in %.1f ms\n", items.size(), vertices, triangles,
+        snprintf(line, sizeof line, "mirror: %zu meshes drawn (%zu material parts), %ld vertices, %ld triangles, synced in %.1f ms\n", meshes, items.size(), vertices, triangles,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         Report(line, true);
     }
@@ -328,6 +576,36 @@ void MirrorTraceToggle() {
     g_trace = !g_trace;
     g_traceLines = 0; g_traceSame = 0; g_traceLast.clear(); g_traceHashes.clear();
     Report(g_trace ? "trace ON\n" : "trace OFF\n", true);
+}
+
+void MirrorLights(ViewFrame& frame) {
+    static std::string reported;
+    std::string text;
+    frame.lightCount = 0;
+    for (const Other& o : g_others) {
+        if (frame.lightCount >= kMaxLights || !o.object.IsValid()) continue;
+        const Light light(o.object.GetRef());
+        if (!light.IsValid()) continue;
+        const OGLLight ogl = light.GetOGLLight();
+        if (!ogl.IsValid()) continue;
+        float m[16];
+        GlobalMatrix(o.object, m);
+        SceneLight& out = frame.lights[frame.lightCount++];
+        out.type = int(ogl.GetType());
+        const CColor c = ogl.GetColor();
+        out.color[0] = float(c.r); out.color[1] = float(c.g); out.color[2] = float(c.b);
+        for (int k = 0; k < 3; ++k) { out.position[k] = m[12 + k]; out.direction[k] = -m[8 + k]; }   // lights shine along their -Z
+        const double cone = ogl.GetConeAngle();
+        out.cosHalfCone = float(std::cos(cone * 0.5 * 3.14159265358979 / 180.0));
+        const MATH::CVector3 at = ogl.GetLightPosition(), interest = ogl.GetLightInterestPosition();
+        char line[360];
+        snprintf(line, sizeof line, "light %s: type %d colour %.2f %.2f %.2f cone %.1f, position %.2f %.2f %.2f shines %.2f %.2f %.2f (OpenGL: position %.2f %.2f %.2f interest %.2f %.2f %.2f)\n",
+                 o.object.GetName().GetAsciiString(), out.type, c.r, c.g, c.b, cone, out.position[0], out.position[1], out.position[2], out.direction[0], out.direction[1], out.direction[2],
+                 at.GetX(), at.GetY(), at.GetZ(), interest.GetX(), interest.GetY(), interest.GetZ());
+        text += line;
+    }
+    static int reports = 0;
+    if (text != reported && reports < 6) { ++reports; reported = text; Report(text.empty() ? std::string("no lights: headlight\n") : text, true); }
 }
 
 CRefArray MirrorOverlayObjects() {

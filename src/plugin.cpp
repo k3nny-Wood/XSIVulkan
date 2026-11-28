@@ -31,6 +31,7 @@ void Report(const std::string& text, bool append);   // defined below; shared wi
 namespace {
 
 bool g_audited = false, g_failed = false, g_reported = false;
+bool g_invertNormalY = false;   // XsiVkFlipNormals
 
 // XsiVkStats: where the time of each redraw goes, and how often redraws really happen.
 struct Bucket { int redraws = 0; double sync = 0, render = 0, overlay = 0; };
@@ -110,6 +111,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkRefresh", L"XsiVkRefresh");
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
+    reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
     return XSI::CStatus::OK;
 }
 
@@ -163,12 +165,14 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         std::memcpy(f.view, mv, sizeof mv);
         std::memcpy(f.projection, pr, sizeof pr);
         f.width = vp[2]; f.height = vp[3];
+        f.invertNormalY = g_invertNormalY ? 1 : 0;
 
         // no clear here: whatever XSI has drawn into the frame before this pass (grid, background) stays
         std::vector<DrawItem> items;
         std::string err;
         bool ok = MirrorSync(items, err, &work);
         synced = NowMs();
+        if (ok) MirrorLights(f);
         ok = ok && InteropRender(f, items, err);
         rendered = NowMs();
         if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }
@@ -219,5 +223,12 @@ PLUGIN_EXPORT XSI::CStatus XsiVkStats_Init(XSI::CRef&) { return XSI::CStatus::OK
 PLUGIN_EXPORT XSI::CStatus XsiVkStats_Execute(XSI::CRef&) {
     if (!g_stats.on) { g_stats = Stats{}; g_stats.on = true; Report("redraw statistics ON: use the XsiVulkan view, then run XsiVkStats again\n", true); }
     else { g_stats.on = false; Report(StatsText(), true); }
+    return XSI::CStatus::OK;
+}
+
+PLUGIN_EXPORT XSI::CStatus XsiVkFlipNormals_Init(XSI::CRef&) { return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkFlipNormals_Execute(XSI::CRef&) {
+    g_invertNormalY = !g_invertNormalY;
+    Report(std::string("normal map green channel ") + (g_invertNormalY ? "inverted" : "as stored") + " (move the view to see it)\n", true);
     return XSI::CStatus::OK;
 }

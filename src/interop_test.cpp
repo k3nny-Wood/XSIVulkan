@@ -33,7 +33,7 @@ static void Identity(float m[16]) { for (int i = 0; i < 16; ++i) m[i] = (i % 5) 
 
 // one triangle at depth z (object space), all normals the same
 static bool Triangle(uint32_t id, float ax, float ay, float bx, float by, float cx, float cy, float z, float nx, float nz, std::string& err) {
-    const float v[18] = {ax, ay, z, nx, 0, nz, bx, by, z, nx, 0, nz, cx, cy, z, nx, 0, nz};
+    const float v[24] = {ax, ay, z, nx, 0, nz, 0, 0, bx, by, z, nx, 0, nz, 0, 0, cx, cy, z, nx, 0, nz, 0, 0};
     const uint32_t i[3] = {0, 1, 2};
     return InteropSetMesh(id, v, 3, i, 3, err);
 }
@@ -69,7 +69,7 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     DrawItem moved = Item(10, 200, 0, 0); moved.model[12] = 1.0f;   // one unit to the right
     draw({moved});
     Check(Near(at(-0.5f, -0.5f), 51, 77, 102) && Near(at(0.5f, -0.5f), 200, 0, 0), "the model matrix moves the mesh");
-    const float upper[18] = {-0.9f, 0.9f, 0, 0, 0, 1, 0.9f, 0.9f, 0, 0, 0, 1, 0.9f, -0.9f, 0, 0, 0, 1};
+    const float upper[24] = {-0.9f, 0.9f, 0, 0, 0, 1, 0, 0, 0.9f, 0.9f, 0, 0, 0, 1, 0, 0, 0.9f, -0.9f, 0, 0, 0, 1, 0, 0};
     Check(InteropSetMesh(10, upper, 3, nullptr, 0, err), "vertices update without new triangles");
     draw({Item(10, 200, 0, 0)});
     Check(Near(at(0.5f, 0.5f), 200, 0, 0) && Near(at(-0.5f, -0.5f), 51, 77, 102), "the updated vertices are drawn");
@@ -78,6 +78,72 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     InteropRemoveMesh(10);
     draw({Item(10, 200, 0, 0)});
     Check(Near(at(0.5f, 0.5f), 51, 77, 102), "a removed mesh is no longer drawn");
+
+    // a full-view quad, split in two index ranges, with a 2x2 picture: bottom row red, green; top row blue, white
+    const float quad[32] = {-1, -1, 0, 0.866025f, 0, 0.5f, 0, 0,  1, -1, 0, 0.866025f, 0, 0.5f, 1, 0,  1, 1, 0, 0.866025f, 0, 0.5f, 1, 1,  -1, 1, 0, 0.866025f, 0, 0.5f, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    const uint8_t picture[16] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255};
+    Check(InteropSetMesh(20, quad, 4, two, 6, err), "textured quad uploads");
+    Check(InteropSetTexture(7, picture, 2, 2, err), "texture uploads");
+    DrawItem tex = Item(20, 255, 255, 255); tex.texture = 7; tex.color[3] = 0.0f;   // constant: no lighting
+    draw({tex});
+    Check(Near(at(-0.5f, -0.5f), 255, 0, 0) && Near(at(0.5f, -0.5f), 0, 255, 0), "the first row of the image is at v = 0");
+    Check(Near(at(-0.5f, 0.5f), 0, 0, 255) && Near(at(0.5f, 0.5f), 255, 255, 255), "the image is the right way round");
+    tex.color[3] = 1.0f; tex.color[0] = 200 / 255.0f;
+    draw({tex});
+    Check(Near(at(-0.5f, -0.5f), 125, 0, 0), "texture, colour and lighting multiply");
+    DrawItem half = Item(20, 200, 0, 0); half.color[3] = 0.0f; half.firstIndex = 0; half.indexCount = 3;   // lower right triangle
+    DrawItem other = Item(20, 0, 200, 0); other.color[3] = 0.0f; other.firstIndex = 3; other.indexCount = 3;
+    draw({half, other});
+    Check(Near(at(0.5f, -0.5f), 200, 0, 0) && Near(at(-0.5f, 0.5f), 0, 200, 0), "each index range gets its own colour");
+    DrawItem missing = Item(20, 200, 0, 0); missing.color[3] = 0.0f; missing.texture = 99;
+    draw({missing});
+    Check(Near(at(-0.5f, -0.5f), 200, 0, 0), "an unknown texture draws plain colour");
+    DrawItem past = Item(20, 200, 0, 0); past.firstIndex = 3; past.indexCount = 6;
+    draw({past});
+    Check(Near(at(0.5f, 0.5f), 51, 77, 102), "a range past the end draws nothing");
+    InteropClearTextures();
+    draw({tex});
+    Check(Near(at(-0.5f, -0.5f), 125, 159, 159), "cleared textures fall back to plain colour");
+    // scene lights on a quad facing the camera (identity view and projection: an orthographic view)
+    const float flat[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 0, 0,  1, 1, 0, 0, 0, 1, 0, 0,  -1, 1, 0, 0, 0, 1, 0, 0};
+    Check(InteropSetMesh(30, flat, 4, two, 6, err), "lit quad uploads");
+    auto lit = [&](int type, float px, float py, float pz, float dx, float dy, float dz, float cone) {
+        f.lightCount = 1;
+        f.lights[0] = SceneLight{type, {0.5f, 0.5f, 0.5f}, {px, py, pz}, {dx, dy, dz}, cone};
+        draw({Item(30, 200, 200, 200)});
+        return at(-0.5f, -0.5f);
+    };
+    Check(Near(lit(1, 0, 0, 0, 0, 0, -1, 0), 130, 130, 130), "an infinite light facing the surface");
+    Check(Near(lit(1, 0, 0, 0, 0, 0, 1, 0), 30, 30, 30), "a light from behind leaves only the ambient");
+    Check(Near(lit(0, -0.5f, -0.5f, 10, 0, 0, -1, 0), 130, 130, 130), "a point light above the pixel");
+    Check(Near(lit(0, -0.5f, -0.5f, -10, 0, 0, -1, 0), 30, 30, 30), "a point light behind the surface");
+    Check(Near(lit(2, -0.5f, -0.5f, 10, 0, 0, -1, 0.99f), 130, 130, 130), "inside a spot's cone");
+    Check(Near(lit(2, 5, 5, 10, 0, 0, -1, 0.99f), 30, 30, 30), "outside a spot's cone");
+    f.view[14] = -0.25f;   // the camera moves: lights follow the view matrix
+    Check(Near(lit(0, -0.5f, -0.5f, 10, 0, 0, -1, 0), 130, 130, 130), "lights are moved into view space");
+    f.view[14] = 0.0f; f.lightCount = 0;
+    // normal maps: a quad facing the camera with UVs along x and y, one-pixel maps tilting the normal
+    const float mappedQuad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
+    float mirrored[32]; std::memcpy(mirrored, mappedQuad, sizeof mirrored); for (int i = 0; i < 4; ++i) mirrored[i * 8 + 6] = 1.0f - mirrored[i * 8 + 6];
+    const uint8_t tiltU[4] = {238, 128, 191, 255}, tiltV[4] = {128, 238, 191, 255};   // about 60 degrees towards +u, +v
+    Check(InteropSetMesh(31, mappedQuad, 4, two, 6, err) && InteropSetMesh(32, mirrored, 4, two, 6, err), "normal-mapped quads upload");
+    Check(InteropSetTexture(8, tiltU, 1, 1, err) && InteropSetTexture(9, tiltV, 1, 1, err), "normal maps upload");
+    auto bump = [&](uint32_t mesh, uint32_t map, float dx, float dy, float dz, int invert) {
+        f.lightCount = 1; f.invertNormalY = invert;
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {dx, dy, dz}, 0};
+        DrawItem d = Item(mesh, 200, 200, 200); d.normalMap = map;
+        draw({d});
+        return at(-0.5f, -0.5f);
+    };
+    Check(Near(bump(31, 0, 0, 0, -1, 0), 130, 130, 130), "without a map the surface is lit face on");
+    Check(Near(bump(31, 8, 0, 0, -1, 0), 80, 80, 80), "a tilted normal catches less light from the front");
+    Check(Near(bump(31, 8, -1, 0, 0, 0), 117, 117, 117), "and more from the side it leans to (+u)");
+    Check(Near(bump(32, 8, -1, 0, 0, 0), 30, 30, 30), "mirrored UVs lean the other way");
+    Check(Near(bump(31, 9, 0, -1, 0, 0), 117, 117, 117), "green points along +v");
+    Check(Near(bump(31, 9, 0, -1, 0, 1), 30, 30, 30), "inverting green turns it over");
+    f.lightCount = 0; f.invertNormalY = 0;
+    InteropClearTextures();
     InteropClearMeshes();
     printf("mesh checks done\n");
 }
