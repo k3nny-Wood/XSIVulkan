@@ -9,7 +9,7 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     vec4 exposure;      // x: PBR multiplier, y: background blur 0..1, z: 1 to draw the background
     vec4 effects;       // ambient occlusion on, reflections on, ground shadow on, ground height
     vec4 sizes;         // scene radius, occlusion radius, occlusion strength, share of occlusion on direct light
-    vec4 shadowing;     // softness in texels, strength, map size
+    vec4 shadowing;     // softness in texels, strength, map size; w: 1 when post effects follow
     vec4 harmonics[9];
     Light lights[16];
     mat4 shadows[8];    // view space -> a shadow map's clip space

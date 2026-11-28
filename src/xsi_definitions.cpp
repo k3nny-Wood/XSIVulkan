@@ -306,6 +306,81 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects"); }
 
+// ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
+PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
+    Context context(in_context);
+    CustomProperty property(context.GetSource());
+    Parameter p;
+    const int saved = siPersistable | siAnimatable;
+    auto flag = [&](const wchar_t* name, const wchar_t* label, bool value) { property.AddParameter(name, CValue::siBool, saved, label, L"", value, p); };
+    auto real = [&](const wchar_t* name, const wchar_t* label, double value, double low, double high) { property.AddParameter(name, CValue::siDouble, saved, label, L"", value, low, high, low, high, p); };
+    flag(L"Bloom", L"Bloom (glow)", false);
+    real(L"BloomStrength", L"Strength", 0.3, 0.0, 2.0);
+    real(L"BloomThreshold", L"Threshold", 1.0, 0.0, 4.0);
+    real(L"BloomRadius", L"Radius", 0.3, 0.0, 1.0);
+    flag(L"LensFlare", L"Lens flare", false);
+    real(L"FlareStrength", L"Strength", 0.5, 0.0, 2.0);
+    real(L"FlareStreak", L"Anamorphic streak", 0.5, 0.0, 2.0);
+    real(L"FlareThreshold", L"Threshold (without bloom)", 1.5, 0.0, 8.0);
+    flag(L"DepthOfField", L"Depth of field", false);
+    real(L"DofStrength", L"Strength", 1.0, 0.0, 4.0);
+    real(L"FocusDistance", L"Focus distance (0: view centre)", 0.0, 0.0, 10000.0);
+    flag(L"Bokeh", L"Bokeh", false);
+    property.AddParameter(L"BokehBlades", CValue::siInt4, saved, L"Blades (below 3: round)", L"", 6l, 0l, 9l, 0l, 9l, p);
+    real(L"BokehHighlights", L"Highlights", 0.6, 0.0, 2.0);
+    flag(L"Vignette", L"Vignette", false);
+    real(L"VignetteStrength", L"Strength", 0.5, 0.0, 1.0);
+    real(L"VignetteSize", L"Size", 0.45, 0.0, 0.95);
+    flag(L"ChromaticAberration", L"Chromatic aberration", false);
+    real(L"ChromaStrength", L"Strength", 0.5, 0.0, 3.0);
+    flag(L"AntiAliasing", L"Anti-aliasing (FXAA)", true);
+    property.AddParameter(L"ToneMap", CValue::siInt4, saved, L"Tone map", L"", 0l, 0l, 2l, 0l, 2l, p);
+    flag(L"ColorCorrection", L"Color correction", false);
+    real(L"Brightness", L"Brightness", 0.0, -1.0, 1.0);
+    real(L"Contrast", L"Contrast", 1.0, 0.0, 2.0);
+    real(L"Gamma", L"Gamma", 1.0, 0.2, 3.0);
+    real(L"Saturation", L"Saturation", 1.0, 0.0, 2.0);
+    real(L"Vibrance", L"Vibrance", 0.0, -1.0, 1.0);
+    real(L"Hue", L"Hue", 0.0, -180.0, 180.0);
+    real(L"Temperature", L"Temperature", 0.0, -1.0, 1.0);
+    real(L"Tint", L"Tint", 0.0, -1.0, 1.0);
+    real(L"RedGain", L"Red", 1.0, 0.0, 2.0);
+    real(L"GreenGain", L"Green", 1.0, 0.0, 2.0);
+    real(L"BlueGain", L"Blue", 1.0, 0.0, 2.0);
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkPostEffects_DefineLayout(CRef& in_context) {
+    Context context(in_context);
+    PPGLayout layout = context.GetSource();
+    layout.Clear();
+    auto group = [&](const wchar_t* title, std::initializer_list<const wchar_t*> names) {
+        layout.AddGroup(title);
+        for (const wchar_t* name : names) layout.AddItem(name);
+        layout.EndGroup();
+    };
+    layout.AddTab(L"Glow");
+    group(L"Bloom", {L"Bloom", L"BloomStrength", L"BloomThreshold", L"BloomRadius"});
+    group(L"Lens flare", {L"LensFlare", L"FlareStrength", L"FlareStreak", L"FlareThreshold"});
+    layout.AddTab(L"Camera");
+    group(L"Depth of field (perspective views)", {L"DepthOfField", L"DofStrength", L"FocusDistance"});
+    group(L"Bokeh (uses the depth of field strength)", {L"Bokeh", L"BokehBlades", L"BokehHighlights"});
+    group(L"Vignette", {L"Vignette", L"VignetteStrength", L"VignetteSize"});
+    group(L"Chromatic aberration", {L"ChromaticAberration", L"ChromaStrength"});
+    layout.AddTab(L"Color");
+    layout.AddGroup(L"Picture");
+    layout.AddItem(L"AntiAliasing");
+    CValueArray maps(6);
+    maps[0] = L"ACES"; maps[1] = 0l; maps[2] = L"AgX (filmic)"; maps[3] = 1l; maps[4] = L"Standard"; maps[5] = 2l;
+    layout.AddEnumControl(L"ToneMap", maps, L"Tone map", siControlCombo);
+    layout.EndGroup();
+    group(L"Color correction", {L"ColorCorrection", L"Brightness", L"Contrast", L"Gamma", L"Saturation", L"Vibrance", L"Hue", L"Temperature", L"Tint", L"RedGain", L"GreenGain", L"BlueGain"});
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkPostSettings_Init(CRef&) { return CStatus::OK; }
+PLUGIN_EXPORT CStatus XsiVkPostSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkPostEffects"); }
+
 PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Init(CRef&) { return CStatus::OK; }
 
 PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEnvironment"); }

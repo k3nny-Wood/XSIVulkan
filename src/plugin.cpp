@@ -122,6 +122,8 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterProperty(L"XsiVkEnvironment");
     reg.RegisterCommand(L"XsiVkSyncBackground", L"XsiVkSyncBackground");
     reg.RegisterCommand(L"XsiVkEnvironmentSettings", L"XsiVkEnvironmentSettings");
+    reg.RegisterProperty(L"XsiVkPostEffects");
+    reg.RegisterCommand(L"XsiVkPostSettings", L"XsiVkPostSettings");
     reg.RegisterProperty(L"XsiVkEffects");
     reg.RegisterCommand(L"XsiVkEffectsSettings", L"XsiVkEffectsSettings");
     return XSI::CStatus::OK;
@@ -280,6 +282,7 @@ PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
     XSI::MenuItem item;
     menu.AddCommandItem(L"Effects (shadows, reflections, refraction)...", L"XsiVkEffectsSettings", item);
     menu.AddCommandItem(L"Environment (HDR lighting, background)...", L"XsiVkEnvironmentSettings", item);
+    menu.AddCommandItem(L"Post effects (glow, depth of field, color)...", L"XsiVkPostSettings", item);
     menu.AddSeparatorItem();
     menu.AddCommandItem(L"Flip normal map green", L"XsiVkFlipNormals", item);
     menu.AddCommandItem(L"Re-read the scene", L"XsiVkRefresh", item);

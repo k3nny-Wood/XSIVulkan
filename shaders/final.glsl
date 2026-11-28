@@ -100,6 +100,11 @@ vec3 tracedReflection(vec3 p, vec3 n, vec3 v, float roughness) {
 }
 #endif
 
+// The pixel, either finished for the screen or, when post effects follow, in linear light: a is then the coverage, plus 2
+// for colours shown as they are. `shown` is such a colour already made for the screen.
+void leaveShown(vec3 shown, float cover) { oColor = scene.shadowing.w > 0.5 ? vec4(toLinear(clamp(shown, 0.0, 1.0)), cover + 2.0) : vec4(shown, cover); }
+void leave(vec3 light, float cover) { oColor = scene.shadowing.w > 0.5 ? vec4(light, cover) : vec4(clamp(toScreen(filmic(light)) , 0.0, 1.0), cover); }
+
 // what a surface at p mirrors: traced, found on the screen, or the surroundings
 vec3 mirrored(vec3 p, vec3 n, vec3 v, float roughness) {
     const vec3 r = reflect(-v, n);
@@ -225,7 +230,8 @@ void glass(vec2 uv, float depth) {
     const vec3 colour = textureLod(glassLitMap, uv, 0.0).rgb + gloss.rgb * seen + passes * behind.rgb;
     // where the empty background is behind, the host's own picture shows through by that much
     const float cover = 1.0 - clamp(dot(passes, vec3(1.0 / 3.0)) * (1.0 - behind.a), 0.0, 0.995);
-    oColor = vec4(clamp(toScreen(filmic(colour * scene.exposure.x)) / cover, 0.0, 1.0), cover);
+    if (scene.shadowing.w > 0.5) oColor = vec4(colour * scene.exposure.x / cover, cover);
+    else oColor = vec4(clamp(toScreen(filmic(colour * scene.exposure.x)) / cover, 0.0, 1.0), cover);
 }
 
 // how dark the shadow catcher is here: the share of the light falling on level ground that is shadowed
@@ -250,31 +256,35 @@ void main() {
     }
     if (lit.a > 0.5) {   // a mesh
         oDepth = textureLod(hostDepthMap, uv, 0.0).r;
-        if (lit.a < 1.5) { oColor = vec4(lit.rgb, 1.0); return; }
+        if (lit.a < 1.5) { leaveShown(lit.rgb, 1.0); return; }
         const vec3 p = at(uv), n = normalize(textureLod(normalsMap, uv, 0.0).xyz);
         const vec3 v = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-p);
         const vec4 gloss = textureLod(reflectMap, uv, 0.0);
         const vec3 seen = mirrored(p, n, v, gloss.a);
-        oColor = vec4(toScreen(filmic((lit.rgb + gloss.rgb * seen) * scene.exposure.x)), 1.0);
+        leave((lit.rgb + gloss.rgb * seen) * scene.exposure.x, 1.0);
         return;
     }
     oDepth = 1.0;   // the far end: whatever the host drew stays in front
     const vec3 near = viewAt(uv, 0.0), ray = normalize(viewAt(uv, 1.0) - near);
-    vec4 colour = vec4(0.0);
+    vec3 behind = vec3(0.0);
+    float cover = 0.0;
     if (scene.exposure.z > 0.5) {
         const vec2 sky = panoramaAt(turned(toWorld(ray)));
         const vec3 c = scene.exposure.y > 0.0 ? textureLod(environmentMap, sky, scene.exposure.y * scene.environment.w).rgb : textureLod(panorama, sky, 0.0).rgb;
-        colour = vec4(toScreen(filmic(c * scene.environment.y * scene.exposure.x)), 1.0);
+        behind = c * scene.environment.y * scene.exposure.x;
+        cover = 1.0;
     }
+    float dark = 0.0;
     if (scene.effects.z > 0.5) {
         const vec3 origin = (scene.inverseView * vec4(near, 1.0)).xyz, heading = mat3(scene.inverseView) * ray;
         const float t = abs(heading.y) > 1e-6 ? (scene.effects.w - origin.y) / heading.y : -1.0;
         if (t > 0.0) {
             const vec3 p = near + ray * t, up = normalize(transpose(mat3(scene.inverseView)) * vec3(0.0, 1.0, 0.0));
-            const float dark = groundDarkness(p, up);
-            if (colour.a > 0.5) colour.rgb *= 1.0 - dark;
-            else if (dark > 0.004) colour = vec4(0.0, 0.0, 0.0, dark);   // darkens the host's own background
+            dark = groundDarkness(p, up);
         }
     }
-    oColor = colour;
+    if (cover > 0.5) {   // the HDR picture, darkened on the screen's scale by the ground shadow
+        if (dark > 0.0) leaveShown(toScreen(filmic(behind)) * (1.0 - dark), 1.0);
+        else leave(behind, 1.0);
+    } else leaveShown(vec3(0.0), dark > 0.004 ? dark : 0.0);   // darkens the host's own background
 }

@@ -13,6 +13,7 @@
 #include <memory>
 #include <tuple>
 #include <vector>
+#include <initializer_list>
 
 namespace {
 
@@ -61,6 +62,8 @@ struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4]; 
 constexpr int kMaps = 7;   // base, normal, specular, roughness, metallic, ambient occlusion, height
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 12;
+constexpr uint32_t kFxInputs = 6;
+struct FxValues { float p[6][4]; };   // as in fx.glsl
 const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;   // Vulkan's own depth test; not shared
 
 struct Shared { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; GLuint glMemory = 0, glTexture = 0; };
@@ -81,6 +84,10 @@ struct Target {
     Shared scatterLight, scatterRadius, scatterColour, scattered;   // subsurface scattering
     Shared backDepth;   // and the far side of the scattering surfaces
     VkFramebuffer fbBack{};
+    // post effects: the picture in linear light, its half size copy, the finished picture before the last step, the glow
+    Shared hdr, half_, ldr, bright, blurAcross[5], blurDown[5], glow;
+    VkFramebuffer fbHdr{}, fbHalf{}, fbLdr{}, fbPresent{}, fbBright{}, fbAcross[5] = {}, fbDown[5] = {}, fbGlow{};
+    VkDescriptorSet halfSet{}, brightSet{}, acrossSet[5] = {}, downSet[5] = {}, glowSet{}, compositeSet{}, presentSet{};
     VkFramebuffer fbScatter{}, fbMeshScatter{};
     // see-through surfaces, drawn apart from the rest: made the first time a view shows one
     Shared glassDepth, glassLit, glassReflect, glassNormals, glassHostDepth, glassLight, glassRadius, glassTint;
@@ -125,6 +132,11 @@ struct State {
     VkRenderPass bouncePass{}, scatterPass{}, meshScatterPass{};
     VkPipeline scatterPipeline{}, meshScatterPipeline{};   // the shading pass writing the scattering images as well
     VkPipeline backPipeline{};   // a depth pass keeping the farthest surface
+    VkRenderPass hdrPass{}, ldrPass{}, presentPass{};
+    VkDescriptorSetLayout fxLayout{};
+    VkPipelineLayout fxPipelineLayout{};
+    VkSampler linearClamp{};
+    VkPipeline finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
     VkDescriptorSetLayout rayLayout{};
     VkPipelineLayout rayPipelineLayout{};
     VkPipeline bouncePipeline{}, blurPipeline1{}, blurPipeline2{}, tracedFinalPipeline{};
@@ -365,11 +377,11 @@ bool InitVulkan(std::string& err) {
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sl.bindingCount = kPostSlots;   // depth, raw occlusion, lit, reflect, normals, host depth; six of the see-through surfaces
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.postLayout));
-    std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 800 + 16 * kRayTextures}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
+    std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 2400 + 16 * kRayTextures}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
     poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32});
     if (S.rays) poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16});
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 64; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 256; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
     VKCHECK(vkCreateDescriptorPool(S.device, &dp, nullptr, &S.descriptors));
     if (S.rays) {
         const VkDescriptorSetLayoutBinding raySlots[3] = {{0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -391,6 +403,8 @@ bool InitVulkan(std::string& err) {
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER; sci.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     sci.compareEnable = VK_TRUE; sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
     VKCHECK(vkCreateSampler(S.device, &sci, nullptr, &S.shadowSampler));
+    sci.compareEnable = VK_FALSE; sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VKCHECK(vkCreateSampler(S.device, &sci, nullptr, &S.linearClamp));
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     const VkDescriptorSetLayout setLayouts[2] = {S.setLayout, S.lightLayout};   // a material's maps; the view's lights
     pl.setLayoutCount = 2; pl.pSetLayouts = setLayouts;
@@ -424,6 +438,31 @@ bool InitVulkan(std::string& err) {
             {Code(k_fullscreen_vert), Code(k_giblur2_frag),  S.postPipelineLayout, S.bouncePass, false, 1, DepthNone, false, &S.blurPipeline2},
             {Code(k_fullscreen_vert), Code(k_final_rt_frag), S.rayPipelineLayout,  S.pass,       false, 2, DepthNone, false, &S.tracedFinalPipeline}};
         for (const PipelineSpec& spec : traced) if (!BuildPipeline(spec, err)) return false;
+    }
+
+    // post effects: the last scene pass can write linear light instead; then the effect passes end in the shared picture
+    if (!MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, readable}, {kFormats[1], VK_IMAGE_LAYOUT_GENERAL}}, {}, S.hdrPass, err) || !MakePass({{kFormats[0], readable}}, {}, S.ldrPass, err) ||
+        !MakePass({{kFormats[0], VK_IMAGE_LAYOUT_GENERAL}}, {}, S.presentPass, err)) return false;
+    {
+        const VkDescriptorSetLayoutBinding inputs{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFxInputs, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        li.bindingCount = 1; li.pBindings = &inputs;
+        VKCHECK(vkCreateDescriptorSetLayout(S.device, &li, nullptr, &S.fxLayout));
+        const VkDescriptorSetLayout sets[2] = {S.fxLayout, S.lightLayout};
+        const VkPushConstantRange values{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(FxValues)};
+        VkPipelineLayoutCreateInfo fl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        fl.setLayoutCount = 2; fl.pSetLayouts = sets; fl.pushConstantRangeCount = 1; fl.pPushConstantRanges = &values;
+        VKCHECK(vkCreatePipelineLayout(S.device, &fl, nullptr, &S.fxPipelineLayout));
+        const PipelineSpec effects[7] = {
+            {Code(k_fullscreen_vert), Code(k_final_frag),        S.postPipelineLayout, S.hdrPass,     false, 2, DepthNone, false, &S.finalHdrPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_half_frag),      S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.halfPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_bright_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.brightPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_blur_frag),      S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.acrossPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_bloom_frag),     S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.glowPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_composite_frag), S.fxPipelineLayout,   S.ldrPass,     false, 1, DepthNone, false, &S.compositePipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_present_frag),   S.fxPipelineLayout,   S.presentPass, false, 1, DepthNone, false, &S.presentPipeline}};
+        for (const PipelineSpec& spec : effects) if (!BuildPipeline(spec, err)) return false;
+        if (S.rays && !BuildPipeline({Code(k_fullscreen_vert), Code(k_final_rt_frag), S.rayPipelineLayout, S.hdrPass, false, 2, DepthNone, false, &S.tracedFinalHdrPipeline}, err)) return false;
     }
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -469,6 +508,14 @@ void DestroyTarget(Target& t) {
     for (Shared* s : {&t.scatterLight, &t.scatterRadius, &t.scatterColour, &t.scattered, &t.backDepth}) DestroyImage(*s);
     for (Shared* s : {&t.glassDepth, &t.glassLit, &t.glassReflect, &t.glassNormals, &t.glassHostDepth, &t.glassLight, &t.glassRadius, &t.glassTint}) DestroyImage(*s);
     DestroyBuffer(t.extras);
+    for (VkFramebuffer f : {t.fbHdr, t.fbHalf, t.fbLdr, t.fbPresent, t.fbBright, t.fbGlow}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
+    for (int i = 0; i < 5; ++i) {
+        for (VkFramebuffer f : {t.fbAcross[i], t.fbDown[i]}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
+        DestroyImage(t.blurAcross[i]); DestroyImage(t.blurDown[i]);
+        for (VkDescriptorSet* set : {&t.acrossSet[i], &t.downSet[i]}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
+    }
+    for (Shared* s : {&t.hdr, &t.half_, &t.ldr, &t.bright, &t.glow}) DestroyImage(*s);
+    for (VkDescriptorSet* set : {&t.halfSet, &t.brightSet, &t.glowSet, &t.compositeSet, &t.presentSet}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
     for (VkDescriptorSet* set : {&t.blurSet[0], &t.blurSet[1], &t.raySet, &t.scatterSet, &t.scatteredSet}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
     for (VkFramebuffer f : {t.fbBounce, t.fbBounceTemp}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     DestroyImage(t.bounce); DestroyImage(t.bounceTemp);
@@ -897,6 +944,45 @@ void SetGlassInputs(Target& t, VkDescriptorSet set, bool glass) {
         Sampled(set, 6 + i, S.pointSampler, glass ? views[i] : S.textures[0].view, glass && !i ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
+bool PostOn(const PostEffects& p) {
+    return p.antiAliasing || p.toneMap || p.bloom > 0 || p.flare > 0 || p.depthOfField > 0 || p.vignette > 0 || p.chromaticAberration > 0 || p.colourCorrect;
+}
+
+void SetInput(VkDescriptorSet set, uint32_t place, VkSampler sampler, VkImageView view, VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    const VkDescriptorImageInfo info{sampler, view, layout};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set; write.dstBinding = 0; write.dstArrayElement = place; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &info;
+    vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
+}
+
+// The images and sets of the post effects, made the first time a view uses one.
+bool EnsurePost(Target& t, std::string& err) {
+    if (t.presentSet) return true;
+    const uint32_t w = uint32_t(t.w), h = uint32_t(t.h), bw = (std::max)(w / 2, 1u), bh = (std::max)(h / 2, 1u);
+    const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT;
+    auto level = [](uint32_t size, int i) { return (std::max)(size >> (i + 1), 1u); };
+    auto made = [&](Shared& image, VkFramebuffer& fb, uint32_t iw, uint32_t ih) { return MakeImage(image, iw, ih, 1, half, err) && MakeFramebuffer(S.scatterPass, {image.view}, iw, ih, fb, err); };
+    if (!MakeImage(t.hdr, w, h, 1, half, err) || !MakeImage(t.ldr, w, h, 1, kFormats[0], err) || !made(t.half_, t.fbHalf, bw, bh) || !made(t.bright, t.fbBright, bw, bh) || !made(t.glow, t.fbGlow, bw, bh) ||
+        !MakeFramebuffer(S.hdrPass, {t.hdr.view, t.img[1].view}, w, h, t.fbHdr, err) || !MakeFramebuffer(S.ldrPass, {t.ldr.view}, w, h, t.fbLdr, err) || !MakeFramebuffer(S.presentPass, {t.img[0].view}, w, h, t.fbPresent, err)) return false;
+    for (int i = 0; i < 5; ++i)
+        if (!made(t.blurAcross[i], t.fbAcross[i], level(bw, i), level(bh, i)) || !made(t.blurDown[i], t.fbDown[i], level(bw, i), level(bh, i))) return false;
+    auto set = [&](VkDescriptorSet& out, std::initializer_list<VkImageView> views) -> bool {
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.fxLayout;
+        VKCHECK(vkAllocateDescriptorSets(S.device, &da, &out));
+        for (uint32_t i = 0; i < kFxInputs; ++i) SetInput(out, i, S.linearClamp, S.textures[0].view);
+        uint32_t i = 0;
+        for (VkImageView v : views) SetInput(out, i++, S.linearClamp, v);
+        return true;
+    };
+    if (!set(t.halfSet, {t.hdr.view}) || !set(t.brightSet, {t.hdr.view}) || !set(t.glowSet, {t.blurDown[0].view, t.blurDown[1].view, t.blurDown[2].view, t.blurDown[3].view, t.blurDown[4].view}) ||
+        !set(t.compositeSet, {t.hdr.view, t.half_.view}) || !set(t.presentSet, {t.ldr.view})) return false;
+    for (int i = 0; i < 5; ++i)
+        if (!set(t.acrossSet[i], {i ? t.blurDown[i - 1].view : t.bright.view}) || !set(t.downSet[i], {t.blurAcross[i].view})) return false;
+    SetInput(t.compositeSet, 4, S.linearClamp, t.glow.view);
+    return true;
+}
+
 // One target per (context, size): several viewports of different sizes keep their images instead of rebuilding each redraw.
 Target* GetTarget(int w, int h, std::string& err) {
     const HGLRC ctx = wglGetCurrentContext();
@@ -1188,11 +1274,54 @@ void BeginPass(VkCommandBuffer c, VkRenderPass pass, VkFramebuffer framebuffer, 
     vkCmdSetScissor(c, 0, 1, &sc);
 }
 
+// The effect passes: from the linear picture to the shared one.
+void RecordPost(Target& t, const ViewFrame& f, bool glass) {
+    const PostEffects& p = f.post;
+    const uint32_t w = uint32_t(t.w), h = uint32_t(t.h), bw = (std::max)(w / 2, 1u), bh = (std::max)(h / 2, 1u);
+    auto pass = [&](VkRenderPass render, VkFramebuffer fb, uint32_t pw, uint32_t ph, VkPipeline pipeline, VkDescriptorSet inputs, const FxValues& values) {
+        const VkClearValue clear{};
+        BeginPass(t.cmd, render, fb, pw, ph, &clear, 1);
+        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        const VkDescriptorSet sets[2] = {inputs, t.lightSet};
+        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.fxPipelineLayout, 0, 2, sets, 0, nullptr);
+        vkCmdPushConstants(t.cmd, S.fxPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof values, &values);
+        vkCmdDraw(t.cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(t.cmd);
+    };
+    const bool glow = p.bloom > 0 || p.flare > 0, depth = p.depthOfField > 0 && !(f.projection[15] > 0.5f);   // no depth of field in orthographic views
+    if (glow) {
+        const FxValues bright{{{float(bw), float(bh), 1.0f / w, 1.0f / h}, {p.bloom > 0 ? p.bloomThreshold : p.flareThreshold, 0, 0, 0}}};
+        pass(S.scatterPass, t.fbBright, bw, bh, S.brightPipeline, t.brightSet, bright);
+        const float kernel[5] = {6, 10, 14, 18, 22};
+        for (int i = 0; i < 5; ++i) {
+            const uint32_t lw = (std::max)(bw >> (i + 1), 1u), lh = (std::max)(bh >> (i + 1), 1u);
+            const FxValues across{{{float(lw), float(lh), 1, 0}, {kernel[i], 0, 0, 0}}}, down{{{float(lw), float(lh), 0, 1}, {kernel[i], 0, 0, 0}}};
+            pass(S.scatterPass, t.fbAcross[i], lw, lh, S.acrossPipeline, t.acrossSet[i], across);
+            pass(S.scatterPass, t.fbDown[i], lw, lh, S.acrossPipeline, t.downSet[i], down);
+        }
+        const FxValues sum{{{float(bw), float(bh), 0, 0}, {p.bloom, p.bloomRadius, 0, 0}, {p.flare, p.flareStreak, float(w) / float(h), 0}}};
+        pass(S.scatterPass, t.fbGlow, bw, bh, S.glowPipeline, t.glowSet, sum);
+    }
+    if (depth) {
+        const FxValues half{{{float(bw), float(bh), 1.0f / w, 1.0f / h}}};
+        pass(S.scatterPass, t.fbHalf, bw, bh, S.halfPipeline, t.halfSet, half);
+    }
+    const FxValues composite{{{float(w), float(h), float(p.toneMap), glow ? 1.0f : 0.0f},
+                              {depth ? p.depthOfField : 0.0f, p.focusDistance, p.bokeh ? 1.0f : 0.0f, p.bokeh ? std::floor(p.bokehBlades + 0.5f) : 0.0f},
+                              {p.bokehHighlights, p.colourCorrect ? 1.0f : 0.0f, glass ? 1.0f : 0.0f, p.hue * 3.14159265f / 180.0f},
+                              {p.brightness, p.contrast, p.gamma, p.saturation},
+                              {p.vibrance, p.temperature, p.tint, 0},
+                              {p.gain[0], p.gain[1], p.gain[2], 0}}};
+    pass(S.ldrPass, t.fbLdr, w, h, S.compositePipeline, t.compositeSet, composite);
+    const FxValues present{{{float(w), float(h), p.antiAliasing ? 1.0f : 0.0f, p.chromaticAberration * 0.02f}, {p.vignette, (std::min)(p.vignetteSize, 0.95f), 0, 0}}};
+    pass(S.presentPass, t.fbPresent, w, h, S.presentPipeline, t.presentSet, present);
+}
+
 // `source` replaces the post set (the bounce light blurs); `traced` adds the ray tracing set.
 void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebuffer framebuffer, VkPipeline pipeline, VkDescriptorSet source = VK_NULL_HANDLE, bool traced = false) {
     const VkClearValue clear[2] = {};
     const bool halved = pass == S.bouncePass;
-    BeginPass(c, pass, framebuffer, uint32_t(halved ? (std::max)(t.w / 2, 1) : t.w), uint32_t(halved ? (std::max)(t.h / 2, 1) : t.h), clear, pass == S.pass ? 2u : 1u);
+    BeginPass(c, pass, framebuffer, uint32_t(halved ? (std::max)(t.w / 2, 1) : t.w), uint32_t(halved ? (std::max)(t.h / 2, 1) : t.h), clear, pass == S.pass || pass == S.hdrPass ? 2u : 1u);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const VkDescriptorSet sets[3] = {source ? source : t.postSet, t.lightSet, t.raySet};
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, traced ? S.rayPipelineLayout : S.postPipelineLayout, 0, traced ? 3u : 2u, sets, 0, nullptr);
@@ -1210,6 +1339,8 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     lights.trace[0] = bounce ? 1.0f : 0.0f; lights.trace[1] = mirrors ? 1.0f : 0.0f;
     lights.trace[2] = float((std::min)((std::max)(f.bounceRays, 0), 64)); lights.trace[3] = float((std::min)((std::max)(f.reflectionRays, 0), 64));
     lights.trace2[0] = f.bounceStrength;
+    const bool post = PostOn(f.post);
+    lights.shadowing[3] = post ? 1.0f : 0.0f;
     // see-through surfaces leave the opaque passes (and cast no shadow); they are drawn after them
     std::vector<DrawItem> opaque, clear_;
     std::vector<uint32_t> opaqueNumber, clearNumber;
@@ -1243,6 +1374,12 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     if (scatters && !EnsureScatter(t, err)) return false;
     if (glass && !EnsureGlass(t, err)) return false;
     SetGlassInputs(t, scatters ? t.scatteredSet : t.postSet, glass);
+    if (post) {
+        if (!EnsurePost(t, err)) return false;
+        SetInput(t.compositeSet, 2, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        if (glass) SetInput(t.compositeSet, 3, S.pointSampler, t.glassDepth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        else SetInput(t.compositeSet, 3, S.pointSampler, S.textures[0].view);
+    }
     Sampled(t.lightSet, 7, S.pointSampler, scatters ? t.backDepth.view : S.textures[0].view, scatters ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : readable);
     if (!Fill(t.extras, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, extras.data(), extras.size() * sizeof(GpuExtra), err)) return false;
     const VkDescriptorBufferInfo extraInfo{t.extras.buffer, 0, VK_WHOLE_SIZE};
@@ -1364,8 +1501,9 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
         vkCmdEndRenderPass(t.cmd);
     }
     const VkDescriptorSet finished = scatters ? t.scatteredSet : VK_NULL_HANDLE;
-    if (rays && (mirrors || bent)) FullScreen(t.cmd, t, S.pass, t.framebuffer, S.tracedFinalPipeline, finished, true);
-    else FullScreen(t.cmd, t, S.pass, t.framebuffer, S.finalPipeline, finished);
+    const bool traced = rays && (mirrors || bent);
+    FullScreen(t.cmd, t, post ? S.hdrPass : S.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : S.tracedFinalPipeline) : (post ? S.finalHdrPipeline : S.finalPipeline), finished, traced);
+    if (post) RecordPost(t, f, glass);
     VKCHECK(vkEndCommandBuffer(t.cmd));
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;   // only the last pass touches the shared images
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1507,6 +1645,11 @@ void InteropShutdown() {
         if (S.scatterPipeline) vkDestroyPipeline(S.device, S.scatterPipeline, nullptr);
         if (S.meshScatterPipeline) vkDestroyPipeline(S.device, S.meshScatterPipeline, nullptr);
         if (S.backPipeline) vkDestroyPipeline(S.device, S.backPipeline, nullptr);
+        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
+        if (S.fxPipelineLayout) vkDestroyPipelineLayout(S.device, S.fxPipelineLayout, nullptr);
+        if (S.fxLayout) vkDestroyDescriptorSetLayout(S.device, S.fxLayout, nullptr);
+        if (S.linearClamp) vkDestroySampler(S.device, S.linearClamp, nullptr);
         if (S.meshScatterPass) vkDestroyRenderPass(S.device, S.meshScatterPass, nullptr);
         if (S.scatterPass) vkDestroyRenderPass(S.device, S.scatterPass, nullptr);
         for (VkPipeline p : {S.bouncePipeline, S.blurPipeline1, S.blurPipeline2, S.tracedFinalPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);

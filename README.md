@@ -67,6 +67,18 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
 
+## Post effects
+
+**Application.XsiVkPostSettings()** (also in the **Vulkan View Options** menu) adds and opens them on the scene root,
+after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**, **vignette**, **chromatic aberration**,
+**anti-aliasing** (FXAA, the only one on by default), the **tone map** (ACES, AgX, standard) and **color correction**.
+
+- Depth of field focuses on what is in the middle of the view, or at the distance you set; perspective views only.
+- The effects work on this viewport's picture. Softimage's grid, wireframe and manipulators are not affected, and
+  the effects do not change renders.
+- Bloom and lens flare come from what is brighter than the threshold: emission, highlights, the HDR background. The
+  tone map applies to PBR materials and the HDR background; Phong and constant colours keep theirs.
+
 ## Shadows, occlusion, reflections and bounce light
 
 `Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the

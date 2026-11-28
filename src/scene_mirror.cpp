@@ -1027,6 +1027,53 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
     return true;
 }
 
+namespace {
+
+// The scene root's XsiVkPostEffects property. Without it only anti-aliasing is on.
+void MirrorPostEffects(PostEffects& post) {
+    post = PostEffects{};
+    const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkPostEffects"));
+    if (!settings.IsValid()) { post.antiAliasing = 1; return; }
+    auto number = [&](const wchar_t* name, double fallback) {
+        const CValue v = settings.GetParameterValue(name);
+        return float(v.IsEmpty() ? fallback : double(v));
+    };
+    auto on = [&](const wchar_t* name, bool fallback) {
+        const CValue v = settings.GetParameterValue(name);
+        return v.IsEmpty() ? fallback : bool(v);
+    };
+    post.antiAliasing = on(L"AntiAliasing", true) ? 1 : 0;
+    post.toneMap = int(number(L"ToneMap", 0));
+    post.bloom = on(L"Bloom", false) ? number(L"BloomStrength", 0.3) : 0.0f;
+    post.bloomThreshold = number(L"BloomThreshold", 1.0);
+    post.bloomRadius = number(L"BloomRadius", 0.3);
+    post.flare = on(L"LensFlare", false) ? number(L"FlareStrength", 0.5) : 0.0f;
+    post.flareStreak = number(L"FlareStreak", 0.5);
+    post.flareThreshold = number(L"FlareThreshold", 1.5);
+    post.bokeh = on(L"Bokeh", false) ? 1 : 0;
+    post.depthOfField = on(L"DepthOfField", false) || post.bokeh ? number(L"DofStrength", 1.0) : 0.0f;
+    post.focusDistance = number(L"FocusDistance", 0.0);
+    post.bokehBlades = number(L"BokehBlades", 6);
+    post.bokehHighlights = number(L"BokehHighlights", 0.6);
+    post.vignette = on(L"Vignette", false) ? number(L"VignetteStrength", 0.5) : 0.0f;
+    post.vignetteSize = number(L"VignetteSize", 0.45);
+    post.chromaticAberration = on(L"ChromaticAberration", false) ? number(L"ChromaStrength", 0.5) : 0.0f;
+    post.colourCorrect = on(L"ColorCorrection", false) ? 1 : 0;
+    post.brightness = number(L"Brightness", 0.0);
+    post.contrast = number(L"Contrast", 1.0);
+    post.gamma = number(L"Gamma", 1.0);
+    post.saturation = number(L"Saturation", 1.0);
+    post.vibrance = number(L"Vibrance", 0.0);
+    post.hue = number(L"Hue", 0.0);
+    post.temperature = number(L"Temperature", 0.0);
+    post.tint = number(L"Tint", 0.0);
+    post.gain[0] = number(L"RedGain", 1.0);
+    post.gain[1] = number(L"GreenGain", 1.0);
+    post.gain[2] = number(L"BlueGain", 1.0);
+}
+
+}  // namespace
+
 void MirrorEffects(ViewFrame& frame) {
     const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
     auto number = [&](const wchar_t* name, double fallback) {
@@ -1054,6 +1101,7 @@ void MirrorEffects(ViewFrame& frame) {
     frame.bounceStrength = float(number(L"BounceStrength", 1.0));
     frame.refraction = on(L"Refraction", true) ? 1 : 0;
     frame.refractionRays = on(L"RayRefraction", true) ? int(number(L"RefractionRays", 4)) : 0;
+    MirrorPostEffects(frame.post);
 }
 
 CRefArray MirrorOverlayObjects() {

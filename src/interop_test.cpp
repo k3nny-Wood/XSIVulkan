@@ -510,6 +510,68 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         Check(at(0.3f, 0.0f).c[1] > at(0.3f, 0.0f).c[0] + 40 && at(-0.3f, 0.0f).c[0] > at(-0.3f, 0.0f).c[1] + 40, "rough glass by rays still shows what is behind");
     }
     f.refraction = 0; f.refractionRays = 0;
+    {   // post effects, on two flat walls seen straight on
+        const std::vector<DrawItem> walls{reds, greens};
+        f.lightCount = 0;
+        auto reset = [&]() { f.post = PostEffects{}; };
+        auto same = [&](const Px& a, int r, int g, int b) { return abs(int(a.c[0]) - r) <= 3 && abs(int(a.c[1]) - g) <= 3 && abs(int(a.c[2]) - b) <= 3; };
+        f.post.antiAliasing = 1; draw(walls);
+        Check(same(at(-0.5f, 0.0f), 255, 0, 0) && same(at(0.5f, 0.0f), 0, 255, 0) && same(at(0.97f, 0.0f), 51, 77, 102), "anti-aliasing leaves flat colours and the host's picture as they are");
+        DrawItem grey = Item(80, 200, 200, 200); grey.color[3] = 0.0f;
+        reset(); f.post.colourCorrect = 1; f.post.contrast = f.post.gamma = f.post.saturation = 1; f.post.gain[0] = f.post.gain[1] = f.post.gain[2] = 1;
+        draw({grey, greens});
+        Check(same(at(-0.5f, 0.0f), 200, 200, 200), "neutral colour correction changes nothing (flat colours are not tone mapped)");
+        f.post.saturation = 0; draw(walls);
+        Check(abs(int(at(-0.5f, 0.0f).c[0]) - int(at(-0.5f, 0.0f).c[1])) <= 2, "no saturation turns red grey");
+        f.post.saturation = 1; f.post.brightness = -0.5f; draw({grey, greens});
+        Check(at(-0.5f, 0.0f).c[0] < 90, "brightness darkens");
+        reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
+        quad(84, receiver, 0, 0, 1);
+        DrawItem wide = Item(84, 200, 200, 200); wide.color[3] = 0.0f; wide.model[0] = wide.model[5] = 1.2f;
+        draw({wide});
+        Check(at(0.0f, 0.0f).c[0] > 190 && at(0.93f, 0.93f).c[0] < 80, "the vignette darkens the corners, not the middle");
+        draw({reds});
+        Check(at(0.93f, 0.93f).c[2] < 60, "and the host's own picture in the corners");
+        reset(); f.post.chromaticAberration = 3.0f; draw(walls);
+        const Px fringe = at(0.0f, 0.75f);
+        draw(walls);
+        Check(same(at(0.0f, 0.0f), at(0.0f, 0.0f).c[0], at(0.0f, 0.0f).c[1], 0) && same(at(-0.5f, 0.0f), 255, 0, 0), "chromatic aberration leaves flat areas");
+        // a bright emitting square: glow spreads around it
+        const float small_[4][3] = {{-0.15f, -0.15f, 0}, {0.15f, -0.15f, 0}, {0.15f, 0.15f, 0}, {-0.15f, 0.15f, 0}};
+        quad(85, small_, 0, 0, 1);
+        DrawItem lamp = Item(85, 0, 0, 0); lamp.pbr = 1; lamp.roughness = 1.0f; lamp.specularBias = -1.0f; lamp.emission[0] = lamp.emission[1] = lamp.emission[2] = 8.0f;
+        reset(); f.post.antiAliasing = 1; draw({lamp});
+        const Px dark = at(0.25f, 0.0f);
+        reset(); f.post.bloom = 1.0f; f.post.bloomThreshold = 1.0f; f.post.bloomRadius = 0.5f; draw({lamp});
+        const Px halo = at(0.25f, 0.0f), core = at(0.0f, 0.0f);
+        Check(halo.c[0] > dark.c[0] + 20 && core.c[0] > 230, "bloom glows around a bright surface, over the host's picture");
+        f.post.bloomThreshold = 50.0f; draw({lamp});
+        Check(abs(int(at(0.25f, 0.0f).c[0]) - int(dark.c[0])) <= 4, "nothing below the threshold glows");
+        reset(); f.post.flare = 1.5f; f.post.flareStreak = 2.0f; f.post.flareThreshold = 1.0f; draw({lamp});
+        Check(at(0.4f, 0.0f).c[2] > dark.c[2] + 8, "the lens flare streaks sideways");
+        reset(); f.post.toneMap = 2; lamp.emission[0] = lamp.emission[1] = lamp.emission[2] = 0.5f; draw({lamp});
+        const Px standard = at(0.0f, 0.0f);
+        f.post.toneMap = 1; draw({lamp});
+        Check(abs(int(standard.c[0]) - 188) <= 4 && abs(int(at(0.0f, 0.0f).c[0]) - int(standard.c[0])) > 8, "the tone map can be chosen");
+        // depth of field, in a perspective view: a near edge out of focus blurs, the same edge in focus stays sharp
+        ViewFrame keep = f;
+        const float focal = 1.7320508f, nearZ = 0.1f, farZ = 100.0f;
+        std::memset(f.projection, 0, sizeof f.projection);
+        f.projection[0] = f.projection[5] = focal; f.projection[10] = -(farZ + nearZ) / (farZ - nearZ); f.projection[11] = -1.0f; f.projection[14] = -2.0f * farZ * nearZ / (farZ - nearZ);
+        f.view[14] = -3.0f;
+        DrawItem r2 = reds, g2 = greens;
+        const float edge = 0.03f * focal / 3.0f;   // just beside the border between the walls, on screen
+        reset(); f.post.depthOfField = 2.0f; f.post.focusDistance = 3.0f; draw({r2, g2});
+        const Px sharp = at(edge * 9.0f / 16.0f, 0.0f);
+        f.post.focusDistance = 0.8f; draw({r2, g2});
+        const Px soft = at(edge * 9.0f / 16.0f, 0.0f);
+        Check(sharp.c[0] < 20 && soft.c[0] > sharp.c[0] + 30, "depth of field blurs what is out of focus");
+        f.post.focusDistance = 0.0f; draw({r2, g2});
+        Check(at(edge * 9.0f / 16.0f, 0.0f).c[0] < 20, "focus on the middle of the view by itself");
+        f.post.focusDistance = 0.8f; f.post.bokeh = 1; f.post.bokehBlades = 6; f.post.bokehHighlights = 0.6f; draw({r2, g2});
+        Check(at(edge * 9.0f / 16.0f, 0.0f).c[0] > 30, "bokeh blurs too");
+        f = keep; reset();
+    }
     InteropClearMeshes();
     printf("effect checks done\n");
     if (!InteropHasRayTracing()) { printf("ray tracing not available: skipped\n"); return; }
@@ -604,6 +666,8 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
         const int w = 200 + (n / 3) % 11 * 97, h = 150 + (n / 5) % 7 * 83;   // eleven by seven sizes, one of them odd
         f.shadowLights = (n / 7) % 4; f.occlusion = (n / 2) & 1; f.reflections = (n / 3) & 1; f.groundShadow = (n / 4) & 1;
         f.bounceRays = (n / 5) & 1 ? 2 : 0; f.reflectionRays = (n / 6) & 1 ? 2 : 0;
+        f.post = PostEffects{};
+        f.post.antiAliasing = (n / 2) & 1; f.post.bloom = (n / 3) & 1 ? 0.5f : 0.0f; f.post.flare = (n / 8) & 1 ? 0.5f : 0.0f; f.post.depthOfField = (n / 10) & 1 ? 1.0f : 0.0f; f.post.vignette = (n / 12) & 1 ? 0.5f : 0.0f;
         f.refraction = (n / 9) & 1; f.refractionRays = (n / 11) & 1 ? 2 : 0; b.transmission = (n / 13) & 1 ? 0.8f : 0.0f; b.pbr = 1;
         if (n % 4 == 0) { for (uint32_t i = 0; i < vc; ++i) v[i * 8 + 1] = 0.08f * sinf(v[i * 8] * 9 + n * 0.1f) * cosf(v[i * 8 + 2] * 7); if (!InteropSetMesh(70, v.data(), vc, nullptr, 0, err)) ++bad; }
         if (n == 120) { InteropRemoveMesh(70); if (!InteropSetMesh(70, v.data(), vc, idx.data(), ic, err)) ++bad; }
@@ -627,6 +691,9 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
     b.transmission = 1.0f; b.pbr = 1; b.roughness = 0.1f; f.refraction = 1; f.refractionRays = 0; timed("+ refraction (screen space)");
     if (InteropHasRayTracing()) { f.refractionRays = 4; timed("+ refraction, ray traced (4)"); }
+    f.refraction = 0; b.transmission = 0; f.refractionRays = 0; f.post = PostEffects{}; f.post.antiAliasing = 1; timed("+ anti-aliasing");
+    f.post.bloom = 0.5f; f.post.bloomThreshold = 1.0f; timed("+ bloom");
+    f.post.depthOfField = 1.0f; f.post.bokeh = 1; timed("+ depth of field, bokeh");
     InteropClearMeshes();
     printf("stress checks done\n");
 }

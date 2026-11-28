@@ -15,6 +15,21 @@ struct SceneLight {        // world space
     float cosHalfCone;     // spot only
 };
 
+// Effects on the finished picture (after ISX's). All zero: none, and the picture is not touched.
+struct PostEffects {
+    int antiAliasing;            // FXAA
+    int toneMap;                 // PBR light to the screen: 0 ACES (as without effects), 1 AgX, 2 standard (clipped)
+    float bloom, bloomThreshold, bloomRadius;     // strength (0: off); how bright before the tone map; 0 tight .. 1 wide
+    float flare, flareStreak, flareThreshold;     // lens flare strength (0: off), anamorphic streak, threshold without bloom
+    float depthOfField, focusDistance;            // strength (0: off); distance in focus (0: what is in the middle)
+    int bokeh;                   // depth of field with an aperture shape that turns bright points into discs
+    float bokehBlades, bokehHighlights;
+    float vignette, vignetteSize;
+    float chromaticAberration;
+    int colourCorrect;           // the values below apply
+    float brightness, contrast, gamma, saturation, vibrance, hue, temperature, tint, gain[3];   // hue in degrees
+};
+
 struct ViewFrame {
     float view[16];        // column major, OpenGL convention
     float projection[16];
@@ -37,6 +52,7 @@ struct ViewFrame {
     int refraction;        // 1: surfaces with `transmission` show what is behind them, bent (0: they are drawn opaque)
     int refractionRays;    // refraction by ray tracing: rays per rough pixel; 0: from the picture (screen space)
     float groundHeight;
+    PostEffects post;
     int lightCount;        // 0: a headlight at the camera (PBR: none when there is an environment)
     SceneLight lights[kMaxLights];
 };
