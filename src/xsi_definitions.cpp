@@ -150,6 +150,9 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"RayReflections", L"Ray traced reflections", true);
     whole(L"ReflectionRays", L"Rays per rough pixel", 4, 1, 32);
     flag(L"ScreenReflections", L"Screen space reflections", true);
+    flag(L"Refraction", L"Refraction", true);
+    flag(L"RayRefraction", L"Ray traced refraction", true);
+    whole(L"RefractionRays", L"Rays per rough pixel", 4, 1, 16);
     return CStatus::OK;
 }
 
@@ -166,6 +169,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength"});
     group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"ScreenReflections"});
+    group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     return CStatus::OK;
 }
 

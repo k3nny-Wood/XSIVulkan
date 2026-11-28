@@ -75,7 +75,7 @@ void BuildBarrier(VkCommandBuffer c, VkPipelineStageFlags from, VkAccessFlags wr
 
 // Records everything the rays of this frame need and fills the view's ray tracing set. `usable` is false when there is
 // nothing to trace against.
-bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool& usable, std::string& err) {
+bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough, bool& usable, std::string& err) {
     usable = false;
     const VkPipelineStageFlags build = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, shade = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     const VkAccessFlags wrote = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR, reads = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
@@ -109,7 +109,8 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool& usable, st
         }
         VkAccelerationStructureInstanceKHR i{};
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 4; ++col) i.transform.matrix[r][col] = d.model[col * 4 + r];
-        i.instanceCustomIndex = uint32_t(surfaces.size()); i.mask = 0xFF;
+        const bool glass = seeThrough && Transmits(d);
+        i.instanceCustomIndex = uint32_t(surfaces.size()); i.mask = glass ? 2 : 1;   // only the rays through glass see glass
         i.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         i.accelerationStructureReference = a.address;
         instances.push_back(i);
@@ -119,6 +120,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool& usable, st
         s.color[3] = d.pbr ? 2.0f : d.color[3] > 0.5f ? 1.0f : 0.0f;
         s.range[0] = d.firstIndex; s.range[1] = slot.count(d.texture) ? slot[d.texture] : 0;
         s.values[0] = d.roughness; s.values[1] = d.pbr ? d.metallic : 0.0f;
+        s.values[2] = d.ior < 1.0f ? 1.45f : d.ior; s.values[3] = glass ? 1.0f : 0.0f;
         surfaces.push_back(s);
     }
     if (instances.empty()) return true;

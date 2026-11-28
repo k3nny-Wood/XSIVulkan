@@ -8,6 +8,7 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUV;
 layout(location = 0) out vec3 vNormal;
 layout(location = 1) out vec2 vUV;
+layout(location = 2) flat out uint vItem;   // which drawn item this is (its extra material values)
 invariant gl_Position;   // the depth passes and the shading pass must agree exactly
 void main() {
     vec4 c = pc.mvp * vec4(inPosition, 1.0);
@@ -15,4 +16,5 @@ void main() {
     gl_Position = c;           // no Y flip: Vulkan's row 0 is GL texture row 0 (bottom of the screen)
     vNormal = mat3(pc.n0.xyz, pc.n1.xyz, pc.n2.xyz) * inNormal;
     vUV = inUV;
+    vItem = uint(gl_InstanceIndex);
 }

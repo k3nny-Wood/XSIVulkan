@@ -10,6 +10,13 @@ layout(set = 0, binding = 2) uniform sampler2D litMap;
 layout(set = 0, binding = 3) uniform sampler2D reflectMap;
 layout(set = 0, binding = 4) uniform sampler2D normalsMap;
 layout(set = 0, binding = 5) uniform sampler2D hostDepthMap;
+// the see-through surfaces nearest to the eye, drawn apart (white pixels while there are none: scene.trace2.y is 0)
+layout(set = 0, binding = 6) uniform sampler2D glassDepthMap;
+layout(set = 0, binding = 7) uniform sampler2D glassLitMap;
+layout(set = 0, binding = 8) uniform sampler2D glassReflectMap;
+layout(set = 0, binding = 9) uniform sampler2D glassNormalsMap;   // a: index of refraction, negative seen from inside
+layout(set = 0, binding = 10) uniform sampler2D glassTintMap;     // colour, how much comes through
+layout(set = 0, binding = 11) uniform sampler2D glassHostDepthMap;
 layout(location = 0) out vec4 oColor;
 layout(location = 1) out float oDepth;
 
@@ -93,6 +100,134 @@ vec3 tracedReflection(vec3 p, vec3 n, vec3 v, float roughness) {
 }
 #endif
 
+// what a surface at p mirrors: traced, found on the screen, or the surroundings
+vec3 mirrored(vec3 p, vec3 n, vec3 v, float roughness) {
+    const vec3 r = reflect(-v, n);
+    vec3 seen = surroundings(r, roughness);
+    const float sharp = 1.0 - smoothstep(0.35, 0.7, roughness);
+#ifdef RAY_TRACED
+    if (scene.trace.y > 0.5) {
+        const float worth = 1.0 - smoothstep(0.65, 0.9, roughness);   // very rough surfaces take the blurred environment
+        if (worth > 0.0) seen = mix(seen, tracedReflection(p, n, v, roughness), worth);
+        return seen;
+    }
+#endif
+    if (scene.effects.y > 0.5 && sharp > 0.0 && (scene.info.w > 0.5 || r.z < 0.9)) {
+        const vec4 hit = screenTrace(p, n, r, roughness);
+        seen = mix(seen, hit.rgb, hit.a * sharp);
+    }
+    return seen;
+}
+
+// ---- refraction (after ISX's): what comes through a see-through surface. rgb: the light, a: how much of it is something
+// rather than the empty background, which then shows through
+vec4 emptyAlong(vec3 viewDirection, float roughness) {
+    if (scene.exposure.z < 0.5) return vec4(0.0);   // no background of our own here: the host's shows
+    const vec2 at_ = panoramaAt(turned(toWorld(viewDirection)));
+    const float blur = max(scene.exposure.y, roughness);
+    const vec3 c = blur > 0.0 ? textureLod(environmentMap, at_, blur * scene.environment.w).rgb : textureLod(panorama, at_, 0.0).rgb;
+    return vec4(c * scene.environment.y, 1.0);
+}
+
+// from the picture: what the bent ray reaches at about the distance of what is behind
+vec4 throughScreen(vec3 p, vec3 r, float roughness) {
+    const vec2 straight = screenOf(p);
+    const float radius = scene.sizes.x;
+    const float behind = textureLod(depthMap, straight, 0.0).r;
+    const float reach = behind >= 0.999999 ? radius * 0.5 : clamp(length(at(straight) - p), radius * 0.02, radius * 0.5);
+    vec2 uv = clamp(screenOf(p + r * reach), vec2(0.002), vec2(0.998));
+    if (textureLod(litMap, uv, 0.0).a > 0.5 && at(uv).z > p.z + 1e-3 * abs(p.z)) uv = straight;   // in front of the glass
+    const float spread = roughness * roughness * 64.0;   // pixels
+    const int taps = spread > 0.5 ? 12 : 1;
+    vec4 sum = vec4(0.0);
+    for (int i = 0; i < taps; ++i) {
+        const float a = float(i) * 2.399963 + noise(gl_FragCoord.xy) * 6.2831853, d = taps > 1 ? sqrt((float(i) + 0.5) / float(taps)) * spread : 0.0;
+        const vec2 q = uv + vec2(cos(a), sin(a)) * d / scene.info.xy;
+        sum += textureLod(litMap, q, 0.0).a > 0.5 ? vec4(radianceAt(q, r), 1.0) : emptyAlong(r, roughness);
+    }
+    return sum / float(taps);
+}
+
+#ifdef RAY_TRACED
+vec3 scattered(vec3 n, float roughness, vec2 random) {   // a microfacet normal of a rough surface
+    const float a = roughness * roughness, angle = 6.2831853 * random.x;
+    const float cosT = sqrt((1.0 - random.y) / (1.0 + (a * a - 1.0) * random.y)), sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    const vec3 t = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n)), b = cross(n, t);
+    return normalize(t * (cos(angle) * sinT) + b * (sin(angle) * sinT) + n * cosT);
+}
+
+// follows a ray that went into glass (world space) through any further glass until it finds something
+vec4 throughRays(vec3 from, vec3 direction, bool inside, float roughness) {
+    vec3 o = from, d = direction, kept = vec3(1.0);
+    const float step_ = scene.sizes.x * 0.0005;
+    for (int bounce = 0; bounce < 8; ++bounce) {
+        const Nearest hit = nearestAlong(o, d);
+        if (!hit.hit) break;
+        const vec3 q = o + d * hit.t;
+        if (hit.glass) {   // bent again where it leaves (or enters another piece); light that cannot leave is mirrored inside
+            vec3 turn = reflect(d, hit.normal);
+            const vec3 bent = refract(d, hit.normal, inside ? max(hit.ior, 1.0) : 1.0 / max(hit.ior, 1.0));
+            if (dot(bent, bent) > 1e-6) {
+                if (!inside) kept *= hit.colour;   // a piece's colour is taken where the ray goes into it
+                inside = !inside;
+                turn = bent;
+            }
+            d = normalize(turn);
+            o = q + d * step_;
+            continue;
+        }
+        const vec3 seen = (scene.view * vec4(q, 1.0)).xyz;
+        const vec2 uv = screenOf(seen);
+        // on the screen and not hidden there: that pixel, with all its lighting
+        if (uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0 && textureLod(litMap, uv, 0.0).a > 0.5 && abs(at(uv).z - seen.z) < scene.sizes.x * 0.01)
+            return vec4(kept * radianceAt(uv, normalize(mat3(scene.view) * d)), 1.0);
+        return vec4(kept * radianceAlong(o, d, roughness), 1.0);
+    }
+    const vec4 empty = emptyAlong(normalize(mat3(scene.view) * d), roughness);
+    return vec4(kept * empty.rgb, empty.a);
+}
+#endif
+
+void glass(vec2 uv, float depth) {
+    oDepth = textureLod(glassHostDepthMap, uv, 0.0).r;
+    const vec3 p = viewAt(uv, depth);
+    const vec4 normal = textureLod(glassNormalsMap, uv, 0.0), gloss = textureLod(glassReflectMap, uv, 0.0), tint = textureLod(glassTintMap, uv, 0.0);
+    const vec3 n = normalize(normal.xyz), v = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-p);
+    const float ior = max(abs(normal.a), 1.0), roughness = gloss.a, f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    const bool front = normal.a > 0.0;
+    const float eta = front ? 1.0 / ior : ior;
+    const float fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    const vec3 passes = tint.a * (1.0 - fresnel) * tint.rgb;   // the share of what is behind that comes through
+    const vec3 seen = mirrored(p, n, v, roughness);
+    vec4 behind = vec4(0.0);
+    bool byRays = false;
+#ifdef RAY_TRACED
+    if (scene.trace2.z > 0.5) {
+        byRays = true;
+        const int rays = roughness > 0.08 ? max(int(scene.trace2.w), 1) : 1;
+        const vec3 wn = toWorld(n), wv = toWorld(v), from = (scene.inverseView * vec4(p, 1.0)).xyz;
+        const float turn = noise(gl_FragCoord.xy);
+        for (int i = 0; i < rays; ++i) {
+            vec3 h = rays > 1 ? scattered(wn, roughness, fract(vec2((float(i) + turn) / float(rays), float(i) * 0.618034 + turn * 7.31))) : wn;
+            if (dot(h, wv) <= 0.0) h = wn;
+            const vec3 r = refract(-wv, h, eta);
+            if (dot(r, r) < 1e-6) { behind += vec4(seen, 1.0); continue; }   // no way out: mirrored inside
+            const vec3 d = normalize(r);
+            behind += min(throughRays(from + d * scene.sizes.x * 0.0005, d, front, roughness), vec4(16.0));
+        }
+        behind /= float(rays);
+    }
+#endif
+    if (!byRays) {
+        const vec3 r = refract(-v, n, eta);
+        behind = dot(r, r) < 1e-6 ? vec4(seen, 1.0) : throughScreen(p, normalize(r), roughness);
+    }
+    const vec3 colour = textureLod(glassLitMap, uv, 0.0).rgb + gloss.rgb * seen + passes * behind.rgb;
+    // where the empty background is behind, the host's own picture shows through by that much
+    const float cover = 1.0 - clamp(dot(passes, vec3(1.0 / 3.0)) * (1.0 - behind.a), 0.0, 0.995);
+    oColor = vec4(clamp(toScreen(filmic(colour * scene.exposure.x)) / cover, 0.0, 1.0), cover);
+}
+
 // how dark the shadow catcher is here: the share of the light falling on level ground that is shadowed
 float groundDarkness(vec3 p, vec3 up) {
     float total = 0.0, blocked = 0.0;
@@ -109,27 +244,17 @@ float groundDarkness(vec3 p, vec3 up) {
 void main() {
     const vec2 uv = gl_FragCoord.xy / scene.info.xy;
     const vec4 lit = textureLod(litMap, uv, 0.0);
+    if (scene.trace2.y > 0.5) {
+        const float front = textureLod(glassDepthMap, uv, 0.0).r;
+        if (front < 0.999999 && front <= textureLod(depthMap, uv, 0.0).r) { glass(uv, front); return; }
+    }
     if (lit.a > 0.5) {   // a mesh
         oDepth = textureLod(hostDepthMap, uv, 0.0).r;
         if (lit.a < 1.5) { oColor = vec4(lit.rgb, 1.0); return; }
         const vec3 p = at(uv), n = normalize(textureLod(normalsMap, uv, 0.0).xyz);
         const vec3 v = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-p);
         const vec4 gloss = textureLod(reflectMap, uv, 0.0);
-        const vec3 r = reflect(-v, n);
-        vec3 seen = surroundings(r, gloss.a);
-        const float sharp = 1.0 - smoothstep(0.35, 0.7, gloss.a);
-        bool traced = false;
-#ifdef RAY_TRACED
-        if (scene.trace.y > 0.5) {
-            const float worth = 1.0 - smoothstep(0.65, 0.9, gloss.a);   // very rough surfaces take the blurred environment
-            if (worth > 0.0) seen = mix(seen, tracedReflection(p, n, v, gloss.a), worth);
-            traced = true;
-        }
-#endif
-        if (!traced && scene.effects.y > 0.5 && sharp > 0.0 && (scene.info.w > 0.5 || r.z < 0.9)) {
-            const vec4 hit = screenTrace(p, n, r, gloss.a);
-            seen = mix(seen, hit.rgb, hit.a * sharp);
-        }
+        const vec3 seen = mirrored(p, n, v, gloss.a);
         oColor = vec4(toScreen(filmic((lit.rgb + gloss.rgb * seen) * scene.exposure.x)), 1.0);
         return;
     }

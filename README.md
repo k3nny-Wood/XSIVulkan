@@ -46,6 +46,27 @@ After editing a shader: `python tools/mkshaders.py`.
 Expected in step 4: polygon meshes drawn grey and lit from the camera, on top of XSI's grid; selected objects with
 XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn by XSI.
 
+## Cycles materials (Sycles add-on), subsurface scattering and refraction
+
+A material whose Surface is the Sycles **cycPrincipledBSDF**, **cycSubsurfaceScattering**, **cycGlassBSDF** or
+**cycRefractionBSDF** is shown with PBR shading, so the same material renders in Cycles and displays here. The settings
+of Sycles 2.1 and the renamed ones of 2.4 are both read.
+
+- Read: base colour, metallic, roughness, IOR, specular level and tint, emission and its strength, subsurface weight,
+  radius and scale (X, Y, Z, in scene units, times the weight), transmission weight, images wired to base colour,
+  roughness, metallic and normal (through cycNormalMap).
+- Not read: other Cycles shaders and mixes, procedural textures, mapping nodes, bump, coat, sheen, thin film, alpha,
+  anisotropy, images on other settings, normal map strength.
+- Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. Thin parts
+  return more light, and light falling on their far side comes through, by the thickness measured to the farthest
+  scattering surface behind each pixel (so overlapping scattering objects, and parts seen edge on, are estimates).
+  The Vulkan PBR node has no subsurface or transmission inputs.
+- **Refraction** (after ISX's): see-through surfaces bend what is behind them by their IOR, tinted by the base colour.
+  With ray tracing, rays go into the object, out again and on into the scene, also finding what is off screen; without
+  it, the picture behind is read at a bent position. Rough glass is blurred (rays: several per pixel, with noise).
+  Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
+  Switches are in **Application.XsiVkEffectsSettings()**.
+
 ## Shadows, occlusion, reflections and bounce light
 
 `Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the
@@ -69,6 +90,12 @@ ground shadow.
 - **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
   intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of
   the others. Perspective views show it as the background (switch and blur in the same panel); the grid stays on top.
+- **Cycles background (Sycles add-on):** a **Cycles Background** object whose Surface is a **cycBackground** lights
+  the viewport and shows behind it, with no viewport setting needed. Connect an image to a **cycEnvironmentTexture** and
+  that to Color, or just pick a colour. Strength and, through a **cycMapping** on Vector, the Y rotation follow it. It
+  takes the place of the file, intensity and rotation above; exposure, background switch and blur still apply.
+  Render visibility switches it off. `.hdr` files keep their full range; other formats are read with 8 bits. Not read:
+  other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
 - Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
 
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).

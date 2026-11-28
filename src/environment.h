@@ -14,3 +14,5 @@ struct EnvironmentData {
 
 bool LoadHdr(const std::wstring& path, EnvironmentLevel& image, std::string& err);
 void PrepareEnvironment(const EnvironmentLevel& image, EnvironmentData& out);
+// The same for one colour all around (quick enough to follow a colour being dragged).
+void ConstantEnvironment(const float rgb[3], EnvironmentData& out);

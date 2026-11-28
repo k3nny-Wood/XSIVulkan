@@ -24,7 +24,8 @@ void MirrorTraceToggle();
 // The scene's lights, read at every redraw so that they can be dragged.
 void MirrorLights(ViewFrame& frame);
 
-// The HDR environment set in the scene root's XsiVkEnvironment property (loaded when the file changes).
+// The environment: a Cycles background (Sycles add-on) if the scene has one, else the file set in the scene root's
+// XsiVkEnvironment property. Loaded when the picture changes.
 bool MirrorEnvironment(ViewFrame& frame, std::string& err);
 
 // Shadows, occlusion, reflections and bounce light, from the scene root's XsiVkEffects property (defaults without it).

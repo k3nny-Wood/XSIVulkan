@@ -200,6 +200,13 @@ static void EnvironmentChecks(EnvironmentData& data) {
     bool even = data.specular.size() == 6;
     for (const EnvironmentLevel& l : data.specular) for (size_t i = 0; i < l.rgb.size(); i += 3) even = even && fabsf(l.rgb[i] - 0.5f) < 0.01f;
     Check(even, "and the blurred levels keep its brightness");
+    EnvironmentData one;
+    const float colour[3] = {0.5f, 0.25f, 0.125f};
+    ConstantEnvironment(colour, one);
+    bool same = one.specular.size() == data.specular.size();
+    for (size_t i = 0; same && i < one.specular.size(); ++i) same = one.specular[i].width == data.specular[i].width && one.specular[i].height == data.specular[i].height;
+    for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) same = same && fabsf(one.diffuse[i][k] - data.diffuse[i][k]) < 0.02f;
+    Check(same, "a one colour sky matches the prepared even sky");
     // a sky above, dark below
     for (int y = 16; y < 32; ++y) for (int x = 0; x < 64; ++x) for (int k = 0; k < 3; ++k) flat.rgb[(y * 64 + x) * 3 + k] = 0.0f;
     EnvironmentData half;
@@ -420,6 +427,89 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     Check(Near(at(0.6f, 0.0f), 51, 77, 102), "and leaves the host's picture elsewhere");
     f.groundShadow = 0; draw({Item(55, 200, 200, 200)});
     Check(Near(at(-0.5f, 0.0f), 51, 77, 102), "without it nothing is darkened");
+    // subsurface scattering: light creeps into a shadow, red farthest
+    Identity(f.view); f.view[10] = 1; Identity(f.projection); f.projection[10] = -0.1f;
+    quad(56, receiver, 0, 0, 1); quad(57, blocker, 0, 0, 1);
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    f.shadowLights = 1; f.shadowStrength = 1.0f; f.shadowSoftness = 0.5f; f.occlusion = 0; f.reflections = 0; f.groundShadow = 0;
+    DrawItem skin = Item(56, 255, 255, 255); skin.pbr = 1; skin.roughness = 1.0f; skin.specularBias = -1.0f;
+    DrawItem cover = Item(57, 255, 255, 255); cover.pbr = 1; cover.roughness = 1.0f; cover.specularBias = -1.0f;
+    draw({skin, cover});
+    const Px hardEdge = at(-0.64f, 0.0f), hardLit = at(-0.75f, 0.6f);
+    Check(abs(int(hardEdge.c[0]) - int(hardEdge.c[1])) <= 2, "without scattering the shadow is neutral");
+    skin.subsurface = 1.0f; skin.subsurfaceColor[0] = -1.0f;
+    skin.subsurfaceRadius[0] = 0.2f; skin.subsurfaceRadius[1] = 0.01f; skin.subsurfaceRadius[2] = 0.005f;
+    draw({skin, cover});
+    const Px softEdge = at(-0.64f, 0.0f), softLit = at(-0.75f, 0.6f);
+    Check(softEdge.c[0] > softEdge.c[1] + 12, "red light scatters into the shadow farther than green");
+    Check(softEdge.c[0] > hardEdge.c[0] + 10, "the shadow's edge is brighter in red than without");
+    Check(abs(int(softLit.c[1]) - int(hardLit.c[1])) <= 8 && abs(int(softLit.c[0]) - int(hardLit.c[0])) <= 12, "open lit surface keeps its brightness");
+    skin.subsurfaceColor[0] = 0.0f; skin.subsurfaceColor[1] = 1.0f; skin.subsurfaceColor[2] = 0.0f; draw({skin, cover});
+    Check(at(-0.75f, 0.6f).c[1] > at(-0.75f, 0.6f).c[0] + 60, "the subsurface colour tints what comes out");
+    skin = Item(56, 255, 255, 255); skin.pbr = 1; skin.roughness = 1.0f; skin.specularBias = -1.0f; skin.emission[2] = 2.0f;
+    draw({skin, cover});
+    Check(at(-0.5f, 0.0f).c[2] > at(-0.5f, 0.0f).c[0] + 60, "emission shows in the shadow");
+    f.shadowLights = 0;
+    {   // a thin slab lit from behind: with scattering the light comes through, red first; a thick one stays dark
+        quad(90, receiver, 0, 0, 1);
+        const float far0[4][3] = {{-0.9f, -0.9f, -0.03f}, {0.9f, -0.9f, -0.03f}, {0.9f, 0.9f, -0.03f}, {-0.9f, 0.9f, -0.03f}};
+        const float far1[4][3] = {{-0.9f, -0.9f, -0.8f}, {0.9f, -0.9f, -0.8f}, {0.9f, 0.9f, -0.8f}, {-0.9f, 0.9f, -0.8f}};
+        quad(91, far0, 0, 0, -1); quad(92, far1, 0, 0, -1);
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, 1}, 0};   // shines towards the eye
+        DrawItem front = Item(90, 255, 255, 255); front.pbr = 1; front.roughness = 1.0f; front.specularBias = -1.0f;
+        DrawItem thin = front, thick = front; thin.mesh = 91; thick.mesh = 92;
+        draw({front, thin});
+        const Px dark = at(0.0f, 0.0f);
+        auto scatter = [](DrawItem& d) { d.subsurface = 1.0f; d.subsurfaceColor[0] = -1.0f; d.subsurfaceRadius[0] = 0.05f; d.subsurfaceRadius[1] = 0.012f; d.subsurfaceRadius[2] = 0.006f; };
+        scatter(front); scatter(thin); scatter(thick);
+        draw({front, thin});
+        const Px through = at(0.0f, 0.0f);
+        Check(through.c[0] > dark.c[0] + 60 && through.c[0] > through.c[1] + 40, "light comes through a thin scattering part, red farthest");
+        draw({front, thick});
+        Check(at(0.0f, 0.0f).c[0] < dark.c[0] + 15, "a thick part lets none through");
+        front.subsurface = thin.subsurface = 0.5f; draw({front, thin});
+        Check(at(0.0f, 0.0f).c[0] < through.c[0] - 5 && at(0.0f, 0.0f).c[0] > dark.c[0] + 30, "a smaller weight lets less through");
+    }
+    // refraction: glass with a tilted normal in front of a red (left) and a green (right) wall, seen straight on
+    const float left[4][3] = {{-0.9f, -0.9f, 0}, {0, -0.9f, 0}, {0, 0.9f, 0}, {-0.9f, 0.9f, 0}};
+    const float right[4][3] = {{0, -0.9f, 0}, {0.9f, -0.9f, 0}, {0.9f, 0.9f, 0}, {0, 0.9f, 0}};
+    const float pane[4][3] = {{-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}};
+    quad(80, left, 0, 0, 1); quad(81, right, 0, 0, 1); quad(82, pane, 0.5f, 0, 0.8660254f);
+    DrawItem reds = Item(80, 255, 0, 0), greens = Item(81, 0, 255, 0);
+    reds.color[3] = greens.color[3] = 0.0f;
+    DrawItem window = Item(82, 255, 255, 255); window.pbr = 1; window.roughness = 0.05f; window.transmission = 1.0f; window.ior = 1.5f; window.specularBias = -1.0f;
+    f.lightCount = 0;
+    auto glassChecks = [&](const char* how) {
+        char what[160];
+        auto check = [&](bool ok, const char* text) { snprintf(what, sizeof what, "%s: %s", how, text); Check(ok, what); };
+        draw({reds, greens, window});
+        const Px bentOver = at(0.04f, 0.0f), straight = at(0.3f, 0.0f);
+        check(bentOver.c[0] > bentOver.c[1] + 100, "glass bends the view: the red wall shows right of the border");
+        check(straight.c[1] > straight.c[0] + 100, "further right the green wall shows through");
+        check(Near(at(0.7f, 0.0f), 0, 255, 0) && Near(at(-0.7f, 0.0f), 255, 0, 0), "beside the glass nothing changes");
+        DrawItem tinted = window; tinted.color[0] = 0.0f; tinted.color[2] = 0.0f;
+        draw({reds, greens, tinted});
+        check(at(-0.2f, 0.0f).c[0] < 40 && at(0.3f, 0.0f).c[1] > 100, "green glass keeps red out and lets green through");
+        draw({window});
+        const Px host = at(0.2f, 0.0f);
+        check(abs(int(host.c[0]) - 51) < 20 && abs(int(host.c[1]) - 77) < 20 && abs(int(host.c[2]) - 102) < 20, "over nothing, the host's picture shows through");
+    };
+    f.refraction = 0; draw({reds, greens, window});
+    Check(abs(int(at(0.04f, 0.0f).c[0]) - int(at(0.04f, 0.0f).c[1])) <= 3, "without refraction the glass is opaque");
+    f.refraction = 1; f.refractionRays = 0; glassChecks("screen space");
+    // glass casts no shadow
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}; f.shadowLights = 1;
+    quad(83, receiver, 0, 0, 1);
+    DrawItem lit = Item(83, 200, 200, 200);
+    draw({lit, window});
+    Check(Near(at(-0.65f, 0.0f), 110, 110, 110), "glass casts no shadow");
+    f.shadowLights = 0; f.lightCount = 0;
+    if (InteropHasRayTracing()) {
+        f.refractionRays = 1; glassChecks("ray traced");
+        window.roughness = 0.4f; f.refractionRays = 8; draw({reds, greens, window});
+        Check(at(0.3f, 0.0f).c[1] > at(0.3f, 0.0f).c[0] + 40 && at(-0.3f, 0.0f).c[0] > at(-0.3f, 0.0f).c[1] + 40, "rough glass by rays still shows what is behind");
+    }
+    f.refraction = 0; f.refractionRays = 0;
     InteropClearMeshes();
     printf("effect checks done\n");
     if (!InteropHasRayTracing()) { printf("ray tracing not available: skipped\n"); return; }
@@ -496,6 +586,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     f.lights[2] = SceneLight{2, {0.5f, 0.4f, 0.3f}, {-1.0f, 1.0f, 0.0f}, {0.7f, -0.7f, 0}, 0.8f};
     f.shadowStrength = 1; f.shadowSoftness = 2; f.occlusionRadius = 0.1f; f.occlusionStrength = 1; f.occlusionOnDirect = 0.4f; f.bounceStrength = 1;
     DrawItem a = Item(70, 200, 180, 160); a.pbr = 1; a.roughness = 0.3f; a.metallic = 0.5f;
+    a.subsurface = 0.5f; a.subsurfaceColor[0] = -1.0f; a.subsurfaceRadius[0] = 0.05f; a.subsurfaceRadius[1] = 0.02f; a.subsurfaceRadius[2] = 0.01f;
     DrawItem b = Item(70, 180, 200, 160); b.model[13] = 0.5f; b.model[0] = b.model[10] = 0.4f;
     GLuint rb[2], big;
     auto genF = Get<GenFn>("glGenFramebuffers"); auto genR = Get<GenFn>("glGenRenderbuffers"); auto bindR = Get<BindFn>("glBindRenderbuffer");
@@ -513,6 +604,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
         const int w = 200 + (n / 3) % 11 * 97, h = 150 + (n / 5) % 7 * 83;   // eleven by seven sizes, one of them odd
         f.shadowLights = (n / 7) % 4; f.occlusion = (n / 2) & 1; f.reflections = (n / 3) & 1; f.groundShadow = (n / 4) & 1;
         f.bounceRays = (n / 5) & 1 ? 2 : 0; f.reflectionRays = (n / 6) & 1 ? 2 : 0;
+        f.refraction = (n / 9) & 1; f.refractionRays = (n / 11) & 1 ? 2 : 0; b.transmission = (n / 13) & 1 ? 0.8f : 0.0f; b.pbr = 1;
         if (n % 4 == 0) { for (uint32_t i = 0; i < vc; ++i) v[i * 8 + 1] = 0.08f * sinf(v[i * 8] * 9 + n * 0.1f) * cosf(v[i * 8 + 2] * 7); if (!InteropSetMesh(70, v.data(), vc, nullptr, 0, err)) ++bad; }
         if (n == 120) { InteropRemoveMesh(70); if (!InteropSetMesh(70, v.data(), vc, idx.data(), ic, err)) ++bad; }
         if (!frame(w, h)) { ++bad; if (bad < 3) printf("FAIL: stress frame %d: %s\n", n, err.c_str()); }
@@ -527,11 +619,14 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
         glFinish();
         printf("GPU frame time %-34s %.2f ms\n", what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 60.0);
     };
-    f.shadowLights = 0; f.occlusion = 0; f.reflections = 0; f.groundShadow = 0; f.bounceRays = 0; f.reflectionRays = 0; timed("no effects");
+    a.subsurface = 0.0f; f.shadowLights = 0; f.occlusion = 0; f.reflections = 0; f.groundShadow = 0; f.bounceRays = 0; f.reflectionRays = 0; timed("no effects");
+    a.subsurface = 0.5f; timed("+ subsurface scattering");
     f.shadowLights = 3; timed("+ shadows (3 lights)");
     f.occlusion = 1; timed("+ ambient occlusion");
     f.reflections = 1; timed("+ screen space reflections");
     if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
+    b.transmission = 1.0f; b.pbr = 1; b.roughness = 0.1f; f.refraction = 1; f.refractionRays = 0; timed("+ refraction (screen space)");
+    if (InteropHasRayTracing()) { f.refractionRays = 4; timed("+ refraction, ray traced (4)"); }
     InteropClearMeshes();
     printf("stress checks done\n");
 }

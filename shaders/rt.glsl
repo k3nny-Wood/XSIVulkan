@@ -6,7 +6,7 @@ struct Surface {          // one drawn item, in the order of the instances (inte
     uvec2 vertices, indices;
     vec4 color;           // rgb; w: 0 constant, 1 Phong, 2 PBR
     uvec4 range;          // first index, texture slot
-    vec4 values;          // roughness, metallic
+    vec4 values;          // roughness, metallic, index of refraction, 1 for glass
 };
 layout(set = 2, binding = 0) uniform accelerationStructureEXT world;
 layout(set = 2, binding = 1, std430) readonly buffer Surfaces { Surface surfaces[]; };
@@ -14,7 +14,7 @@ layout(set = 2, binding = 2) uniform sampler2D maps[256];
 
 bool blocked(vec3 from, vec3 direction, float farthest) {
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, from, 0.0, direction, farthest);
+    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x01, from, 0.0, direction, farthest);
     while (rayQueryProceedEXT(query)) {}
     return rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
@@ -27,7 +27,7 @@ vec3 skyAlong(vec3 direction, float blur) {
 // linear light arriving from `direction`: what the ray hits, lit by the scene's lights (with shadow rays), or the sky
 vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0xFF, from, 0.0, direction, 1e30);
+    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0x01, from, 0.0, direction, 1e30);   // (glass: mask 2, unseen here)
     while (rayQueryProceedEXT(query)) {}
     if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) return skyAlong(direction, skyBlur);
     const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
@@ -71,4 +71,36 @@ vec3 spread(vec3 n, int i, int count, float turn) {
     const float f = (float(i) + fract(turn * 7.31)) / float(count), r = sqrt(f), a = float(i) * 2.399963 + turn * 6.2831853;
     const vec3 t = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n)), b = cross(n, t);
     return normalize(t * (cos(a) * r) + b * (sin(a) * r) + n * sqrt(max(0.0, 1.0 - f)));
+}
+
+// The nearest surface, glass included: for the rays that go through glass.
+struct Nearest { bool hit; float t; vec3 normal; vec3 colour; float ior; bool glass; };   // normal: world, facing the ray; colour: linear
+Nearest nearestAlong(vec3 from, vec3 direction) {
+    Nearest found = Nearest(false, 0.0, vec3(0.0), vec3(1.0), 1.0, false);
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0xFF, from, 0.0, direction, 1e30);
+    while (rayQueryProceedEXT(query)) {}
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) return found;
+    const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
+    found.hit = true;
+    found.t = rayQueryGetIntersectionTEXT(query, true);
+    found.glass = s.values.w > 0.5;
+    found.ior = s.values.z;
+    if (!found.glass) return found;
+    const uint first = s.range.x + 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+    const vec3 weight = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    Floats vertices = Floats(s.vertices);
+    Indices indices = Indices(s.indices);
+    vec3 normal = vec3(0.0);
+    vec2 uv = vec2(0.0);
+    for (int k = 0; k < 3; ++k) {
+        const uint v = indices.i[first + uint(k)] * 8u;
+        normal += weight[k] * vec3(vertices.v[v + 3u], vertices.v[v + 4u], vertices.v[v + 5u]);
+        uv += weight[k] * vec2(vertices.v[v + 6u], vertices.v[v + 7u]);
+    }
+    found.normal = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
+    if (dot(found.normal, direction) > 0.0) found.normal = -found.normal;
+    found.colour = toLinear(clamp(textureLod(maps[nonuniformEXT(s.range.y)], uv, 0.0).rgb * s.color.rgb, 0.0, 1.0));
+    return found;
 }

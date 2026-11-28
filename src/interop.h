@@ -34,6 +34,8 @@ struct ViewFrame {
     int bounceRays;        // ray traced bounce light: rays per half-resolution pixel (replaces the ambient light)
     float bounceStrength;
     int reflectionRays;    // ray traced reflections on PBR surfaces: rays per rough pixel (instead of the screen space ones)
+    int refraction;        // 1: surfaces with `transmission` show what is behind them, bent (0: they are drawn opaque)
+    int refractionRays;    // refraction by ray tracing: rays per rough pixel; 0: from the picture (screen space)
     float groundHeight;
     int lightCount;        // 0: a headlight at the camera (PBR: none when there is an environment)
     SceneLight lights[kMaxLights];
@@ -55,6 +57,15 @@ struct DrawItem {
     float heightScale;      // depth faked by shifting UVs; in UV units, 0 = off
     uint32_t roughnessMap, metallicMap, aoMap, heightMap;   // height: white is the surface, black the deepest
     int invertGreen;        // this material's normal map has its green channel the other way (with ViewFrame::invertNormalY)
+    // PBR only:
+    float subsurface;       // 0..1: how much of the diffuse light goes under the surface
+    float subsurfaceColor[3];    // linear; red below 0: the surface colour, and `subsurface` is the share of the light that scatters
+    float subsurfaceRadius[3];   // world units per channel (with a subsurface colour: times `subsurface`)
+    float specularBias;     // dielectric reflectance: 0.04 * (1 + this)
+    float emission[3];      // linear light given off
+    float transmission;     // 0..1: how much of the light goes through (glass); the surface colour tints it
+    float ior;              // index of refraction; 0: 1.45
+    float specularShade[3]; // taken off the specular tint: 0 = white reflections
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 

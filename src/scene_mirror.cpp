@@ -61,7 +61,8 @@ struct Entry {
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
 std::wstring g_environmentFile;       // the panorama that is loaded (or failed to load)
-struct Other { X3DObject object; Parameter visibility; bool visible = false; };
+std::set<uint32_t> g_unknown;         // selected objects that already asked for a new list and were not in it
+struct Other { X3DObject object; Parameter visibility; bool visible = false; bool background = false; Parameter renderVisibility; };
 std::vector<Other> g_others;          // objects that are not polygon meshes
 int g_pending = kListChanged;
 bool g_reset = false;
@@ -81,6 +82,9 @@ struct MaterialInfo {
     bool pbr = false, flipGreen = false;
     float roughness = 0.5f, metallic = 0.0f, heightScale = 0.0f;
     uint32_t roughnessMap = 0, metallicMap = 0, aoMap = 0, heightMap = 0;
+    float subsurface = 0.0f, specularBias = 0.0f;
+    float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
+    float subsurfaceColor[3] = {-1, 0, 0}, subsurfaceRadius[3] = {0, 0, 0}, emission[3] = {0, 0, 0};
     std::wstring uvName;
 };
 std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whenever a parameter may have changed
@@ -261,6 +265,20 @@ Shader SurfaceShader(const Material& material) {
     return Shader();
 }
 
+// The shader (or image clip) feeding a parameter.
+CRef SourceOf(const Parameter& p) { return p.IsValid() ? CRef(p.GetSource()) : CRef(); }
+
+Shader SourceShader(const Parameter& p) {
+    const CRef source = SourceOf(p);
+    if (!source.IsValid()) return Shader();
+    Shader shader(source);
+    return shader.IsValid() ? shader : Shader(SIObject(source).GetParent());
+}
+
+bool IsProgram(const Shader& shader, const char* part) {
+    return shader.IsValid() && std::string(shader.GetProgID().GetAsciiString()).find(part) != std::string::npos;
+}
+
 // The inputs of a Vulkan PBR node: an image wired to an input replaces its value.
 void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, std::string& text) {
     info.pbr = true;
@@ -298,6 +316,77 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
     if (!info.normalMap) info.normalMap = NormalMapOf(material, text);   // a normal map node on the material's own port
 }
 
+// The Sycles add-on's Cycles shaders, so that one material renders in Cycles and shows here: the Principled BSDF (the
+// settings of Sycles 2.1 and those renamed since 2.2), and a Subsurface Scattering, Glass or Refraction shader on its
+// own. Cycles colours are linear.
+enum CyclesKind { CyclesNone, CyclesPrincipled, CyclesSubsurface, CyclesGlass, CyclesRefraction };
+const char* const kCyclesNames[] = {"", "Principled", "Subsurface", "Glass", "Refraction"};
+
+CyclesKind CyclesKindOf(const std::string& program) {
+    const char* parts[] = {"CyclesPrincipledBSDF", "CyclesSubsurfaceScattering", "CyclesGlassBSDF", "CyclesRefractionBSDF"};
+    for (int i = 0; i < 4; ++i) if (program.find(parts[i]) != std::string::npos) return CyclesKind(i + 1);
+    return CyclesNone;
+}
+
+void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::string& text) {
+    const bool principled = kind == CyclesPrincipled, glass = kind == CyclesGlass || kind == CyclesRefraction;
+    info.pbr = true;
+    info.color[0] = info.color[1] = info.color[2] = 0.8f;
+    if (kind == CyclesSubsurface) { info.roughness = 1.0f; info.specularBias = -1.0f; info.subsurface = 1.0f; }
+    if (glass) { info.transmission = 1.0f; info.roughness = 0.0f; }
+    float base[3] = {0.8f, 0.8f, 0.8f}, radius[3] = {principled ? 1.0f : 0.1f, principled ? 0.2f : 0.1f, 0.1f}, emitted[3] = {0, 0, 0}, tint[3] = {1, 1, 1};
+    float strength = 1.0f, scale = 1.0f, level = 0.5f;
+    CParameterRefArray& inputs = shader.GetParameters();
+    for (LONG i = 0; i < inputs.GetCount(); ++i) {
+        const Parameter p(inputs[i]);
+        const std::string name = p.GetScriptName().GetAsciiString();
+        const bool wired = p.GetSource().IsValid() && name != "out";
+        const bool normal = name == "Normal";
+        const bool tinted = name == "BaseColor" || (!principled && name == "Color");
+        uint32_t map = 0;
+        if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal)) {
+            CRef clipRef;
+            std::string loaded;
+            // for the normal input only an image behind a normal map node counts (a bump node's height map does not)
+            if (FindNormalClip(p.GetSource(), !normal, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, normal, loaded); }
+            text += "; " + name + (map ? " " + loaded : " is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")"));
+        } else if (wired) text += "; the shader wired to " + name + " is not read";
+        auto colour = [&](float out[3]) {
+            const wchar_t* parts[3] = {L"red", L"green", L"blue"};
+            for (int k = 0; k < 3; ++k) { const Parameter c = p.GetParameter(parts[k]); if (c.IsValid()) out[k] = float(double(c.GetValue())); }
+        };
+        auto value = [&]() { return float(double(p.GetValue())); };
+        if (tinted) { info.texture = map; colour(base); }
+        else if (name == "Roughness") { if (kind != CyclesSubsurface) { info.roughnessMap = map; info.roughness = map ? 1.0f : value(); } }
+        else if (name == "Metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : value(); }
+        else if (normal) info.normalMap = map;
+        else if (name == "IOR") info.ior = value();
+        else if (name == "Specular" || name == "SpecularIORLevel") level = value();
+        else if (name == "SpecularTint") { if (p.GetParameter(L"red").IsValid()) colour(tint); }   // a number in 2.1
+        else if (name == "Subsurface" || name == "SubsurfaceWeight") info.subsurface = value();
+        else if (name == "SubsurfaceColor") { if (!wired) colour(info.subsurfaceColor); }   // 2.1; wired: usually the skin picture
+        else if (name == "RadiusX") radius[0] = value();
+        else if (name == "RadiusY") radius[1] = value();
+        else if (name == "RadiusZ") radius[2] = value();
+        else if (name == "SubsurfaceScale" || (kind == CyclesSubsurface && name == "Scale")) scale = value();
+        else if (name == "Transmission" || name == "TransmissionWeight") info.transmission = value();
+        else if (name == "Emission" || name == "EmissionColor") colour(emitted);
+        else if (name == "EmissionStrength") strength = value();
+    }
+    if (principled || kind == CyclesGlass) {   // how much a dielectric reflects follows its index of refraction
+        const float ior = (std::max)(info.ior, 1.0f), at = (ior - 1.0f) / (ior + 1.0f);
+        info.specularBias = at * at * 2.0f * level / 0.04f - 1.0f;
+    }
+    if (kind == CyclesRefraction) info.specularBias = -1.0f;
+    for (int k = 0; k < 3; ++k) {
+        const float linear = (std::max)(base[k], 0.0f);   // the renderer takes the tint as a screen colour
+        info.color[k] = info.texture ? 1.0f : linear <= 0.0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+        info.subsurfaceRadius[k] = radius[k] * scale;
+        info.emission[k] = emitted[k] * strength;
+        info.specularShade[k] = 1.0f - tint[k];
+    }
+}
+
 const MaterialInfo& MaterialOf(const Material& material) {
     const uint32_t id = uint32_t(material.GetObjectID());
     const auto known = g_materials.find(id);
@@ -305,6 +394,21 @@ const MaterialInfo& MaterialOf(const Material& material) {
     MaterialInfo info;
     std::string image;
     const Shader surface = SurfaceShader(material);
+    const std::string program = surface.IsValid() ? surface.GetProgID().GetAsciiString() : "";
+    const CyclesKind kind = CyclesKindOf(program);
+    if (kind != CyclesNone) {
+        CyclesOf(surface, kind, info, image);
+        const ClusterProperty set = material.GetCurrentUV();
+        if (set.IsValid()) info.uvName = set.GetName().GetWideString();
+        if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
+            char values[360];
+            snprintf(values, sizeof values, ": Cycles %s colour %.2f %.2f %.2f roughness %.2f metallic %.2f ior %.2f transmission %.2f subsurface %.3f radius %.3f %.3f %.3f emission %.2f %.2f %.2f", kCyclesNames[kind],
+                     info.color[0], info.color[1], info.color[2], info.roughness, info.metallic, info.ior, info.transmission, info.subsurface, info.subsurfaceRadius[0], info.subsurfaceRadius[1], info.subsurfaceRadius[2],
+                     info.emission[0], info.emission[1], info.emission[2]);
+            Report(std::string("material ") + material.GetName().GetAsciiString() + values + image + "\n", true);
+        }
+        return g_materials[id] = info;
+    }
     if (surface.IsValid() && std::string(surface.GetProgID().GetAsciiString()).find("XsiVkPBR") != std::string::npos) {
         PbrOf(material, surface, info, image);
         const ClusterProperty set = material.GetCurrentUV();
@@ -559,6 +663,21 @@ void Trace(bool full) {
     if (++g_traceLines >= 150) { g_trace = false; Report("trace: stopped after 150 entries\n", true); }
 }
 
+// Some changes arrive without an "object added" event (undoing a deletion for one): the list is rebuilt when an object
+// in it has gone, or when something is selected that is not in it. An object the list never contains (the scene root)
+// asks only once.
+bool ListIsStale() {
+    for (const auto& m : g_meshes) if (!m.second.object.IsValid()) return true;
+    bool stale = false;
+    for (uint32_t id : SelectedObjects(nullptr)) {
+        bool known = g_meshes.count(id) != 0;
+        for (size_t i = 0; i < g_others.size() && !known; ++i) known = g_others[i].object.IsValid() && uint32_t(g_others[i].object.GetObjectID()) == id;
+        if (known) g_unknown.erase(id);
+        else if (g_unknown.insert(id).second) stale = true;
+    }
+    return stale;
+}
+
 // The list of objects, their visibility and the geometry of every visible mesh.
 bool Rescan(std::string& err) {
     const CRefArray all = Application().GetActiveSceneRoot().FindChildren2(L"", L"", CStringArray(), true);
@@ -571,6 +690,11 @@ bool Rescan(std::string& err) {
         if (o.GetType() != siPolyMeshType) {
             Other other{o, VisibilityOf(o), false};
             other.visible = IsVisible(other.visibility);
+            other.background = o.GetType() == L"cyclesBackground";
+            if (other.background) {
+                const Property vis(o.GetProperties().GetItem(L"Visibility"));
+                if (vis.IsValid()) other.renderVisibility = Parameter(vis.GetParameters().GetItem(L"rendvis"));
+            }
             g_others.push_back(other);
             continue;
         }
@@ -631,10 +755,11 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     const auto t0 = std::chrono::steady_clock::now();
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
-        g_meshes.clear(); g_others.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
+        g_meshes.clear(); g_others.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
     }
+    if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
     const int what = g_pending;
     g_pending = 0;
     const bool full = (what & kListChanged) != 0;
@@ -669,7 +794,13 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             std::memcpy(d.specular, info.specular, sizeof d.specular);
             d.pbr = info.pbr ? 1 : 0; d.invertGreen = info.flipGreen ? 1 : 0;
             d.roughness = info.roughness; d.metallic = info.metallic; d.heightScale = info.heightScale;
-            d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap; d.firstIndex = part.first; d.indexCount = part.count;
+            d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap;
+            d.subsurface = info.subsurface; d.specularBias = info.specularBias;
+            std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
+            std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
+            std::memcpy(d.emission, info.emission, sizeof d.emission);
+            d.transmission = info.transmission; d.ior = info.ior; std::memcpy(d.specularShade, info.specularShade, sizeof d.specularShade);
+            d.firstIndex = part.first; d.indexCount = part.count;
             items.push_back(d);
         }
         ++meshes;
@@ -721,6 +852,83 @@ void MirrorLights(ViewFrame& frame) {
     if (text != reported && reports < 6) { ++reports; reported = text; Report(text.empty() ? std::string("no lights: headlight\n") : text, true); }
 }
 
+namespace {
+
+// What the Sycles add-on renders behind the scene: a render-visible Cycles Background object (the last one counts)
+// whose material is a cycBackground shader, its colour a plain value or a cycEnvironmentTexture image.
+struct CyclesSky {
+    bool found = false;
+    CRef clip;                    // invalid: one colour all around
+    std::wstring path;
+    float colour[3] = {0.8f, 0.8f, 0.8f};
+    float strength = 1.0f, rotation = 0.0f;
+    std::string note;             // why a background object is not shown, or what of it is left out
+};
+
+CyclesSky FindCyclesSky() {
+    CyclesSky sky;
+    const Other* object = nullptr;
+    for (const Other& o : g_others)
+        if (o.background && o.object.IsValid() && IsVisible(o.renderVisibility)) object = &o;
+    if (!object) return sky;
+    const std::string name = std::string("Cycles background ") + object->object.GetName().GetAsciiString();
+    const Shader background = SurfaceShader(object->object.GetMaterial());
+    if (!IsProgram(background, "CyclesBackground")) { sky.note = name + ": its Surface is not a cycBackground shader"; return sky; }
+    const CParameterRefArray& inputs = background.GetParameters();
+    const Parameter strength(inputs.GetItem(L"Strength")), colour(inputs.GetItem(L"Color"));
+    if (strength.IsValid()) {
+        if (strength.GetSource().IsValid()) sky.note = name + ": a shader wired to Strength is not read";
+        else sky.strength = float(double(strength.GetValue()));
+    }
+    // The viewport's panorama starts a quarter turn away from the one in Cycles.
+    const float quarter = 1.57079633f;
+    sky.rotation = quarter;
+    if (!colour.IsValid() || !colour.GetSource().IsValid()) {
+        const wchar_t* parts[3] = {L"red", L"green", L"blue"};
+        for (int k = 0; k < 3 && colour.IsValid(); ++k) { const Parameter c = colour.GetParameter(parts[k]); if (c.IsValid()) sky.colour[k] = float(double(c.GetValue())); }
+        sky.found = true;
+        return sky;
+    }
+    const Shader texture = SourceShader(colour);
+    if (!IsProgram(texture, "CyclesEnvironmentTexture")) { sky.note = name + ": only a cycEnvironmentTexture can be read on Color"; return sky; }
+    const CParameterRefArray& settings = texture.GetParameters();
+    const CRef clipRef = SourceOf(Parameter(settings.GetItem(L"image")));
+    ImageClip2 clip(clipRef);
+    if (!clip.IsValid()) { sky.note = name + ": the environment texture has no image"; return sky; }
+    sky.clip = clipRef;
+    sky.path = clip.GetFileName().GetWideString();
+    const Parameter projection(settings.GetItem(L"Projection"));
+    if (projection.IsValid() && CString(projection.GetValue()) != L"equirectangular") sky.note = name + ": only the equirectangular projection is supported";
+    const Shader mapping = SourceShader(Parameter(settings.GetItem(L"Vector")));
+    if (IsProgram(mapping, "CyclesMapping")) {   // turning about Y, as used to spin the picture
+        const CParameterRefArray& values = mapping.GetParameters();
+        const Parameter y(values.GetItem(L"RotationY")), type(values.GetItem(L"Type"));
+        if (y.IsValid()) {
+            const float angle = float(double(y.GetValue()) * 3.14159265358979 / 180.0);
+            sky.rotation += type.IsValid() && CString(type.GetValue()) == L"Texture" ? -angle : angle;
+        }
+    }
+    sky.found = true;
+    return sky;
+}
+
+// A panorama in a format other than .hdr, read through Softimage: 8 bits, so nothing brighter than white.
+bool LoadThroughClip(const CRef& ref, EnvironmentLevel& panorama, std::string& why) {
+    ImageClip2 clip(ref);
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    if (!clip.IsValid() || !ReadImage(clip, rgba, w, h, why)) return false;
+    float linear[256];
+    for (int i = 0; i < 256; ++i) { const float c = i / 255.0f; linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+    panorama = EnvironmentLevel{w, h, std::vector<float>(size_t(w) * h * 3)};
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            for (int k = 0; k < 3; ++k) panorama.rgb[(size_t(y) * w + x) * 3 + k] = linear[rgba[(size_t(h - 1 - y) * w + x) * 4 + k]];
+    return true;
+}
+
+}  // namespace
+
 bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
     frame.environmentIntensity = 1.0f; frame.environmentRotation = 0.0f; frame.exposure = 0.0f;
     frame.showBackground = 1; frame.backgroundBlur = 0.0f;
@@ -735,17 +943,39 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
         if (!shown.IsEmpty()) frame.showBackground = bool(shown) ? 1 : 0;   // (a property made before these existed has neither)
         if (!blur.IsEmpty()) frame.backgroundBlur = float(double(blur));
     }
-    if (file == g_environmentFile) return true;
-    g_environmentFile = file;
+    // A Cycles background takes the place of the file, strength and rotation above, so the viewport matches the render.
+    const CyclesSky sky = FindCyclesSky();
+    static std::string noted;
+    if (sky.note != noted) { noted = sky.note; if (!noted.empty()) Report(noted + "\n", true); }
+    std::wstring key = file;
+    if (sky.found) {
+        frame.environmentIntensity = sky.strength;
+        frame.environmentRotation = sky.rotation;
+        file = sky.path;
+        key = L"cycles|" + file;
+        if (!sky.clip.IsValid()) for (float c : sky.colour) key += L"|" + std::to_wstring(c);
+    }
+    if (key == g_environmentFile) return true;
+    g_environmentFile = key;
     InteropClearEnvironment();
-    if (file.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
     EnvironmentLevel panorama;
-    std::string why;
-    const std::string shown = CString(file.c_str()).GetAsciiString();
-    if (!LoadHdr(file, panorama, why)) { Report("environment " + shown + " NOT loaded: " + why + "\n", true); return true; }
     EnvironmentData data;
-    PrepareEnvironment(panorama, data);
+    std::string why, shown = CString(file.c_str()).GetAsciiString();
+    if (sky.found && !sky.clip.IsValid()) {
+        ConstantEnvironment(sky.colour, data);
+        panorama = data.background;
+        shown = "of one colour";
+    } else {
+        if (file.empty()) return true;
+        if (!LoadHdr(file, panorama, why)) {
+            std::string other;
+            if (!sky.found || !LoadThroughClip(sky.clip, panorama, other)) { Report("environment " + shown + " NOT loaded: " + why + (other.empty() ? std::string() : "; " + other) + "\n", true); return true; }
+            shown += " (not read as .hdr: loaded with 8 bits, nothing brighter than white)";
+        }
+        PrepareEnvironment(panorama, data);
+    }
+    if (sky.found) shown = "from the Cycles background: " + shown;
     std::vector<EnvironmentImage> levels;
     for (const EnvironmentLevel& l : data.specular) levels.push_back({l.width, l.height, l.rgb.data()});
     const EnvironmentImage behind{data.background.width, data.background.height, data.background.rgb.data()};
@@ -781,6 +1011,8 @@ void MirrorEffects(ViewFrame& frame) {
     frame.reflectionRays = on(L"RayReflections", true) ? int(number(L"ReflectionRays", 4)) : 0;
     frame.bounceRays = on(L"BounceLight", true) ? int(number(L"BounceRays", 8)) : 0;
     frame.bounceStrength = float(number(L"BounceStrength", 1.0));
+    frame.refraction = on(L"Refraction", true) ? 1 : 0;
+    frame.refractionRays = on(L"RayRefraction", true) ? int(number(L"RefractionRays", 4)) : 0;
 }
 
 CRefArray MirrorOverlayObjects() {

@@ -122,6 +122,18 @@ bool LoadHdr(const std::wstring& path, EnvironmentLevel& image, std::string& err
     return true;
 }
 
+void ConstantEnvironment(const float rgb[3], EnvironmentData& out) {
+    out = EnvironmentData{};
+    auto filled = [&](int w, int h) {
+        EnvironmentLevel l{w, h, std::vector<float>(size_t(w) * h * 3)};
+        for (size_t i = 0; i < l.rgb.size(); ++i) l.rgb[i] = rgb[i % 3];
+        return l;
+    };
+    out.background = filled(4, 2);
+    for (int level = 0; level < kLevels; ++level) out.specular.push_back(filled(kBaseWidth >> level, kBaseHeight >> level));
+    for (int k = 0; k < 3; ++k) out.diffuse[0][k] = rgb[k] / 0.282095f;   // the constant harmonic alone
+}
+
 void PrepareEnvironment(const EnvironmentLevel& image, EnvironmentData& out) {
     out = EnvironmentData{};
     out.background = image.width > 4096 ? Resize(image, 4096, (std::max)(1, int((long long)image.height * 4096 / image.width))) : image;
