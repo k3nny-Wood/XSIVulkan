@@ -112,6 +112,9 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
     reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
+    reg.RegisterShader(L"XsiVkPBR", 1, 0);                  // defined in xsi_definitions.cpp
+    reg.RegisterProperty(L"XsiVkEnvironment");
+    reg.RegisterCommand(L"XsiVkEnvironmentSettings", L"XsiVkEnvironmentSettings");
     return XSI::CStatus::OK;
 }
 
@@ -172,7 +175,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         std::string err;
         bool ok = MirrorSync(items, err, &work);
         synced = NowMs();
-        if (ok) MirrorLights(f);
+        if (ok) { MirrorLights(f); ok = MirrorEnvironment(f, err); }
         ok = ok && InteropRender(f, items, err);
         rendered = NowMs();
         if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }

@@ -3,6 +3,7 @@
 //   interop_test.exe [--frames N]
 #include "gl_api.h"
 #include "interop.h"
+#include "environment.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -170,6 +171,157 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     printf("mesh checks done\n");
 }
 
+// The .hdr reader and the preparation of environment light, checked without the GPU; leaves a constant environment of
+// radiance (0.5, 0.25, 0.125) in `data`.
+static void EnvironmentChecks(EnvironmentData& data) {
+    char dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, dir);
+    const std::string path = std::string(dir) + "xsivk_test.hdr";
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) { Check(false, "a temporary .hdr can be written"); return; }
+    fputs("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n", f);
+    for (int y = 0; y < 8; ++y) {   // run-length encoded: every pixel (0.5, 0.25, 0.125)
+        const unsigned char head[4] = {2, 2, 0, 16};
+        fwrite(head, 1, 4, f);
+        for (int value : {128, 64, 32, 128}) { fputc(128 + 16, f); fputc(value, f); }
+    }
+    fclose(f);
+    EnvironmentLevel image;
+    std::string err;
+    const bool ok = LoadHdr(std::wstring(path.begin(), path.end()), image, err);
+    Check(ok, "the .hdr file loads");
+    Check(ok && image.width == 16 && image.height == 8 && fabsf(image.rgb[0] - 0.5f) < 1e-5f && fabsf(image.rgb[image.rgb.size() - 1] - 0.125f) < 1e-5f, "its pixels are decoded");
+    Check(!LoadHdr(L"no such file.hdr", image, err) && !err.empty(), "a missing file is reported");
+    DeleteFileA(path.c_str());
+    EnvironmentLevel flat{64, 32, std::vector<float>(64 * 32 * 3)};
+    for (size_t i = 0; i < flat.rgb.size(); i += 3) { flat.rgb[i] = 0.5f; flat.rgb[i + 1] = 0.25f; flat.rgb[i + 2] = 0.125f; }
+    PrepareEnvironment(flat, data);
+    Check(fabsf(data.diffuse[0][0] * 0.282095f - 0.5f) < 0.005f && fabsf(data.diffuse[4][0]) < 0.005f && fabsf(data.diffuse[6][0]) < 0.005f, "an even sky gives even diffuse light");
+    bool even = data.specular.size() == 6;
+    for (const EnvironmentLevel& l : data.specular) for (size_t i = 0; i < l.rgb.size(); i += 3) even = even && fabsf(l.rgb[i] - 0.5f) < 0.01f;
+    Check(even, "and the blurred levels keep its brightness");
+    // a sky above, dark below
+    for (int y = 16; y < 32; ++y) for (int x = 0; x < 64; ++x) for (int k = 0; k < 3; ++k) flat.rgb[(y * 64 + x) * 3 + k] = 0.0f;
+    EnvironmentData half;
+    PrepareEnvironment(flat, half);
+    auto up = [&](float sign) { return half.diffuse[0][0] * 0.282095f + sign * half.diffuse[1][0] * 0.488603f; };
+    Check(up(1.0f) > 0.4f && up(-1.0f) < 0.1f, "surfaces facing the bright sky get its light");
+}
+
+// PBR materials, the environment and faked depth.
+static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
+    const int w = 640, h = 360;
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h; f.environmentIntensity = 1.0f;
+    std::string err;
+    auto at = [&](float x, float y) { return Read(int((x * 0.5f + 0.5f) * w), int((y * 0.5f + 0.5f) * h)); };
+    auto draw = [&](const DrawItem& item) {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {item}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "PBR frame renders");
+        return at(-0.5f, -0.5f);
+    };
+    const float quad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    Check(InteropSetMesh(40, quad, 4, two, 6, err), "PBR quad uploads");
+    DrawItem m = Item(40, 255, 255, 255); m.pbr = 1; m.roughness = 1.0f; m.metallic = 0.0f;
+    const Px head = draw(m);
+    Check(head.c[0] > 150 && head.c[0] == head.c[1], "without lights or environment a headlight shows the surface");
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    const Px matt = draw(m);
+    m.roughness = 0.1f;
+    const Px glossy = draw(m);
+    Check(glossy.c[0] > matt.c[0], "a smooth surface shows a brighter highlight");
+    DrawItem red = Item(40, 255, 0, 0); red.pbr = 1; red.roughness = 0.3f; red.metallic = 1.0f;
+    const Px metal = draw(red);
+    red.metallic = 0.0f;
+    const Px paint = draw(red);
+    Check(metal.c[1] < 40 && paint.c[1] > metal.c[1], "a metal's highlight takes the albedo colour, paint's stays white");
+    const uint8_t black[4] = {0, 0, 0, 255}, grey[4] = {128, 128, 128, 255};
+    Check(InteropSetTexture(12, black, 1, 1, err) && InteropSetTexture(13, grey, 1, 1, err), "PBR maps upload");
+    red.metallic = 1.0f; red.metallicMap = 12;
+    Check(Near(draw(red), paint.c[0], paint.c[1], paint.c[2]), "a black metallic map makes it paint again");
+
+    f.lightCount = 0;
+    EnvironmentImage levels[8];
+    for (size_t i = 0; i < data.specular.size(); ++i) levels[i] = {data.specular[i].width, data.specular[i].height, data.specular[i].rgb.data()};
+    const EnvironmentImage behind{data.background.width, data.background.height, data.background.rgb.data()};
+    Check(InteropSetEnvironment(levels, int(data.specular.size()), &data.diffuse[0][0], behind, err), "the environment uploads");
+    {   // as a background: behind what the host drew, in perspective views only
+        ViewFrame sky = f;
+        const float focal = 1.7320508f, nearZ = 0.1f, farZ = 100.0f;
+        float persp[16] = {};
+        persp[0] = focal * h / w; persp[5] = focal; persp[10] = -(farZ + nearZ) / (farZ - nearZ); persp[11] = -1.0f; persp[14] = -2.0f * farZ * nearZ / (farZ - nearZ);
+        auto frame = [&](float blur) {
+            bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+            glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+            glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            glEnable(GL_DEPTH_TEST); glDepthFunc(GL_LESS); glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glColor3f(1, 1, 1); Quad(-0.2f, -0.2f, 0.2f, 0.2f, 0.7f);   // "the grid"
+            sky.backgroundBlur = blur;
+            Check(InteropRender(sky, {}, err), "background frame renders");
+        };
+        std::memcpy(sky.projection, persp, sizeof persp);
+        sky.showBackground = 1;
+        frame(0.0f);
+        const Px seen = at(-0.7f, 0.6f);
+        Check(seen.c[0] > seen.c[1] && seen.c[1] > seen.c[2] && seen.c[0] > 100, "the environment shows behind the scene");
+        Check(Near(at(0.0f, 0.0f), 255, 255, 255), "what the host drew stays in front of it");
+        frame(0.5f);
+        Check(Near(at(-0.7f, 0.6f), seen.c[0], seen.c[1], seen.c[2]), "an even sky blurred looks the same");
+        sky.showBackground = 0; frame(0.0f);
+        Check(Near(at(-0.7f, 0.6f), 51, 77, 102), "switched off, the host's background remains");
+        sky.showBackground = 1; Identity(sky.projection); frame(0.0f);
+        Check(Near(at(-0.7f, 0.6f), 51, 77, 102), "orthographic views keep the host's background");
+    }
+    m.roughness = 1.0f;
+    const Px sky = draw(m);
+    Check(sky.c[0] > sky.c[1] && sky.c[1] > sky.c[2] && sky.c[0] > 100, "the environment lights the surface in its colour");
+    f.environmentIntensity = 2.0f;
+    Check(draw(m).c[0] > sky.c[0], "its intensity brightens it");
+    f.environmentIntensity = 1.0f; f.exposure = -2.0f;
+    Check(draw(m).c[0] < sky.c[0], "exposure darkens it");
+    f.exposure = 0.0f; m.aoMap = 12;
+    Check(Near(draw(m), 0, 0, 0), "a black occlusion map removes the environment light");
+    m.aoMap = 0;
+    DrawItem mirror = Item(40, 255, 255, 255); mirror.pbr = 1; mirror.metallic = 1.0f; mirror.roughness = 0.05f;
+    const Px shiny = draw(mirror);
+    Check(shiny.c[0] > shiny.c[1] && shiny.c[1] > shiny.c[2] && shiny.c[0] > 100, "a mirror reflects the environment");
+    DrawItem phong = Item(40, 200, 200, 200);
+    const Px ambient = draw(phong);
+    Check(ambient.c[0] > ambient.c[2], "the environment is the ambient light of the other materials");
+    InteropClearEnvironment();
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    Check(Near(draw(phong), 130, 130, 130), "without it they are lit as before");
+
+    // faked depth: seen at an angle, a deep height map shifts which texel shows; face on it does not
+    std::vector<uint8_t> stripes(64 * 4), deep(4, 0);
+    for (int i = 0; i < 64; ++i) { stripes[i * 4] = i < 20 ? 255 : 0; stripes[i * 4 + 1] = i < 20 ? 0 : 255; stripes[i * 4 + 2] = 0; stripes[i * 4 + 3] = 255; }
+    deep[3] = 255;
+    Check(InteropSetTexture(14, stripes.data(), 64, 1, err) && InteropSetTexture(15, deep.data(), 1, 1, err), "stripe and height maps upload");
+    DrawItem relief = Item(40, 255, 255, 255); relief.pbr = 1; relief.roughness = 1.0f; relief.texture = 14; relief.heightMap = 15;
+    auto colourAt = [&](float x) { return Read(int((x * 0.5f + 0.5f) * w), h / 2); };
+    relief.heightScale = 0.25f;
+    draw(relief);
+    Check(colourAt(-0.6f).c[0] > colourAt(-0.6f).c[1] && colourAt(-0.2f).c[1] > colourAt(-0.2f).c[0], "face on, depth moves nothing");
+    const float c = 0.5f, sn = 0.8660254f;   // the view turned 60 degrees about Y; screen -0.3 is u = 0.2 on the flat quad, and depth shifts it towards +u
+    f.view[0] = c; f.view[2] = -sn; f.view[8] = sn; f.view[10] = c;
+    f.lights[0].direction[0] = 0; f.lights[0].direction[2] = -1;
+    relief.heightScale = 0.0f;
+    draw(relief);
+    const Px flatEdge = colourAt(-0.3f);
+    relief.heightScale = 0.25f;
+    draw(relief);
+    const Px deepEdge = colourAt(-0.3f);
+    Check(abs(int(flatEdge.c[0]) - int(deepEdge.c[0])) > 40, "at an angle, depth shifts the picture");
+    f.view[0] = 1; f.view[2] = 0; f.view[8] = 0; f.view[10] = 1;
+    InteropClearTextures();
+    InteropClearMeshes();
+    printf("PBR checks done\n");
+}
+
 int main(int argc, char** argv) {
     int frames = 300;
     for (int i = 1; i + 1 < argc; ++i) if (!strcmp(argv[i], "--frames")) frames = atoi(argv[i + 1]);
@@ -246,6 +398,9 @@ int main(int argc, char** argv) {
     Check(!occlusion, "host overlays are occluded by the written depth");
     Check(!state, "host GL state is restored");
     MeshChecks(fbo[0], bindF);
+    EnvironmentData sky;
+    EnvironmentChecks(sky);
+    PbrChecks(fbo[0], bindF, sky);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");

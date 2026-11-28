@@ -24,5 +24,8 @@ void MirrorTraceToggle();
 // The scene's lights, read at every redraw so that they can be dragged.
 void MirrorLights(ViewFrame& frame);
 
+// The HDR environment set in the scene root's XsiVkEnvironment property (loaded when the file changes).
+bool MirrorEnvironment(ViewFrame& frame, std::string& err);
+
 // What XSI should still draw itself, as wireframe: selected objects and everything that is not a polygon mesh.
 XSI::CRefArray MirrorOverlayObjects();

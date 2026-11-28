@@ -20,7 +20,11 @@ struct ViewFrame {
     float projection[16];
     int width, height;     // size of the GL viewport that is drawn into
     int invertNormalY;     // normal maps whose green channel points down (+v is up otherwise)
-    int lightCount;        // 0: a headlight at the camera
+    float environmentIntensity, environmentRotation;   // rotation in radians about Y; used when an environment is set
+    float exposure;        // PBR exposure in stops
+    int showBackground;    // draw the environment behind everything (perspective views only)
+    float backgroundBlur;  // 0 sharp .. 1
+    int lightCount;        // 0: a headlight at the camera (PBR: none when there is an environment)
     SceneLight lights[kMaxLights];
 };
 
@@ -33,6 +37,13 @@ struct DrawItem {
     float specular[3];  // highlight colour, multiplied by the specular map
     float shininess;    // Phong exponent (whole numbers, up to 1000)
     uint32_t specularMap;   // a texture id; 0 = none
+    // PBR (metallic-roughness) instead of the above: color is the albedo tint, texture the albedo map (sRGB).
+    // The other maps are read from their red channel and multiply the values; normalMap works as above.
+    int pbr;
+    float roughness, metallic;
+    float heightScale;      // depth faked by shifting UVs; in UV units, 0 = off
+    uint32_t roughnessMap, metallicMap, aoMap, heightMap;   // height: white is the surface, black the deepest
+    int invertGreen;        // this material's normal map has its green channel the other way (with ViewFrame::invertNormalY)
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 
@@ -44,6 +55,11 @@ void InteropClearMeshes();
 // An RGBA8 image; the first row is the bottom of the picture (v = 0). id must not be 0.
 bool InteropSetTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err);
 void InteropClearTextures();
+
+// The HDR environment (see environment.h): mip levels of 3 floats per pixel, and the diffuse harmonics.
+struct EnvironmentImage { int width, height; const float* rgb; };
+bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const float diffuse[27], const EnvironmentImage& background, std::string& err);
+void InteropClearEnvironment();
 
 // Renders the items and composites them into the bound GL framebuffer at the current viewport, with depth,
 // leaving the GL state as it found it. Pixels no mesh covers keep what the host drew.

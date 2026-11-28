@@ -5,6 +5,8 @@
 #include "interop.h"
 #include "spirv.h"
 #include <cmath>
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -23,7 +25,7 @@ namespace {
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) \
     X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdPushConstants) \
-    X(vkCmdDrawIndexed) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) \
+    X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) \
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
@@ -38,7 +40,13 @@ struct Push { float mvp[16]; float normal[3][4]; float color[4]; };   // 128 byt
 const VkFormat kFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT};   // colour, depth
 const GLenum kGlFormats[2] = {GL_RGBA8, GL_R32F};
 struct GpuLight { float positionType[4], directionCone[4], color[4]; };
-struct LightBlock { float inverseProjection[16]; float info[4]; GpuLight lights[kMaxLights]; };   // std140, as in mesh.frag
+struct LightBlock {   // std140, as in mesh.frag
+    float inverseProjection[16], inverseView[16];
+    float info[4], environment[4], exposure[4], harmonics[9][4];
+    GpuLight lights[kMaxLights];
+};
+constexpr int kMaps = 7;   // base, normal, specular, roughness, metallic, ambient occlusion, height
+constexpr uint32_t kMaterialSets = 1000;
 const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;   // Vulkan's own depth test; not shared
 
 struct Shared { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; GLuint glMemory = 0, glTexture = 0; };
@@ -64,7 +72,7 @@ struct Target {
 
 struct Mesh { Buffer vertices, indices; uint32_t vertexCount = 0, indexCount = 0; };
 
-struct Texture { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; VkDescriptorSet set{}; };
+struct Texture { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; };
 
 struct State {
     HMODULE loader{};
@@ -75,12 +83,16 @@ struct State {
     uint32_t family = 0;
     VkRenderPass pass{};
     VkPipelineLayout layout{};
-    VkPipeline pipeline{};
+    VkPipeline pipeline{}, backgroundPipeline{};
     VkCommandPool pool{};
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
     std::map<uint32_t, Texture> textures;   // 0 is the white pixel
-    VkSampler sampler{};
+    VkSampler sampler{}, environmentSampler{};
+    std::map<std::array<uint32_t, kMaps>, VkDescriptorSet> materials;   // one set per combination of maps in use
+    Texture environment, black, background;
+    int environmentLevels = 0;
+    float harmonics[27] = {};
     VkDescriptorSetLayout setLayout{}, lightLayout{};
     VkDescriptorPool descriptors{};
     bool inFlight = false;   // work was submitted since the queue was last idle: buffers may still be read
@@ -92,6 +104,9 @@ struct State {
 #define VKCHECK(call) do { const VkResult r_ = (call); if (r_ != VK_SUCCESS) { err = std::string(#call) + " failed (" + std::to_string(r_) + ")"; return false; } } while (0)
 
 bool UploadTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err);
+struct Texture;
+bool BuildEnvironment(Texture& t, const EnvironmentImage* levels, int count, std::string& err);
+void ForgetMaterials();
 
 bool InitVulkan(std::string& err) {
     if (S.pipeline) return true;
@@ -167,24 +182,29 @@ bool InitVulkan(std::string& err) {
     VKCHECK(vkCreateRenderPass(S.device, &rp, nullptr, &S.pass));
 
     VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
-    const VkDescriptorSetLayoutBinding slot{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutBinding slots[kMaps];
+    for (uint32_t i = 0; i < kMaps; ++i) slots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    sl.bindingCount = 1; sl.pBindings = &slot;
+    sl.bindingCount = kMaps; sl.pBindings = slots;
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.setLayout));
-    const VkDescriptorSetLayoutBinding lightSlot{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    sl.pBindings = &lightSlot;
+    const VkDescriptorSetLayoutBinding sceneSlots[3] = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                        {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    sl.bindingCount = 3; sl.pBindings = sceneSlots;
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.lightLayout));
-    const VkDescriptorPoolSize poolSizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
+    const VkDescriptorPoolSize poolSizes[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 32}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = 1040; dp.poolSizeCount = 2; dp.pPoolSizes = poolSizes;
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 16; dp.poolSizeCount = 2; dp.pPoolSizes = poolSizes;
     VKCHECK(vkCreateDescriptorPool(S.device, &dp, nullptr, &S.descriptors));
     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT; sci.maxLod = VK_LOD_CLAMP_NONE;
     VKCHECK(vkCreateSampler(S.device, &sci, nullptr, &S.sampler));
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;   // the panorama wraps around but not over its poles
+    VKCHECK(vkCreateSampler(S.device, &sci, nullptr, &S.environmentSampler));
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    const VkDescriptorSetLayout setLayouts[4] = {S.setLayout, S.lightLayout, S.setLayout, S.setLayout};   // picture, lights, normal map, specular map
-    pl.setLayoutCount = 4; pl.pSetLayouts = setLayouts;
+    const VkDescriptorSetLayout setLayouts[2] = {S.setLayout, S.lightLayout};   // a material's maps; the view's lights
+    pl.setLayoutCount = 2; pl.pSetLayouts = setLayouts;
     pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &range;
     VKCHECK(vkCreatePipelineLayout(S.device, &pl, nullptr, &S.layout));
 
@@ -226,15 +246,34 @@ bool InitVulkan(std::string& err) {
     vkDestroyShaderModule(S.device, mod[1], nullptr);
     if (made != VK_SUCCESS) { err = "pipeline creation failed (" + std::to_string(made) + ")"; return false; }
 
+    sm.codeSize = sizeof(k_background_vert); sm.pCode = k_background_vert;
+    VKCHECK(vkCreateShaderModule(S.device, &sm, nullptr, &mod[0]));
+    sm.codeSize = sizeof(k_background_frag); sm.pCode = k_background_frag;
+    VKCHECK(vkCreateShaderModule(S.device, &sm, nullptr, &mod[1]));
+    st[0].module = mod[0]; st[1].module = mod[1];
+    vi.vertexBindingDescriptionCount = 0; vi.vertexAttributeDescriptionCount = 0;
+    depthState.depthTestEnable = VK_FALSE; depthState.depthWriteEnable = VK_FALSE;
+    const VkResult second = vkCreateGraphicsPipelines(S.device, VK_NULL_HANDLE, 1, &gp, nullptr, &S.backgroundPipeline);
+    vkDestroyShaderModule(S.device, mod[0], nullptr);
+    vkDestroyShaderModule(S.device, mod[1], nullptr);
+    if (second != VK_SUCCESS) { err = "background pipeline creation failed (" + std::to_string(second) + ")"; return false; }
+
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cp.queueFamilyIndex = S.family;
     VKCHECK(vkCreateCommandPool(S.device, &cp, nullptr, &S.pool));
     const uint8_t white[4] = {255, 255, 255, 255};
-    return UploadTexture(0, white, 1, 1, err);
+    if (!UploadTexture(0, white, 1, 1, err)) return false;
+    const float dark[3] = {0, 0, 0};
+    const EnvironmentImage none{1, 1, dark};
+    return BuildEnvironment(S.black, &none, 1, err);
+}
+
+void ForgetMaterials() {
+    for (auto& m : S.materials) vkFreeDescriptorSets(S.device, S.descriptors, 1, &m.second);
+    S.materials.clear();
 }
 
 void DestroyTexture(Texture& t) {
-    if (t.set) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.set);
     if (t.view) vkDestroyImageView(S.device, t.view, nullptr);
     if (t.image) vkDestroyImage(S.device, t.image, nullptr);
     if (t.memory) vkFreeMemory(S.device, t.memory, nullptr);
@@ -390,18 +429,12 @@ bool BuildTexture(Texture& t, Buffer& staging, const uint8_t* rgba, int width, i
     VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vc.image = t.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = VK_FORMAT_R8G8B8A8_UNORM; vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
     VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &t.view));
-    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.setLayout;
-    VKCHECK(vkAllocateDescriptorSets(S.device, &da, &t.set));
-    const VkDescriptorImageInfo info{S.sampler, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = t.set; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &info;
-    vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
     return true;
 }
 
 bool UploadTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err) {
     Idle();
+    ForgetMaterials();
     const auto old = S.textures.find(id);
     if (old != S.textures.end()) { DestroyTexture(old->second); S.textures.erase(old); }
     Texture t;
@@ -411,6 +444,104 @@ bool UploadTexture(uint32_t id, const uint8_t* rgba, int width, int height, std:
     if (!ok) { DestroyTexture(t); return false; }
     S.textures[id] = t;
     return true;
+}
+
+// half floats, for the environment (no infinities or denormals wanted: clamped instead)
+uint16_t Half(float v) {
+    if (!(v > 6.1e-5f)) return 0;
+    if (v > 65000.0f) v = 65000.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    bits += 0x1000;   // round
+    return uint16_t(((bits >> 23) - 112) << 10 | ((bits >> 13) & 0x3ff));
+}
+
+bool RecordEnvironment(Texture& t, VkCommandBuffer c, VkBuffer staging, const std::vector<VkBufferImageCopy>& copies, std::string& err) {
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VKCHECK(vkBeginCommandBuffer(c, &bi));
+    const uint32_t levels = uint32_t(copies.size());
+    Barrier(c, t.image, 0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+    vkCmdCopyBufferToImage(c, staging, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, levels, copies.data());
+    Barrier(c, t.image, 0, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    VKCHECK(vkEndCommandBuffer(c));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1; si.pCommandBuffers = &c;
+    VKCHECK(vkQueueSubmit(S.queue, 1, &si, VK_NULL_HANDLE));
+    VKCHECK(vkQueueWaitIdle(S.queue));
+    return true;
+}
+
+bool FillEnvironment(Texture& t, Buffer& staging, const EnvironmentImage* levels, int count, std::string& err) {
+    std::vector<uint16_t> texels;
+    std::vector<VkBufferImageCopy> copies;
+    for (int l = 0; l < count; ++l) {
+        const EnvironmentImage& e = levels[l];
+        if (e.width != (std::max)(1, levels[0].width >> l) || e.height != (std::max)(1, levels[0].height >> l) || !e.rgb) { err = "the environment levels do not halve"; return false; }
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = texels.size() * sizeof(uint16_t);
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, uint32_t(l), 0, 1};
+        copy.imageExtent = {uint32_t(e.width), uint32_t(e.height), 1};
+        copies.push_back(copy);
+        for (size_t i = 0; i < size_t(e.width) * e.height; ++i) { for (int k = 0; k < 3; ++k) texels.push_back(Half(e.rgb[i * 3 + k])); texels.push_back(Half(1.0f)); }
+    }
+    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ic.imageType = VK_IMAGE_TYPE_2D; ic.format = VK_FORMAT_R16G16B16A16_SFLOAT; ic.extent = {uint32_t(levels[0].width), uint32_t(levels[0].height), 1};
+    ic.mipLevels = uint32_t(count); ic.arrayLayers = 1; ic.samples = VK_SAMPLE_COUNT_1_BIT; ic.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ic.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VKCHECK(vkCreateImage(S.device, &ic, nullptr, &t.image));
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(S.device, t.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size; ai.memoryTypeIndex = MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX) { err = "no device-local memory type"; return false; }
+    VKCHECK(vkAllocateMemory(S.device, &ai, nullptr, &t.memory));
+    VKCHECK(vkBindImageMemory(S.device, t.image, t.memory, 0));
+    if (!Fill(staging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, texels.data(), texels.size() * sizeof(uint16_t), err)) return false;
+    VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ca.commandPool = S.pool; ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount = 1;
+    VkCommandBuffer c{};
+    VKCHECK(vkAllocateCommandBuffers(S.device, &ca, &c));
+    const bool recorded = RecordEnvironment(t, c, staging.buffer, copies, err);
+    vkFreeCommandBuffers(S.device, S.pool, 1, &c);
+    if (!recorded) return false;
+    VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vc.image = t.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = VK_FORMAT_R16G16B16A16_SFLOAT; vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, uint32_t(count), 0, 1};
+    VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &t.view));
+    return true;
+}
+
+bool BuildEnvironment(Texture& t, const EnvironmentImage* levels, int count, std::string& err) {
+    Idle();
+    Texture made;
+    Buffer staging;
+    const bool ok = FillEnvironment(made, staging, levels, count, err);
+    DestroyBuffer(staging);
+    if (!ok) { DestroyTexture(made); return false; }
+    DestroyTexture(t);
+    t = made;
+    return true;
+}
+
+// The descriptor set for a combination of maps (unknown ids count as none).
+VkDescriptorSet MaterialSet(std::array<uint32_t, kMaps> maps) {
+    for (uint32_t& id : maps) if (!S.textures.count(id)) id = 0;
+    const auto found = S.materials.find(maps);
+    if (found != S.materials.end()) return found->second;
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.setLayout;
+    VkDescriptorSet set{};
+    if (S.materials.size() >= kMaterialSets - 1 || vkAllocateDescriptorSets(S.device, &da, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkDescriptorImageInfo info[kMaps];
+    VkWriteDescriptorSet writes[kMaps];
+    for (uint32_t i = 0; i < kMaps; ++i) {
+        info[i] = {S.sampler, S.textures[maps[i]].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = set; writes[i].dstBinding = i; writes[i].descriptorCount = 1; writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; writes[i].pImageInfo = &info[i];
+    }
+    vkUpdateDescriptorSets(S.device, kMaps, writes, 0, nullptr);
+    S.materials[maps] = set;
+    return set;
 }
 
 bool BuildImage(Target& t, int i, std::string& err) {
@@ -607,6 +738,13 @@ void FillLights(const ViewFrame& f, LightBlock& block) {
     block.info[0] = float(f.width); block.info[1] = float(f.height); block.info[2] = float(count);
     block.info[3] = f.projection[15] > 0.5f ? 1.0f : 0.0f;
     const float* v = f.view;
+    Inverse(f.view, block.inverseView);
+    const bool lit = S.environmentLevels > 0;
+    block.environment[0] = lit ? 1.0f : 0.0f; block.environment[1] = f.environmentIntensity; block.environment[2] = f.environmentRotation;
+    block.environment[3] = lit ? float(S.environmentLevels - 1) : 0.0f;
+    block.exposure[0] = std::pow(2.0f, f.exposure);
+    for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) block.harmonics[i][k] = S.harmonics[i * 3 + k];
+    block.exposure[1] = f.backgroundBlur < 0.0f ? 0.0f : f.backgroundBlur > 1.0f ? 1.0f : f.backgroundBlur;
     for (int i = 0; i < count; ++i) {
         const SceneLight& in = f.lights[i];
         GpuLight& out = block.lights[i];
@@ -630,6 +768,13 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     LightBlock lights;
     FillLights(f, lights);
     std::memcpy(t.lightBuffer.mapped, &lights, sizeof lights);   // the GPU has finished with this view's last frame
+    const VkDescriptorImageInfo panorama{S.environmentSampler, S.environmentLevels ? S.environment.view : S.black.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = t.lightSet; write.dstBinding = 1; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.pImageInfo = &panorama;
+    vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
+    const VkDescriptorImageInfo sharp{S.environmentSampler, S.environmentLevels ? S.background.view : S.black.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    write.dstBinding = 2; write.pImageInfo = &sharp;
+    vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));
@@ -645,6 +790,11 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     vkCmdSetViewport(t.cmd, 0, 1, &vp);
     vkCmdSetScissor(t.cmd, 0, 1, &sc);
     vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 1, 1, &t.lightSet, 0, nullptr);
+    if (f.showBackground && S.environmentLevels && f.projection[15] < 0.5f) {   // an orthographic view has no sky to look at
+        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.backgroundPipeline);
+        vkCmdDraw(t.cmd, 3, 1, 0, 0);
+        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.pipeline);
+    }
     for (const DrawItem& d : items) {
         const auto found = S.meshes.find(d.mesh);
         if (found == S.meshes.end() || !found->second.indexCount) continue;
@@ -655,22 +805,22 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
         Multiply(f.projection, modelView, pc.mvp);
         NormalMatrix(modelView, pc.normal);
         std::memcpy(pc.color, d.color, sizeof pc.color);
-        auto texture = S.textures.find(d.texture);
-        if (texture == S.textures.end()) texture = S.textures.find(0);
-        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &texture->second.set, 0, nullptr);
         const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
         if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
-        auto normal = d.normalMap ? S.textures.find(d.normalMap) : S.textures.end();
-        const bool bumped = normal != S.textures.end() && d.color[3] > 0.5f;
-        if (normal == S.textures.end()) normal = S.textures.find(0);
-        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 2, 1, &normal->second.set, 0, nullptr);
-        auto gloss = d.specularMap ? S.textures.find(d.specularMap) : S.textures.end();
-        if (gloss == S.textures.end()) gloss = S.textures.find(0);
-        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 3, 1, &gloss->second.set, 0, nullptr);
-        const float mode = d.color[3] <= 0.5f ? 0.0f : !bumped ? 1.0f : f.invertNormalY ? 3.0f : 2.0f;
-        const float exponent = d.shininess < 0.0f ? 0.0f : d.shininess > 1000.0f ? 1000.0f : std::floor(d.shininess);
-        pc.color[3] = mode + 4.0f * exponent;
-        for (int k = 0; k < 3; ++k) pc.normal[k][3] = d.specular[k];
+        const bool bumped = d.normalMap && S.textures.count(d.normalMap) && (d.pbr || d.color[3] > 0.5f);
+        const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap});
+        if (!maps) continue;
+        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
+        if (d.pbr) {
+            const bool deep = d.heightMap && S.textures.count(d.heightMap);
+            pc.color[3] = -(1.0f + (bumped ? 1.0f : 0.0f) + ((f.invertNormalY != 0) != (d.invertGreen != 0) ? 2.0f : 0.0f) + (deep ? 4.0f : 0.0f));
+            pc.normal[0][3] = d.roughness; pc.normal[1][3] = d.metallic; pc.normal[2][3] = d.heightScale;
+        } else {
+            const float mode = d.color[3] <= 0.5f ? 0.0f : !bumped ? 1.0f : (f.invertNormalY != 0) != (d.invertGreen != 0) ? 3.0f : 2.0f;
+            const float exponent = d.shininess < 0.0f ? 0.0f : d.shininess > 1000.0f ? 1000.0f : std::floor(d.shininess);
+            pc.color[3] = mode + 4.0f * exponent;
+            for (int k = 0; k < 3; ++k) pc.normal[k][3] = d.specular[k];
+        }
         vkCmdPushConstants(t.cmd, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         const VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(t.cmd, 0, 1, &m.vertices.buffer, &zero);
@@ -729,12 +879,25 @@ bool InteropSetTexture(uint32_t id, const uint8_t* rgba, int width, int height, 
 void InteropClearTextures() {
     if (!S.device) return;
     Idle();
+    ForgetMaterials();
     for (auto it = S.textures.begin(); it != S.textures.end();) {
         if (!it->first) { ++it; continue; }   // the white pixel stays
         DestroyTexture(it->second);
         it = S.textures.erase(it);
     }
 }
+
+bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const float diffuse[27], const EnvironmentImage& background, std::string& err) {
+    if (!levels || count < 1 || count > 16 || levels[0].width < 1 || levels[0].height < 1 || levels[0].width > 8192 || levels[0].height > 8192) { err = "not a usable environment"; return false; }
+    if (!InitVulkan(err)) return false;
+    if (background.width < 1 || background.height < 1 || background.width > 8192 || background.height > 8192 || !background.rgb) { err = "not a usable background image"; return false; }
+    if (!BuildEnvironment(S.environment, levels, count, err) || !BuildEnvironment(S.background, &background, 1, err)) return false;
+    std::memcpy(S.harmonics, diffuse, sizeof S.harmonics);
+    S.environmentLevels = count;
+    return true;
+}
+
+void InteropClearEnvironment() { S.environmentLevels = 0; }
 
 bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::string& err) {
     if (f.width < 1 || f.height < 1) return true;
@@ -783,8 +946,14 @@ void InteropShutdown() {
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
         InteropClearMeshes();
+        ForgetMaterials();
         for (auto& t : S.textures) DestroyTexture(t.second);
         S.textures.clear();
+        DestroyTexture(S.environment);
+        DestroyTexture(S.black);
+        DestroyTexture(S.background);
+        if (S.backgroundPipeline) vkDestroyPipeline(S.device, S.backgroundPipeline, nullptr);
+        if (S.environmentSampler) vkDestroySampler(S.device, S.environmentSampler, nullptr);
         if (S.sampler) vkDestroySampler(S.device, S.sampler, nullptr);
         if (S.descriptors) vkDestroyDescriptorPool(S.device, S.descriptors, nullptr);
         if (S.setLayout) vkDestroyDescriptorSetLayout(S.device, S.setLayout, nullptr);

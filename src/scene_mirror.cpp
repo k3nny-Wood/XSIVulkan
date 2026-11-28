@@ -30,6 +30,7 @@
 #include <xsi_transformation.h>
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
+#include "environment.h"
 #include "scene_timing.h"
 #include <chrono>
 #include <cstdint>
@@ -59,6 +60,7 @@ struct Entry {
 };
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
+std::wstring g_environmentFile;       // the panorama that is loaded (or failed to load)
 struct Other { X3DObject object; Parameter visibility; bool visible = false; };
 std::vector<Other> g_others;          // objects that are not polygon meshes
 int g_pending = kListChanged;
@@ -75,6 +77,10 @@ struct MaterialInfo {
     uint32_t texture = 0, normalMap = 0, specularMap = 0;
     float specular[3] = {0, 0, 0};
     float shininess = 50.0f;
+    // the Vulkan PBR node
+    bool pbr = false, flipGreen = false;
+    float roughness = 0.5f, metallic = 0.0f, heightScale = 0.0f;
+    uint32_t roughnessMap = 0, metallicMap = 0, aoMap = 0, heightMap = 0;
     std::wstring uvName;
 };
 std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whenever a parameter may have changed
@@ -243,12 +249,73 @@ void SpecularOf(const Material& material, const OGLMaterial& ogl, MaterialInfo& 
     }
 }
 
+// The shader feeding a material's surface port.
+Shader SurfaceShader(const Material& material) {
+    CParameterRefArray& params = material.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter surface(params[i]);
+        if (std::string(surface.GetScriptName().GetAsciiString()) != "surface" || !surface.GetSource().IsValid()) continue;
+        Shader shader(surface.GetSource());
+        return shader.IsValid() ? shader : Shader(SIObject(surface.GetSource()).GetParent());
+    }
+    return Shader();
+}
+
+// The inputs of a Vulkan PBR node: an image wired to an input replaces its value.
+void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, std::string& text) {
+    info.pbr = true;
+    info.color[0] = info.color[1] = info.color[2] = 0.8f;
+    CParameterRefArray& inputs = shader.GetParameters();
+    float depth = 0.03f;
+    for (LONG i = 0; i < inputs.GetCount(); ++i) {
+        const Parameter p(inputs[i]);
+        const std::string name = p.GetScriptName().GetAsciiString();
+        if (name == "out") continue;
+        uint32_t map = 0;
+        CRef clipRef;
+        if (p.GetSource().IsValid()) {
+            std::string loaded;
+            if (FindNormalClip(p.GetSource(), true, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, name == "normal_map", loaded); }
+            text += "; " + name + (map ? " " + loaded : " is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")"));
+        }
+        if (name == "albedo") {
+            info.texture = map;
+            const wchar_t* parts[3] = {L"red", L"green", L"blue"};
+            for (int k = 0; k < 3; ++k) {
+                const Parameter c = p.GetParameter(parts[k]);
+                if (map) info.color[k] = 1.0f;
+                else if (c.IsValid()) info.color[k] = float(double(c.GetValue()));
+            }
+        } else if (name == "roughness") { info.roughnessMap = map; info.roughness = map ? 1.0f : float(double(p.GetValue())); }
+        else if (name == "metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : float(double(p.GetValue())); }
+        else if (name == "normal_map") info.normalMap = map;
+        else if (name == "flip_green") info.flipGreen = bool(p.GetValue());
+        else if (name == "ao_map") info.aoMap = map;
+        else if (name == "height_map") info.heightMap = map;
+        else if (name == "height_depth") depth = float(double(p.GetValue()));
+    }
+    info.heightScale = info.heightMap ? (std::max)(depth, 0.0f) : 0.0f;
+    if (!info.normalMap) info.normalMap = NormalMapOf(material, text);   // a normal map node on the material's own port
+}
+
 const MaterialInfo& MaterialOf(const Material& material) {
     const uint32_t id = uint32_t(material.GetObjectID());
     const auto known = g_materials.find(id);
     if (known != g_materials.end()) return known->second;
     MaterialInfo info;
     std::string image;
+    const Shader surface = SurfaceShader(material);
+    if (surface.IsValid() && std::string(surface.GetProgID().GetAsciiString()).find("XsiVkPBR") != std::string::npos) {
+        PbrOf(material, surface, info, image);
+        const ClusterProperty set = material.GetCurrentUV();
+        if (set.IsValid()) info.uvName = set.GetName().GetWideString();
+        if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
+            char values[200];
+            snprintf(values, sizeof values, ": PBR albedo %.2f %.2f %.2f roughness %.2f metallic %.2f depth %.3f", info.color[0], info.color[1], info.color[2], info.roughness, info.metallic, info.heightScale);
+            Report(std::string("material ") + material.GetName().GetAsciiString() + values + image + "\n", true);
+        }
+        return g_materials[id] = info;
+    }
     const OGLMaterial ogl = material.GetOGLMaterial();
     if (ogl.IsValid()) {
         CColor c = ogl.GetDiffuse();
@@ -565,6 +632,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
         g_meshes.clear(); g_others.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
+        InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
     }
     const int what = g_pending;
@@ -598,7 +666,10 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             const MaterialInfo info = found != g_materials.end() ? found->second : MaterialInfo();
             std::memcpy(d.color, info.color, sizeof d.color);
             d.texture = info.texture; d.normalMap = info.normalMap; d.specularMap = info.specularMap; d.shininess = info.shininess;
-            std::memcpy(d.specular, info.specular, sizeof d.specular); d.firstIndex = part.first; d.indexCount = part.count;
+            std::memcpy(d.specular, info.specular, sizeof d.specular);
+            d.pbr = info.pbr ? 1 : 0; d.invertGreen = info.flipGreen ? 1 : 0;
+            d.roughness = info.roughness; d.metallic = info.metallic; d.heightScale = info.heightScale;
+            d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap; d.firstIndex = part.first; d.indexCount = part.count;
             items.push_back(d);
         }
         ++meshes;
@@ -648,6 +719,41 @@ void MirrorLights(ViewFrame& frame) {
     }
     static int reports = 0;
     if (text != reported && reports < 6) { ++reports; reported = text; Report(text.empty() ? std::string("no lights: headlight\n") : text, true); }
+}
+
+bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
+    frame.environmentIntensity = 1.0f; frame.environmentRotation = 0.0f; frame.exposure = 0.0f;
+    frame.showBackground = 1; frame.backgroundBlur = 0.0f;
+    std::wstring file;
+    const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEnvironment"));
+    if (settings.IsValid()) {
+        file = CString(settings.GetParameterValue(L"File")).GetWideString();
+        frame.environmentIntensity = float(double(settings.GetParameterValue(L"Intensity")));
+        frame.environmentRotation = float(double(settings.GetParameterValue(L"Rotation")) * 3.14159265358979 / 180.0);
+        frame.exposure = float(double(settings.GetParameterValue(L"Exposure")));
+        const CValue shown = settings.GetParameterValue(L"ShowBackground"), blur = settings.GetParameterValue(L"BackgroundBlur");
+        if (!shown.IsEmpty()) frame.showBackground = bool(shown) ? 1 : 0;   // (a property made before these existed has neither)
+        if (!blur.IsEmpty()) frame.backgroundBlur = float(double(blur));
+    }
+    if (file == g_environmentFile) return true;
+    g_environmentFile = file;
+    InteropClearEnvironment();
+    if (file.empty()) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    EnvironmentLevel panorama;
+    std::string why;
+    const std::string shown = CString(file.c_str()).GetAsciiString();
+    if (!LoadHdr(file, panorama, why)) { Report("environment " + shown + " NOT loaded: " + why + "\n", true); return true; }
+    EnvironmentData data;
+    PrepareEnvironment(panorama, data);
+    std::vector<EnvironmentImage> levels;
+    for (const EnvironmentLevel& l : data.specular) levels.push_back({l.width, l.height, l.rgb.data()});
+    const EnvironmentImage behind{data.background.width, data.background.height, data.background.rgb.data()};
+    if (!InteropSetEnvironment(levels.data(), int(levels.size()), &data.diffuse[0][0], behind, err)) return false;
+    char line[100];
+    snprintf(line, sizeof line, " %dx%d, prepared in %.0f ms\n", panorama.width, panorama.height, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    Report("environment " + shown + line, true);
+    return true;
 }
 
 CRefArray MirrorOverlayObjects() {

@@ -13,6 +13,8 @@ Current stage: Phase 0 spikes done; **first mesh renderer** built (Phases 1-3 in
 | `src/gl_api.*` | OpenGL entry points and the context report |
 | `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
 | `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
+| `src/xsi_definitions.cpp` | The "Vulkan PBR" Render Tree node and the environment settings property |
+| `src/environment.*` | Reads .hdr panoramas and prepares diffuse and specular environment light |
 | `src/scene_timing.*` | Spike 5: timing of geometry reads and counting of scene events |
 | `src/interop_test.cpp` | Standalone pixel-checked test, no Softimage needed |
 | `shaders/`, `tools/mkshaders.py` | GLSL and the SPIR-V generator (`src/spirv.h`) |
@@ -43,6 +45,17 @@ After editing a shader: `python tools/mkshaders.py`.
 Expected in step 4: polygon meshes drawn grey and lit from the camera, on top of XSI's grid; selected objects with
 XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn by XSI.
 
+## PBR materials and HDR lighting
+
+- **Node:** in the Render Tree, create **XsiVulkan > Vulkan PBR** and connect its output to the material's **Surface**.
+  Connect Image nodes to Albedo, Roughness, Metallic, Normal map, Ambient occlusion and Displacement; a value is used
+  where nothing is connected. Data maps are read from the red channel.
+- **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
+- **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
+  intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of
+  the others. Perspective views show it as the background (switch and blur in the same panel); the grid stays on top.
+- Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
+
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
 `Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes.
 `Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
@@ -60,6 +73,7 @@ XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn 
   shader's `specular` input; the shader's "Enable Specular" switch is honoured.
 - Up to 16 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
   headlight when the scene has none.
+- No shadows; the environment lights surfaces even where they would be hidden from the sky.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
 - A frame change reads the visible meshes and updates those whose points moved; a parameter change re-reads every
   visible mesh; the object list is rebuilt only when objects are added or removed. Triangles are read again only when
