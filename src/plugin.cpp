@@ -17,7 +17,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -29,6 +31,36 @@ void Report(const std::string& text, bool append);   // defined below; shared wi
 namespace {
 
 bool g_audited = false, g_failed = false, g_reported = false;
+
+// XsiVkStats: where the time of each redraw goes, and how often redraws really happen.
+struct Bucket { int redraws = 0; double sync = 0, render = 0, overlay = 0; };
+struct Stats { bool on = false; double first = 0, last = 0; int redraws = 0; std::map<std::string, Bucket> work; } g_stats;
+
+double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+void CountRedraw(const char* work, double start, double sync, double render, double overlay) {
+    if (!g_stats.on) return;
+    if (!g_stats.redraws) g_stats.first = start;
+    g_stats.last = start;
+    ++g_stats.redraws;
+    Bucket& b = g_stats.work[work];
+    ++b.redraws; b.sync += sync; b.render += render; b.overlay += overlay;
+}
+
+std::string StatsText() {
+    std::ostringstream o;
+    const double seconds = (g_stats.last - g_stats.first) / 1000.0;
+    o << "--- redraw statistics: " << g_stats.redraws << " redraws of XsiVulkan views";
+    if (g_stats.redraws > 1 && seconds > 0) o << " over " << seconds << " s = " << (g_stats.redraws - 1) / seconds << " per second";
+    o << " ---\naverage ms per redraw: reading the scene | Vulkan render | XSI overlay\n";
+    for (const auto& w : g_stats.work) {
+        char line[160];
+        const double n = w.second.redraws;
+        snprintf(line, sizeof line, "  %-7s %5d redraws   %8.2f | %7.2f | %7.2f\n", w.first.c_str(), w.second.redraws, w.second.sync / n, w.second.render / n, w.second.overlay / n);
+        o << line;
+    }
+    return o.str();
+}
 
 void Log(const std::string& s, XSI::siSeverityType sev = XSI::siInfoMsg) {
     XSI::Application().LogMessage(XSI::CString(("[XsiVulkan] " + s).c_str()), sev);
@@ -77,6 +109,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterEvent(L"XsiVkNewScene", XSI::siOnEndNewScene);
     reg.RegisterCommand(L"XsiVkRefresh", L"XsiVkRefresh");
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
+    reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
     return XSI::CStatus::OK;
 }
 
@@ -117,6 +150,9 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
     XSI::GraphicSequencerContext ctx = ref;
     XSI::CGraphicSequencer seq = ctx.GetGraphicSequencer();
 
+    const char* work = "failed";
+    const double start = NowMs();
+    double synced = start, rendered = start;
     if (!g_failed && wglGetCurrentContext()) {
         GLint vp[4] = {};
         GLfloat mv[16], pr[16];
@@ -131,7 +167,10 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         // no clear here: whatever XSI has drawn into the frame before this pass (grid, background) stays
         std::vector<DrawItem> items;
         std::string err;
-        const bool ok = MirrorSync(items, err) && InteropRender(f, items, err);
+        bool ok = MirrorSync(items, err, &work);
+        synced = NowMs();
+        ok = ok && InteropRender(f, items, err);
+        rendered = NowMs();
         if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }
         else if (!g_reported) {
             g_reported = true;
@@ -147,6 +186,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         const XSI::CRefArray overlay = MirrorOverlayObjects();
         if (overlay.GetCount() > 0) seq.RenderListUsingMode(overlay, XSI::siWireframe);
     }
+    CountRedraw(work, start, synced - start, rendered - synced, NowMs() - rendered);
 }
 
 PLUGIN_EXPORT void XsiVulkan_Term(XSI::CRef, LPVOID*) {}
@@ -162,10 +202,10 @@ PLUGIN_EXPORT XSI::CStatus XsiVkLiveTiming_Execute(XSI::CRef&) { LiveTimingToggl
 // Command and event callbacks take CRef& (the host's own object). Declared by value, x64 makes the callee destroy it
 // and XSI crashes afterwards. Display callbacks above really do take CRef by value, as in the SDK sample.
 // Events mark the mirrored scene as changed (and are counted for the timing report); False lets the event carry on.
-PLUGIN_EXPORT XSI::CStatus XsiVkValue_OnEvent(XSI::CRef& ctx) { CountEvent("value", ctx); if (!OnlyViewChange(ctx)) MirrorSceneChanged(); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time", ctx); MirrorSceneChanged(); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); MirrorSceneChanged(); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); MirrorSceneChanged(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkValue_OnEvent(XSI::CRef& ctx) { CountEvent("value", ctx); if (!OnlyViewChange(ctx)) MirrorSceneChanged(kValueChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time", ctx); MirrorSceneChanged(kTimeChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkSceneOpened_OnEvent(XSI::CRef&) { MirrorReset(); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkNewScene_OnEvent(XSI::CRef&) { MirrorReset(); return XSI::CStatus::False; }
 
@@ -174,3 +214,10 @@ PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Execute(XSI::CRef&) { g_failed = false; 
 
 PLUGIN_EXPORT XSI::CStatus XsiVkTrace_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkTrace_Execute(XSI::CRef&) { MirrorTraceToggle(); return XSI::CStatus::OK; }
+
+PLUGIN_EXPORT XSI::CStatus XsiVkStats_Init(XSI::CRef&) { return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkStats_Execute(XSI::CRef&) {
+    if (!g_stats.on) { g_stats = Stats{}; g_stats.on = true; Report("redraw statistics ON: use the XsiVulkan view, then run XsiVkStats again\n", true); }
+    else { g_stats.on = false; Report(StatsText(), true); }
+    return XSI::CStatus::OK;
+}

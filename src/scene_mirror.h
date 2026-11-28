@@ -5,11 +5,18 @@
 #include <vector>
 #include "interop.h"
 
-void MirrorSceneChanged();   // something in the scene changed: re-read at the next redraw
+// What changed decides how much is re-read at the next redraw.
+enum MirrorChange {
+    kTimeChanged = 1,    // the frame: meshes whose points moved
+    kValueChanged = 2,   // a parameter: every visible mesh
+    kListChanged = 4,    // objects added or removed: the list of objects too
+};
+void MirrorSceneChanged(MirrorChange what);
 void MirrorReset();          // another scene: forget every mesh
 
 // Called inside the view pass (GL context current). Fills the meshes to draw.
-bool MirrorSync(std::vector<DrawItem>& items, std::string& err);
+// `work` names what this redraw had to do: "rescan", "value", "time", "drag" or "idle".
+bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work);
 
 // Diagnostic: while on, each redraw whose selection or mesh state differs from the one before is written to the report.
 void MirrorTraceToggle();

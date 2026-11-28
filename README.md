@@ -44,14 +44,18 @@ Expected in step 4: polygon meshes drawn grey and lit from the camera, on top of
 XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn by XSI.
 
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
+`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes.
+`Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
 
 ## Mesh renderer: current limits
 
 - One grey material and a headlight: no materials, textures, scene lights or shadows yet.
 - No geometry approximation (subdivision) and no ICE instances, hair or particles.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
-- Any scene change re-reads every visible mesh; selected objects are re-read at every redraw. Caching is still to do
-  (see the timings from spike 5).
+- A frame change reads the visible meshes and updates those whose points moved; a parameter change re-reads every
+  visible mesh; the object list is rebuilt only when objects are added or removed. Triangles are read again only when
+  element counts change (or a selected mesh is edited).
+- Drags are followed only while a mouse button is held.
 - While a non-mesh object (bone, control, lattice, curve) is selected, every visible mesh is checked at each redraw so
   that drags show live. A mesh that deforms another mesh updates it only when XSI sends a change event.
 

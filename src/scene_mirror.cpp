@@ -10,6 +10,7 @@
 #include <xsi_kinematicstate.h>
 #include <xsi_matrix4.h>
 #include <xsi_model.h>
+#include <xsi_parameter.h>
 #include <xsi_polygonmesh.h>
 #include <xsi_primitive.h>
 #include <xsi_property.h>
@@ -33,6 +34,7 @@ namespace {
 
 struct Entry {
     X3DObject object;
+    Parameter visibility;   // cached: looking the property up again is slow
     long vertexCount = -1, triangleCount = -1, nodeCount = -1;
     std::vector<uint32_t> nodeVertex;   // a renderer vertex is an XSI node (a vertex with one normal)
     bool visible = false, uploaded = false;
@@ -40,18 +42,24 @@ struct Entry {
 };
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
-std::vector<X3DObject> g_others;      // visible objects that are not polygon meshes
-bool g_changed = true, g_reset = false;
+struct Other { X3DObject object; Parameter visibility; bool visible = false; };
+std::vector<Other> g_others;          // objects that are not polygon meshes
+int g_pending = kListChanged;
+bool g_reset = false;
 int g_summaries = 0;
 bool g_trace = false;
 int g_traceLines = 0, g_traceSame = 0;
 std::string g_traceLast;
 std::map<uint32_t, unsigned long long> g_traceHashes;
 
-bool Visible(const X3DObject& o) {
+Parameter VisibilityOf(const X3DObject& o) {
     const Property vis(o.GetProperties().GetItem(L"Visibility"));
-    if (!vis.IsValid()) return true;
-    const CValue v = vis.GetParameterValue(L"viewvis");
+    return vis.IsValid() ? Parameter(vis.GetParameters().GetItem(L"viewvis")) : Parameter();
+}
+
+bool IsVisible(const Parameter& p) {
+    if (!p.IsValid()) return true;
+    const CValue v = p.GetValue();
     return v.IsEmpty() || bool(v);
 }
 
@@ -68,7 +76,7 @@ bool ObjectOfComponent(const CString& text, X3DObject& found, uint32_t& id) {
         if (prefix.size() > best && name.compare(0, prefix.size(), prefix) == 0) { best = prefix.size(); found = o; id = uint32_t(o.GetObjectID()); }
     };
     for (const auto& m : g_meshes) consider(m.second.object);
-    for (const X3DObject& o : g_others) consider(o);
+    for (const Other& o : g_others) consider(o.object);
     return best != 0;
 }
 
@@ -216,12 +224,18 @@ bool Rescan(std::string& err) {
     for (LONG i = 0; i < all.GetCount(); ++i) {
         const X3DObject o(all[i]);
         if (!o.IsValid()) continue;
-        if (o.GetType() != siPolyMeshType) { if (Visible(o)) g_others.push_back(o); continue; }
+        if (o.GetType() != siPolyMeshType) {
+            Other other{o, VisibilityOf(o), false};
+            other.visible = IsVisible(other.visibility);
+            g_others.push_back(other);
+            continue;
+        }
         const uint32_t id = uint32_t(o.GetObjectID());
         present.insert(id);
         Entry& e = g_meshes[id];
         e.object = o;
-        e.visible = Visible(o);
+        e.visibility = VisibilityOf(o);
+        e.visible = IsVisible(e.visibility);
         if (e.visible && !Upload(id, e, false, err)) return false;
     }
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
@@ -232,32 +246,62 @@ bool Rescan(std::string& err) {
     return true;
 }
 
+// After a frame or parameter change: the known objects' visibility, then the visible meshes. On a frame change alone
+// a mesh whose points stayed put is left as it is; after a parameter change its normals are read again too.
+bool Update(int what, std::string& err) {
+    for (Other& o : g_others) if (o.object.IsValid()) o.visible = IsVisible(o.visibility);
+    const bool value = (what & kValueChanged) != 0;
+    const std::set<uint32_t> selected = value ? SelectedObjects(nullptr) : std::set<uint32_t>();
+    for (auto& m : g_meshes) {
+        Entry& e = m.second;
+        if (!e.object.IsValid()) continue;
+        e.visible = IsVisible(e.visibility);
+        if (!e.visible) continue;
+        // an edit can rewire triangles without changing any count: read them again for what is being worked on
+        if (!Upload(m.first, e, selected.count(m.first) != 0, err, !value)) return false;
+    }
+    return true;
+}
+
+// A redraw without any event while a mouse button is held: tools change things during a drag without telling anyone.
+// The selection says where to look; meshes whose points moved are updated.
+bool UpdateDragged(std::string& err) {
+    const std::set<uint32_t> selected = SelectedObjects(nullptr);
+    bool otherSelected = false;   // a bone, control, lattice, curve...: it may be deforming any mesh
+    for (uint32_t id : selected) otherSelected = otherSelected || !g_meshes.count(id);
+    for (auto& m : g_meshes) {
+        Entry& e = m.second;
+        if (!(selected.count(m.first) || otherSelected) || !e.visible || !e.object.IsValid()) continue;
+        if (!Upload(m.first, e, false, err, true)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
-void MirrorSceneChanged() { g_changed = true; }
+void MirrorSceneChanged(MirrorChange what) { g_pending |= what; }
 
-void MirrorReset() { g_reset = true; g_changed = true; g_summaries = 0; }
+void MirrorReset() { g_reset = true; g_pending |= kListChanged; g_summaries = 0; }
 
-bool MirrorSync(std::vector<DrawItem>& items, std::string& err) {
+bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work) {
     const auto t0 = std::chrono::steady_clock::now();
     if (g_reset) { InteropClearMeshes(); g_meshes.clear(); g_others.clear(); g_lastObjects.clear(); g_reset = false; }
-    const bool full = g_changed;
+    const int what = g_pending;
+    g_pending = 0;
+    const bool full = (what & kListChanged) != 0;
     if (full) {
-        g_changed = false;
+        *work = "rescan";
         if (!Rescan(err)) return false;
+    } else if (what) {
+        *work = (what & kValueChanged) ? "value" : "time";
+        if (!Update(what, err)) return false;
+    } else if ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) {
+        *work = "drag";
+        if (!UpdateDragged(err)) return false;
     } else {
-        // Tools change things during a drag without sending any event, so what is selected decides what to look at again.
-        const std::set<uint32_t> selected = SelectedObjects(nullptr);
-        bool otherSelected = false;   // a bone, control, lattice, curve...: it may be deforming any mesh
-        for (uint32_t id : selected) otherSelected = otherSelected || !g_meshes.count(id);
-        for (auto& m : g_meshes) {
-            Entry& e = m.second;
-            const bool isSelected = selected.count(m.first) != 0;
-            if (!(isSelected || otherSelected) || !e.visible || !e.object.IsValid()) continue;
-            if (!Upload(m.first, e, isSelected, err, !isSelected)) return false;
-        }
+        *work = "idle";
     }
-    if (g_trace) Trace(full);
+    if (g_trace) Trace(what != 0);
     items.clear();
     long vertices = 0, triangles = 0;
     for (auto& m : g_meshes) {
@@ -289,7 +333,7 @@ void MirrorTraceToggle() {
 CRefArray MirrorOverlayObjects() {
     CRefArray out;
     const std::set<uint32_t> selected = SelectedObjects(&out);
-    for (const X3DObject& o : g_others)
-        if (o.IsValid() && !selected.count(uint32_t(o.GetObjectID()))) out.Add(o.GetRef());
+    for (const Other& o : g_others)
+        if (o.visible && o.object.IsValid() && !selected.count(uint32_t(o.object.GetObjectID()))) out.Add(o.object.GetRef());
     return out;
 }
