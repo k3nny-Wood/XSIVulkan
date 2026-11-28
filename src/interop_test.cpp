@@ -322,6 +322,220 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
     printf("PBR checks done\n");
 }
 
+// Shadows, ambient occlusion, reflections and the ground shadow.
+static void EffectChecks(unsigned fbo, BindFn bindF) {
+    const int w = 640, h = 360;
+    std::string err;
+    auto at = [&](float x, float y) { return Read(int((x * 0.5f + 0.5f) * w), int((y * 0.5f + 0.5f) * h)); };
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    f.projection[10] = -0.1f;   // orthographic, looking along -z: larger z is nearer
+    f.shadowStrength = 1.0f; f.shadowSoftness = 1.0f;
+    auto draw = [&](const std::vector<DrawItem>& items) {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, items, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "effect frame renders");
+    };
+    // a quad: four corners and one normal
+    auto quad = [&](uint32_t id, const float c[4][3], float nx, float ny, float nz) {
+        float v[32] = {};
+        for (int i = 0; i < 4; ++i) { for (int k = 0; k < 3; ++k) v[i * 8 + k] = c[i][k]; v[i * 8 + 3] = nx; v[i * 8 + 4] = ny; v[i * 8 + 5] = nz; }
+        const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+        Check(InteropSetMesh(id, v, 4, two, 6, err), "effect quad uploads");
+    };
+    const float receiver[4][3] = {{-0.9f, -0.9f, 0}, {0.9f, -0.9f, 0}, {0.9f, 0.9f, 0}, {-0.9f, 0.9f, 0}};
+    const float blocker[4][3] = {{-0.3f, -0.3f, 0.5f}, {0.3f, -0.3f, 0.5f}, {0.3f, 0.3f, 0.5f}, {-0.3f, 0.3f, 0.5f}};
+    quad(50, receiver, 0, 0, 1); quad(51, blocker, 0, 0, 1);
+    const std::vector<DrawItem> scene{Item(50, 200, 200, 200), Item(51, 200, 200, 200)};
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    draw(scene);
+    Check(Near(at(-0.5f, 0.0f), 110, 110, 110) && Near(at(0.6f, 0.0f), 110, 110, 110), "no shadows unless asked for");
+    f.shadowLights = 1;
+    draw(scene);
+    Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "an infinite light's shadow falls beside the blocker");
+    Check(Near(at(0.6f, 0.0f), 110, 110, 110), "and leaves the rest lit, without acne");
+    f.shadowStrength = 0.5f; draw(scene);
+    Check(Near(at(-0.5f, 0.0f), 70, 70, 70), "shadow strength fades it");
+    f.shadowStrength = 1.0f;
+    auto shadowed = [&](const char* what) {
+        draw(scene);
+        const Px dark = at(-0.5f, 0.0f), bright = at(0.6f, 0.0f);
+        Check(Near(dark, 30, 30, 30) && bright.c[0] > 70, what);
+    };
+    f.lights[0] = SceneLight{0, {0.5f, 0.5f, 0.5f}, {0.9f, 0, 1.5f}, {0, 0, -1}, 0};
+    shadowed("a point light casts a shadow");
+    f.lights[0] = SceneLight{2, {0.5f, 0.5f, 0.5f}, {0.9f, 0, 1.5f}, {-0.5145f, 0, -0.8575f}, 0.4f};
+    shadowed("a spot light casts a shadow");
+    f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    DrawItem physical = Item(50, 255, 255, 255); physical.pbr = 1; physical.roughness = 1.0f;
+    draw({physical, scene[1]});
+    Check(at(-0.5f, 0.0f).c[0] + 40 < at(0.6f, 0.0f).c[0], "PBR materials receive shadows too");
+    f.shadowLights = 0;
+
+    // ambient occlusion: a step over the left half darkens the floor next to it
+    const float step[4][3] = {{-0.9f, -0.9f, 0.2f}, {0.0f, -0.9f, 0.2f}, {0.0f, 0.9f, 0.2f}, {-0.9f, 0.9f, 0.2f}};
+    quad(52, step, 0, 0, 1);
+    const std::vector<DrawItem> corner{Item(50, 200, 200, 200), Item(52, 200, 200, 200)};
+    f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    f.occlusionRadius = 0.25f; f.occlusionStrength = 1.0f; f.occlusionOnDirect = 1.0f; f.occlusion = 1;
+    draw(corner);
+    const Px nearStep = at(0.04f, 0.0f), open = at(0.7f, 0.0f), top = at(-0.5f, 0.0f);
+    Check(nearStep.c[0] + 10 < open.c[0], "ambient occlusion darkens the floor beside a step");
+    Check(Near(open, 130, 130, 130) && Near(top, 130, 130, 130), "and leaves open flat surfaces alone");
+    f.occlusion = 0; draw(corner);
+    Check(Near(at(0.04f, 0.0f), 130, 130, 130), "switched off it does nothing");
+
+    // a view looking down at 45 degrees on a mirror floor with a red wall at its back
+    const float c = 0.7071068f;
+    Identity(f.view); f.view[5] = c; f.view[6] = c; f.view[9] = -c; f.view[10] = c;
+    const float floor_[4][3] = {{-1, 0, 1}, {1, 0, 1}, {1, 0, -0.8f}, {-1, 0, -0.8f}};
+    const float wall[4][3] = {{-1, 0, -0.8f}, {1, 0, -0.8f}, {1, 1, -0.8f}, {-1, 1, -0.8f}};
+    quad(53, floor_, 0, 1, 0); quad(54, wall, 0, 0, 1);
+    DrawItem mirror = Item(53, 255, 255, 255); mirror.pbr = 1; mirror.metallic = 1.0f; mirror.roughness = 0.05f;
+    DrawItem red = Item(54, 255, 0, 0); red.color[3] = 0.0f;
+    f.lightCount = 0;
+    const float py = 0.4f * c;   // the floor point (0, 0, -0.4) on screen
+    draw({mirror, red});
+    const Px dull = at(0.0f, py);
+    f.reflections = 1; draw({mirror, red});
+    const Px glass = at(0.0f, py);
+    Check(glass.c[0] > dull.c[0] + 40 && glass.c[0] > glass.c[1] * 2, "a mirror floor reflects the wall");
+    Check(at(0.0f, 0.75f).c[0] == 255, "the wall itself is unchanged");
+    mirror.roughness = 1.0f; draw({mirror, red});
+    const Px matted = at(0.0f, py);
+    Check(abs(int(matted.c[0]) - int(matted.c[1])) <= 2, "a rough floor does not mirror it (no red in it)");
+    f.reflections = 0;
+
+    // the ground shadow: looking straight down on a floating square, nothing else
+    Identity(f.view); f.view[5] = 0; f.view[6] = 1; f.view[9] = -1; f.view[10] = 0;
+    const float floating[4][3] = {{-0.3f, 0.5f, -0.3f}, {0.3f, 0.5f, -0.3f}, {0.3f, 0.5f, 0.3f}, {-0.3f, 0.5f, 0.3f}};
+    quad(55, floating, 0, 1, 0);
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, -0.8f, 0}, 0};
+    f.shadowLights = 1; f.groundShadow = 1; f.groundHeight = 0.0f;
+    draw({Item(55, 200, 200, 200)});
+    const Px cast = at(-0.5f, 0.0f);
+    Check(cast.c[2] < 60 && cast.c[2] > 5, "the ground catches the square's shadow over the host's picture");
+    Check(Near(at(0.6f, 0.0f), 51, 77, 102), "and leaves the host's picture elsewhere");
+    f.groundShadow = 0; draw({Item(55, 200, 200, 200)});
+    Check(Near(at(-0.5f, 0.0f), 51, 77, 102), "without it nothing is darkened");
+    InteropClearMeshes();
+    printf("effect checks done\n");
+    if (!InteropHasRayTracing()) { printf("ray tracing not available: skipped\n"); return; }
+    // the looking-down view again: a grey floor with a red wall at its back, then a wall out of sight above
+    Identity(f.view); f.view[5] = c; f.view[6] = c; f.view[9] = -c; f.view[10] = c;
+    quad(60, floor_, 0, 1, 0); quad(61, wall, 0, 0, 1);
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 1, 0}, 0};   // from below: only ambient light on the floor
+    f.shadowLights = 0;
+    DrawItem ground = Item(60, 200, 200, 200), lamp = Item(61, 255, 0, 0); lamp.color[3] = 0.0f;
+    const float nearY = 0.55f * c, farY = -0.8f * c;   // floor points z = -0.55 (by the wall) and 0.8 (in front)
+    draw({ground, lamp});
+    Check(Near(at(0.0f, nearY), 30, 30, 30), "without bounce light the floor shows the plain ambient level");
+    f.bounceRays = 32; f.bounceStrength = 1.0f;
+    draw({ground, lamp});
+    const Px byWall = at(0.0f, nearY), away = at(0.0f, farY);
+    Check(byWall.c[0] > byWall.c[1] + 30, "the red wall's light bounces onto the floor beside it");
+    Check(byWall.c[0] - byWall.c[1] > away.c[0] - away.c[1] + 15, "more near the wall than far from it");
+    Check(abs(int(away.c[1]) - 30) <= 8, "open floor keeps about the ambient level");
+    f.bounceStrength = 0.5f; draw({ground, lamp});
+    Check(at(0.0f, nearY).c[0] < byWall.c[0] - 10, "its strength can be turned down");
+    f.bounceRays = 0; draw({ground, lamp});
+    Check(Near(at(0.0f, nearY), 30, 30, 30), "switched off it is the plain level again");
+
+    const float high[4][3] = {{-1, 1.2f, -0.8f}, {1, 1.2f, -0.8f}, {1, 2.0f, -0.8f}, {-1, 2.0f, -0.8f}};
+    quad(62, high, 0, 0, 1);
+    DrawItem unseen = Item(62, 255, 0, 0); unseen.color[3] = 0.0f;
+    DrawItem polished = Item(60, 255, 255, 255); polished.pbr = 1; polished.metallic = 1.0f; polished.roughness = 0.05f;
+    f.lightCount = 0; f.reflections = 1;
+    draw({polished, unseen});
+    const Px missed = at(0.0f, farY);
+    Check(abs(int(missed.c[0]) - int(missed.c[1])) <= 3, "screen space reflections cannot show what is out of sight");
+    f.reflectionRays = 1; draw({polished, unseen});
+    const Px found = at(0.0f, farY);
+    Check(found.c[0] > found.c[1] + 80, "ray traced reflections show it");
+    DrawItem moved = unseen; moved.model[12] = 5.0f;   // the wall slides out of the way
+    draw({polished, moved});
+    Check(abs(int(at(0.0f, farY).c[0]) - int(at(0.0f, farY).c[1])) <= 3, "a moved object leaves the reflection");
+    const float lower[32] = {-1, 5.0f, -0.8f, 0, 0, 1, 0, 0,  1, 5.0f, -0.8f, 0, 0, 1, 0, 0,  1, 6.0f, -0.8f, 0, 0, 1, 0, 0,  -1, 6.0f, -0.8f, 0, 0, 1, 0, 0};
+    Check(InteropSetMesh(62, lower, 4, nullptr, 0, err), "its points move");
+    draw({polished, unseen});
+    Check(abs(int(at(0.0f, farY).c[0]) - int(at(0.0f, farY).c[1])) <= 3, "the traced shape follows moved points");
+    polished.roughness = 0.4f; f.reflectionRays = 8; quad(62, high, 0, 0, 1); draw({polished, unseen});
+    Check(at(0.0f, farY).c[0] > at(0.0f, farY).c[1] + 30, "rough surfaces reflect it too, spread over several rays");
+    f.reflectionRays = 0; f.reflections = 0; draw({});
+    InteropClearMeshes();
+    printf("ray tracing checks done\n");
+}
+
+// Everything at once, with view sizes changing (more than are kept), meshes moving and effects switching; then the GPU
+// time of a frame with each effect on a 20,000 triangle scene at 1920x1080.
+static void StressChecks(unsigned fbo, BindFn bindF) {
+    std::string err;
+    const int grid = 100;
+    std::vector<float> v;
+    std::vector<uint32_t> idx;
+    for (int y = 0; y <= grid; ++y) for (int x = 0; x <= grid; ++x) {
+        const float px = x * 2.0f / grid - 1.0f, pz = y * 2.0f / grid - 1.0f;
+        const float vert[8] = {px, 0.08f * sinf(px * 9) * cosf(pz * 7), pz, 0, 1, 0, x / float(grid), y / float(grid)};
+        v.insert(v.end(), vert, vert + 8);
+    }
+    for (int y = 0; y < grid; ++y) for (int x = 0; x < grid; ++x) {
+        const uint32_t a = y * (grid + 1) + x, b = a + 1, c = a + grid + 1, d = c + 1;
+        for (uint32_t i : {a, c, b, b, c, d}) idx.push_back(i);
+    }
+    const uint32_t vc = uint32_t(v.size() / 8), ic = uint32_t(idx.size());
+    Check(InteropSetMesh(70, v.data(), vc, idx.data(), ic, err), "stress mesh uploads");
+    ViewFrame f{}; Identity(f.view); Identity(f.projection);
+    const float c = 0.8660254f; f.view[5] = c; f.view[6] = 0.5f; f.view[9] = -0.5f; f.view[10] = c; f.view[14] = -3.0f;
+    const float focal = 1.7320508f;
+    f.projection[10] = -1.002f; f.projection[11] = -1.0f; f.projection[14] = -0.2002f; f.projection[15] = 0.0f; f.projection[5] = focal;
+    f.lightCount = 3;
+    f.lights[0] = SceneLight{1, {0.6f, 0.6f, 0.6f}, {0, 0, 0}, {-0.5f, -0.8f, -0.3f}, 0};
+    f.lights[1] = SceneLight{0, {0.4f, 0.4f, 0.5f}, {0.5f, 1.0f, 0.5f}, {0, -1, 0}, 0};
+    f.lights[2] = SceneLight{2, {0.5f, 0.4f, 0.3f}, {-1.0f, 1.0f, 0.0f}, {0.7f, -0.7f, 0}, 0.8f};
+    f.shadowStrength = 1; f.shadowSoftness = 2; f.occlusionRadius = 0.1f; f.occlusionStrength = 1; f.occlusionOnDirect = 0.4f; f.bounceStrength = 1;
+    DrawItem a = Item(70, 200, 180, 160); a.pbr = 1; a.roughness = 0.3f; a.metallic = 0.5f;
+    DrawItem b = Item(70, 180, 200, 160); b.model[13] = 0.5f; b.model[0] = b.model[10] = 0.4f;
+    GLuint rb[2], big;
+    auto genF = Get<GenFn>("glGenFramebuffers"); auto genR = Get<GenFn>("glGenRenderbuffers"); auto bindR = Get<BindFn>("glBindRenderbuffer");
+    auto storage = Get<StorageFn>("glRenderbufferStorage"); auto attach = Get<AttachFn>("glFramebufferRenderbuffer");
+    genF(1, &big); bindF(GL_FRAMEBUFFER, big); genR(2, rb);
+    bindR(GL_RENDERBUFFER, rb[0]); storage(GL_RENDERBUFFER, GL_RGBA8, 1920, 1080); attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+    bindR(GL_RENDERBUFFER, rb[1]); storage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 1920, 1080); attach(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+    auto frame = [&](int w, int h) {
+        bindF(GL_FRAMEBUFFER, big); glViewport(0, 0, w, h); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        f.width = w; f.height = h;
+        return InteropRender(f, {a, b}, err);
+    };
+    int bad = 0;
+    for (int n = 0; n < 240; ++n) {
+        const int w = 200 + (n / 3) % 11 * 97, h = 150 + (n / 5) % 7 * 83;   // eleven by seven sizes, one of them odd
+        f.shadowLights = (n / 7) % 4; f.occlusion = (n / 2) & 1; f.reflections = (n / 3) & 1; f.groundShadow = (n / 4) & 1;
+        f.bounceRays = (n / 5) & 1 ? 2 : 0; f.reflectionRays = (n / 6) & 1 ? 2 : 0;
+        if (n % 4 == 0) { for (uint32_t i = 0; i < vc; ++i) v[i * 8 + 1] = 0.08f * sinf(v[i * 8] * 9 + n * 0.1f) * cosf(v[i * 8 + 2] * 7); if (!InteropSetMesh(70, v.data(), vc, nullptr, 0, err)) ++bad; }
+        if (n == 120) { InteropRemoveMesh(70); if (!InteropSetMesh(70, v.data(), vc, idx.data(), ic, err)) ++bad; }
+        if (!frame(w, h)) { ++bad; if (bad < 3) printf("FAIL: stress frame %d: %s\n", n, err.c_str()); }
+    }
+    glFinish();
+    Check(!bad && glGetError() == GL_NO_ERROR, "240 frames with changing sizes, meshes and effects");
+    auto timed = [&](const char* what) {
+        for (int i = 0; i < 3; ++i) frame(1920, 1080);
+        glFinish();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 60; ++i) { frame(1920, 1080); }
+        glFinish();
+        printf("GPU frame time %-34s %.2f ms\n", what, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 60.0);
+    };
+    f.shadowLights = 0; f.occlusion = 0; f.reflections = 0; f.groundShadow = 0; f.bounceRays = 0; f.reflectionRays = 0; timed("no effects");
+    f.shadowLights = 3; timed("+ shadows (3 lights)");
+    f.occlusion = 1; timed("+ ambient occlusion");
+    f.reflections = 1; timed("+ screen space reflections");
+    if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
+    InteropClearMeshes();
+    printf("stress checks done\n");
+}
+
 int main(int argc, char** argv) {
     int frames = 300;
     for (int i = 1; i + 1 < argc; ++i) if (!strcmp(argv[i], "--frames")) frames = atoi(argv[i + 1]);
@@ -401,6 +615,8 @@ int main(int argc, char** argv) {
     EnvironmentData sky;
     EnvironmentChecks(sky);
     PbrChecks(fbo[0], bindF, sky);
+    EffectChecks(fbo[0], bindF);
+    StressChecks(fbo[0], bindF);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");

@@ -18,6 +18,7 @@
 #include <xsi_shaderparamdefoptions.h>
 #include <xsi_status.h>
 #include "scene_timing.h"
+#include <initializer_list>
 
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
@@ -45,6 +46,23 @@ void Number(ShaderParamDefContainer& inputs, const wchar_t* name, const wchar_t*
     options.SetDefaultValue(CValue(value));
     options.SetSoftLimit(CValue(0.0), CValue(top));
     inputs.AddParamDef(name, siShaderDataTypeScalar, ref);
+}
+
+// Adds a property of the add-on to the scene root if it is not there yet, and opens it.
+CStatus OpenRootProperty(const wchar_t* type) {
+    Application application;
+    Model root = application.GetActiveSceneRoot();
+    CRef found = root.GetProperties().GetItem(type);
+    if (!found.IsValid()) {
+        Property made;
+        if (root.AddProperty(type, false, type, made) != CStatus::OK) { Report("the settings property could not be added\n", true); return CStatus::Fail; }
+        found = made.GetRef();
+    }
+    CValueArray arguments(1);
+    arguments[0] = CValue(found);
+    CValue result;
+    application.ExecuteCommand(L"InspectObj", arguments, result);
+    return CStatus::OK;
 }
 
 }  // namespace
@@ -107,21 +125,53 @@ PLUGIN_EXPORT CStatus XsiVkEnvironment_DefineLayout(CRef& in_context) {
     return CStatus::OK;
 }
 
-PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Init(CRef&) { return CStatus::OK; }
-
-// Adds the property to the scene root if it is not there yet, and opens it.
-PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Execute(CRef&) {
-    Application application;
-    Model root = application.GetActiveSceneRoot();
-    CRef found = root.GetProperties().GetItem(L"XsiVkEnvironment");
-    if (!found.IsValid()) {
-        Property made;
-        if (root.AddProperty(L"XsiVkEnvironment", false, L"XsiVkEnvironment", made) != CStatus::OK) { Report("the environment property could not be added\n", true); return CStatus::Fail; }
-        found = made.GetRef();
-    }
-    CValueArray arguments(1);
-    arguments[0] = CValue(found);
-    CValue result;
-    application.ExecuteCommand(L"InspectObj", arguments, result);
+// ---- effect settings, kept on the scene root and saved with the scene ----
+PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
+    Context context(in_context);
+    CustomProperty property(context.GetSource());
+    Parameter p;
+    const int saved = siPersistable | siAnimatable;
+    auto flag = [&](const wchar_t* name, const wchar_t* label, bool value) { property.AddParameter(name, CValue::siBool, saved, label, L"", value, p); };
+    auto real = [&](const wchar_t* name, const wchar_t* label, double value, double low, double high) { property.AddParameter(name, CValue::siDouble, saved, label, L"", value, low, high, low, high, p); };
+    auto whole = [&](const wchar_t* name, const wchar_t* label, LONG value, LONG low, LONG high) { property.AddParameter(name, CValue::siInt4, saved, label, L"", value, low, high, low, high, p); };
+    flag(L"Shadows", L"Shadows", true);
+    whole(L"ShadowLights", L"Lights casting shadows", 3, 0, 8);
+    real(L"ShadowSoftness", L"Softness", 2.0, 0.0, 16.0);
+    real(L"ShadowStrength", L"Strength", 1.0, 0.0, 1.0);
+    flag(L"GroundShadow", L"Ground shadow", false);
+    real(L"GroundHeight", L"Ground height", 0.0, -100.0, 100.0);
+    flag(L"AO", L"Ambient occlusion", true);
+    real(L"AORadius", L"Radius (share of scene)", 0.05, 0.001, 0.5);
+    real(L"AOStrength", L"Strength", 1.0, 0.0, 3.0);
+    real(L"AODirect", L"Effect on direct light", 0.4, 0.0, 1.0);
+    flag(L"BounceLight", L"Ray traced bounce light", true);
+    whole(L"BounceRays", L"Rays per pixel", 8, 1, 64);
+    real(L"BounceStrength", L"Strength", 1.0, 0.0, 4.0);
+    flag(L"RayReflections", L"Ray traced reflections", true);
+    whole(L"ReflectionRays", L"Rays per rough pixel", 4, 1, 32);
+    flag(L"ScreenReflections", L"Screen space reflections", true);
     return CStatus::OK;
 }
+
+PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
+    Context context(in_context);
+    PPGLayout layout = context.GetSource();
+    layout.Clear();
+    auto group = [&](const wchar_t* title, std::initializer_list<const wchar_t*> names) {
+        layout.AddGroup(title);
+        for (const wchar_t* name : names) layout.AddItem(name);
+        layout.EndGroup();
+    };
+    group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"GroundShadow", L"GroundHeight"});
+    group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
+    group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength"});
+    group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"ScreenReflections"});
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects"); }
+
+PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Init(CRef&) { return CStatus::OK; }
+
+PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEnvironment"); }

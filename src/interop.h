@@ -24,6 +24,17 @@ struct ViewFrame {
     float exposure;        // PBR exposure in stops
     int showBackground;    // draw the environment behind everything (perspective views only)
     float backgroundBlur;  // 0 sharp .. 1
+    // effects, all off when zero
+    int shadowLights;      // how many lights cast shadows, in order (a point light takes six of the eight maps)
+    float shadowSoftness, shadowStrength;   // filter radius in map texels; 0..1
+    int occlusion;         // screen space ambient occlusion
+    float occlusionRadius, occlusionStrength, occlusionOnDirect;   // radius as a share of the scene's size
+    int reflections;       // screen space reflections on PBR surfaces
+    int groundShadow;      // a ground plane that shows only shadows
+    int bounceRays;        // ray traced bounce light: rays per half-resolution pixel (replaces the ambient light)
+    float bounceStrength;
+    int reflectionRays;    // ray traced reflections on PBR surfaces: rays per rough pixel (instead of the screen space ones)
+    float groundHeight;
     int lightCount;        // 0: a headlight at the camera (PBR: none when there is an environment)
     SceneLight lights[kMaxLights];
 };
@@ -66,3 +77,4 @@ void InteropClearEnvironment();
 bool InteropRender(const ViewFrame& frame, const std::vector<DrawItem>& items, std::string& err);
 void InteropShutdown();
 std::string InteropDeviceName();
+bool InteropHasRayTracing();   // meaningful after the first call that started Vulkan

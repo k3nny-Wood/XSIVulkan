@@ -9,24 +9,16 @@ layout(set = 0, binding = 3) uniform sampler2D roughnessMap;
 layout(set = 0, binding = 4) uniform sampler2D metallicMap;
 layout(set = 0, binding = 5) uniform sampler2D aoMap;
 layout(set = 0, binding = 6) uniform sampler2D heightMap;
-struct Light { vec4 positionType; vec4 directionCone; vec4 color; };   // view space; w: type, cosine of half the cone
-layout(std140, set = 1, binding = 0) uniform Scene {
-    mat4 inverseProjection;
-    mat4 inverseView;
-    vec4 info;          // viewport width, height, number of lights, 1 when the projection is orthographic
-    vec4 environment;   // 1 when there is one, intensity, rotation, last mip level
-    vec4 exposure;      // x: PBR multiplier
-    vec4 harmonics[9];
-    Light lights[16];
-} scene;
-layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
+#include "scene.glsl"
+#include "shadow.glsl"
+layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space ambient occlusion
+layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec2 vUV;
-layout(location = 0) out vec4 oColor;
-layout(location = 1) out float oDepth;   // depth travels to OpenGL as an ordinary R32F colour image
-
-const float kAmbient = 0.15;   // stands in for the scene's ambient light when there is no environment
-const float kPi = 3.14159265358979;
+layout(location = 0) out vec4 oColor;      // a: 1 a finished display colour, 2 linear light (PBR, finished by the last pass)
+layout(location = 1) out vec4 oReflect;    // PBR: how strongly the surroundings reflect, roughness
+layout(location = 2) out vec4 oNormal;     // view space, with normal maps
+layout(location = 3) out float oDepth;     // window depth for the host's depth buffer
 
 // this pixel's position in view space; the stored depth is GL window depth
 vec3 viewPosition() {
@@ -52,48 +44,10 @@ vec3 tilt(vec3 n, vec3 t, vec3 b, vec3 m, bool invertGreen) {
     return normalize(mat3(t * inversesqrt(longest), b * inversesqrt(longest), n) * m);
 }
 
-// view space direction -> panorama coordinates
-vec3 toWorld(vec3 d) { return normalize(mat3(scene.inverseView) * d); }
-vec3 turned(vec3 d) {
-    const float c = cos(scene.environment.z), s = sin(scene.environment.z);
-    return vec3(c * d.x + s * d.z, d.y, c * d.z - s * d.x);
-}
-vec3 irradiance(vec3 n) {   // diffuse light from the environment for this normal, divided by pi
-    const vec3 d = turned(toWorld(n));
-    const float x = d.x, y = d.y, z = d.z;
-    float basis[9] = float[9](0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z,
-                              0.315392 * (3.0 * z * z - 1.0), 1.092548 * x * z, 0.546274 * (x * x - y * y));
-    vec3 sum = vec3(0.0);
-    for (int i = 0; i < 9; ++i) sum += scene.harmonics[i].rgb * basis[i];
-    return max(sum, vec3(0.0)) * scene.environment.y;
-}
-vec3 reflected(vec3 r, float roughness) {
-    const vec3 d = turned(toWorld(r));
-    const vec2 uv = vec2(atan(d.x, -d.z) / (2.0 * kPi) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / kPi);
-    return textureLod(environmentMap, uv, roughness * scene.environment.w).rgb * scene.environment.y;
-}
-
-vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c)); }
-vec3 toScreen(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
-vec3 filmic(vec3 c) { return clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0); }
-
 // Phong highlight of light coming from direction l, seen from direction v
 float highlight(vec3 n, vec3 l, vec3 v, float exponent) {
     if (dot(n, l) <= 0.0) return 0.0;
     return pow(max(dot(reflect(-l, n), v), 1e-6), max(exponent, 1.0));
-}
-
-// direction to light i from p, and how much of it arrives (a spot's cone)
-vec3 towardsLight(int i, vec3 p, out float reach) {
-    const Light light = scene.lights[i];
-    const int type = int(light.positionType.w + 0.5);
-    const vec3 l = type == 0 || type == 2 ? normalize(light.positionType.xyz - p) : -light.directionCone.xyz;
-    reach = 1.0;
-    if (type == 2) {   // a soft rim over the outer part of the cone, however narrow it is
-        const float edge = light.directionCone.w;
-        reach = smoothstep(edge, edge + max((1.0 - edge) * 0.15, 1e-5), dot(-l, light.directionCone.xyz));
-    }
-    return l;
 }
 
 // metallic-roughness: GGX highlight and Lambert diffuse for light of strength `radiance` from l
@@ -108,15 +62,21 @@ vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 albedo, vec3 f0, fl
     return ((1.0 - f) * (1.0 - metallic) * albedo / kPi + f * distribution * shadowing) * radiance * nl;
 }
 
-vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 albedo, float roughness, float metallic, float ao) {
+// the light arriving from all around, already shaded by what is in the way
+vec3 bounced() { return textureLod(bounceMap, gl_FragCoord.xy / scene.info.xy, 0.0).rgb; }
+
+// diffuse and direct light; what the surroundings mirror is left to the last pass as `weight`
+vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 albedo, float roughness, float metallic, float ao, float occlusion, out vec3 weight) {
     const vec3 f0 = mix(vec3(0.04), albedo, metallic);
     vec3 colour = vec3(0.0);
     const int count = int(scene.info.z);
+    const float direct = mix(1.0, occlusion, scene.sizes.w);
     // light strengths are XSI's colours times pi, so a white matt surface facing a white light comes out white
     for (int i = 0; i < count; ++i) {
         float reach;
         const vec3 l = towardsLight(i, p, reach);
-        colour += reflectance(n, v, l, scene.lights[i].color.rgb * kPi * reach, albedo, f0, roughness, metallic);
+        if (dot(n, l) <= 0.0 || reach <= 0.0) continue;
+        colour += reflectance(n, v, l, scene.lights[i].color.rgb * kPi * reach, albedo, f0, roughness, metallic) * (shadowOf(i, p, n) * direct);
     }
     if (scene.environment.x > 0.5) {
         const float nv = max(dot(n, v), 0.0);
@@ -125,10 +85,14 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 albedo, float roughness, float metallic, f
         const float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
         const vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
         const vec3 f = f0 * ab.x + ab.y;
-        colour += (irradiance(n) * albedo * (1.0 - metallic) * (1.0 - f) + reflected(reflect(-v, n), roughness) * f) * ao;
+        const vec3 around = scene.trace.x > 0.5 ? bounced() : irradiance(n) * occlusion;
+        colour += around * albedo * (1.0 - metallic) * (1.0 - f) * ao;
+        weight = f * (ao * occlusion);
     } else {
-        if (count == 0) colour += reflectance(n, v, v, vec3(0.75 * kPi), albedo, f0, roughness, metallic);   // headlight
-        colour += (albedo * (1.0 - metallic) + f0) * kAmbient * ao;
+        if (count == 0) colour += reflectance(n, v, v, vec3(0.75 * kPi), albedo, f0, roughness, metallic) * direct;   // headlight
+        const vec3 around = scene.trace.x > 0.5 ? bounced() : vec3(kAmbient * occlusion);
+        colour += around * albedo * (1.0 - metallic) * ao;
+        weight = f0 * (ao * occlusion);
     }
     return colour;
 }
@@ -157,12 +121,14 @@ void main() {
     vec3 n = len > 1e-12 ? vNormal / len : vec3(0.0, 0.0, 1.0);
     // pushed back a little (more on steep surfaces) so the host's wireframe lying on the surface stays on top
     oDepth = gl_FragCoord.z + 1.5 * fwidth(gl_FragCoord.z) + 1.2e-7;
+    oReflect = vec4(0.0);
+    oNormal = vec4(n, 0.0);
     const bool physical = pc.color.a < 0.0;
     const float flags = -pc.color.a - 1.0;
     const float mode = physical ? 0.0 : mod(pc.color.a, 4.0), exponent = physical ? 0.0 : floor(pc.color.a / 4.0);
     const vec3 specular = vec3(pc.n0.w, pc.n1.w, pc.n2.w);
     if (!physical && mode <= 0.5) {   // constant materials
-        oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb + specular * 0.0, 1.0);
+        oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb, 1.0);
         return;
     }
     const vec3 p = viewPosition();
@@ -172,6 +138,7 @@ void main() {
     if (dot(n, face) < 0.0) n = -n;        // two sided
     vec3 t, b;
     tangents(n, p, t, b);
+    const float occlusion = scene.effects.x > 0.5 ? texture(occlusionMap, gl_FragCoord.xy / scene.info.xy).r : 1.0;
     if (physical) {
         const vec2 dx = dFdx(vUV), dy = dFdy(vUV);
         const bool hasNormal = mod(flags, 2.0) > 0.5, invert = mod(flags, 4.0) > 1.5, hasHeight = flags > 3.5;
@@ -181,24 +148,32 @@ void main() {
         const float roughness = clamp(pc.n0.w * textureGrad(roughnessMap, uv, dx, dy).r, 0.045, 1.0);
         const float metallic = clamp(pc.n1.w * textureGrad(metallicMap, uv, dx, dy).r, 0.0, 1.0);
         const float ao = textureGrad(aoMap, uv, dx, dy).r;
-        oColor = vec4(toScreen(filmic(pbr(n, p, toEye, albedo, roughness, metallic, ao) * scene.exposure.x)), 1.0);
+        vec3 weight;
+        oColor = vec4(pbr(n, p, toEye, albedo, roughness, metallic, ao, occlusion, weight), 2.0);
+        oReflect = vec4(weight, roughness);
+        oNormal = vec4(n, 0.0);
         return;
     }
     if (mode > 1.5) n = tilt(n, t, b, texture(normalMap, vUV).xyz * 2.0 - 1.0, mode > 2.5);
+    oNormal = vec4(n, 0.0);
     vec3 light, shine = vec3(0.0);
     // the environment, when there is one, replaces the fixed ambient level
     const vec3 ambient = scene.environment.x > 0.5 ? toScreen(clamp(irradiance(n), 0.0, 1.0)) : vec3(kAmbient);
+    const float direct = mix(1.0, occlusion, scene.sizes.w);
     const int count = int(scene.info.z);
+    const bool bouncing = scene.trace.x > 0.5;
     if (count == 0 && scene.environment.x < 0.5) {   // headlight
-        light = vec3(0.25 + 0.75 * abs(n.z));
+        light = (bouncing ? bounced() * (0.25 / kAmbient) : vec3(0.25 * occlusion)) + vec3(0.75 * abs(n.z) * direct);
         shine = vec3(highlight(n, toEye, toEye, exponent));
     } else {
-        light = ambient;
+        light = !bouncing ? ambient * occlusion : scene.environment.x > 0.5 ? toScreen(clamp(bounced(), 0.0, 1.0)) : bounced();
         for (int i = 0; i < count; ++i) {
             float reach;
             const vec3 l = towardsLight(i, p, reach);
-            light += scene.lights[i].color.rgb * (max(dot(n, l), 0.0) * reach);
-            shine += scene.lights[i].color.rgb * (highlight(n, l, toEye, exponent) * reach);
+            if (reach <= 0.0) continue;
+            const float shadow = dot(n, l) > 0.0 ? shadowOf(i, p, n) : 1.0;
+            light += scene.lights[i].color.rgb * (max(dot(n, l), 0.0) * reach * shadow * direct);
+            shine += scene.lights[i].color.rgb * (highlight(n, l, toEye, exponent) * reach * shadow);
         }
     }
     oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);

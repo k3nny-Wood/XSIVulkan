@@ -115,6 +115,8 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterShader(L"XsiVkPBR", 1, 0);                  // defined in xsi_definitions.cpp
     reg.RegisterProperty(L"XsiVkEnvironment");
     reg.RegisterCommand(L"XsiVkEnvironmentSettings", L"XsiVkEnvironmentSettings");
+    reg.RegisterProperty(L"XsiVkEffects");
+    reg.RegisterCommand(L"XsiVkEffectsSettings", L"XsiVkEffectsSettings");
     return XSI::CStatus::OK;
 }
 
@@ -175,7 +177,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         std::string err;
         bool ok = MirrorSync(items, err, &work);
         synced = NowMs();
-        if (ok) { MirrorLights(f); ok = MirrorEnvironment(f, err); }
+        if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err); }
         ok = ok && InteropRender(f, items, err);
         rendered = NowMs();
         if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }
@@ -183,6 +185,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
             g_reported = true;
             std::ostringstream o;
             o << "--- custom view mode ---\nVulkan device  " << InteropDeviceName() << "\nviewport       " << vp[0] << " " << vp[1] << " " << vp[2] << " " << vp[3] << "\n";
+            o << "ray tracing    " << (InteropHasRayTracing() ? "available" : "not available: bounce light and traced reflections are off") << "\n";
             Report(o.str(), true);
         }
     }

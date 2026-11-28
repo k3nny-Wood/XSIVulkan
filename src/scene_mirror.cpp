@@ -756,6 +756,33 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
     return true;
 }
 
+void MirrorEffects(ViewFrame& frame) {
+    const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
+    auto number = [&](const wchar_t* name, double fallback) {
+        if (!settings.IsValid()) return fallback;
+        const CValue v = settings.GetParameterValue(name);
+        return v.IsEmpty() ? fallback : double(v);
+    };
+    auto on = [&](const wchar_t* name, bool fallback) {
+        if (!settings.IsValid()) return fallback;
+        const CValue v = settings.GetParameterValue(name);
+        return v.IsEmpty() ? fallback : bool(v);
+    };
+    frame.shadowLights = on(L"Shadows", true) ? int(number(L"ShadowLights", 3)) : 0;
+    frame.shadowSoftness = float(number(L"ShadowSoftness", 2.0));
+    frame.shadowStrength = float(number(L"ShadowStrength", 1.0));
+    frame.groundShadow = on(L"GroundShadow", false) ? 1 : 0;
+    frame.groundHeight = float(number(L"GroundHeight", 0.0));
+    frame.occlusion = on(L"AO", true) ? 1 : 0;
+    frame.occlusionRadius = float(number(L"AORadius", 0.05));
+    frame.occlusionStrength = float(number(L"AOStrength", 1.0));
+    frame.occlusionOnDirect = float(number(L"AODirect", 0.4));
+    frame.reflections = on(L"ScreenReflections", true) ? 1 : 0;
+    frame.reflectionRays = on(L"RayReflections", true) ? int(number(L"ReflectionRays", 4)) : 0;
+    frame.bounceRays = on(L"BounceLight", true) ? int(number(L"BounceRays", 8)) : 0;
+    frame.bounceStrength = float(number(L"BounceStrength", 1.0));
+}
+
 CRefArray MirrorOverlayObjects() {
     CRefArray out;
     const std::set<uint32_t> selected = SelectedObjects(&out);

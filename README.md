@@ -14,6 +14,7 @@ Current stage: Phase 0 spikes done; **first mesh renderer** built (Phases 1-3 in
 | `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
 | `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
 | `src/xsi_definitions.cpp` | The "Vulkan PBR" Render Tree node and the environment settings property |
+| `src/raytrace.inc` | Acceleration structures for the ray traced effects |
 | `src/environment.*` | Reads .hdr panoramas and prepares diffuse and specular environment light |
 | `src/scene_timing.*` | Spike 5: timing of geometry reads and counting of scene events |
 | `src/interop_test.cpp` | Standalone pixel-checked test, no Softimage needed |
@@ -45,6 +46,20 @@ After editing a shader: `python tools/mkshaders.py`.
 Expected in step 4: polygon meshes drawn grey and lit from the camera, on top of XSI's grid; selected objects with
 XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn by XSI.
 
+## Shadows, occlusion, reflections and bounce light
+
+`Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the
+ground shadow.
+
+- **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
+  ground shadow that darkens the background or HDR picture below the scene.
+- **Ambient occlusion:** screen space.
+- **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
+  includes occlusion and the colour reflected by nearby surfaces.
+- **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
+- Hit surfaces in reflections and bounce light are simplified: base texture and colour, diffuse lighting with traced
+  shadows. Noise shows with few rays; the picture does not accumulate over frames.
+
 ## PBR materials and HDR lighting
 
 - **Node:** in the Render Tree, create **XsiVulkan > Vulkan PBR** and connect its output to the material's **Surface**.
@@ -64,7 +79,7 @@ XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn 
 
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
   current image, per polygon cluster, with that material's current UVs. No
-  reflection, transparency, bump (height) maps or shadows yet; no procedural textures or UV tiling settings.
+  reflectivity setting, transparency or bump (height) maps yet; no procedural textures or UV tiling settings.
 - No geometry approximation (subdivision) and no ICE instances, hair or particles.
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
   compound), as tangent-space maps with per-triangle tangents taken from the UVs; the shader's own settings are not
@@ -73,7 +88,7 @@ XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn 
   shader's `specular` input; the shader's "Enable Specular" switch is honoured.
 - Up to 16 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
   headlight when the scene has none.
-- No shadows; the environment lights surfaces even where they would be hidden from the sky.
+- Without bounce light the environment reaches surfaces even where they are hidden from the sky.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
 - A frame change reads the visible meshes and updates those whose points moved; a parameter change re-reads every
   visible mesh; the object list is rebuilt only when objects are added or removed. Triangles are read again only when

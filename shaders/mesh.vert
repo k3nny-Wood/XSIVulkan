@@ -8,6 +8,7 @@ layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUV;
 layout(location = 0) out vec3 vNormal;
 layout(location = 1) out vec2 vUV;
+invariant gl_Position;   // the depth passes and the shading pass must agree exactly
 void main() {
     vec4 c = pc.mvp * vec4(inPosition, 1.0);
     c.z = (c.z + c.w) * 0.5;   // GL depth [-w, w] -> Vulkan [0, w]; the stored value equals GL window depth

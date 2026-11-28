@@ -1,0 +1,74 @@
+// Ray queries against the scene (after ISX's ray traced display): what is seen from a point along a direction.
+// Needs scene.glsl, GL_EXT_ray_query, GL_EXT_buffer_reference(_uvec2), GL_EXT_scalar_block_layout, GL_EXT_nonuniform_qualifier.
+layout(buffer_reference, scalar) readonly buffer Floats { float v[]; };
+layout(buffer_reference, scalar) readonly buffer Indices { uint i[]; };
+struct Surface {          // one drawn item, in the order of the instances (interop.cpp: GpuSurface)
+    uvec2 vertices, indices;
+    vec4 color;           // rgb; w: 0 constant, 1 Phong, 2 PBR
+    uvec4 range;          // first index, texture slot
+    vec4 values;          // roughness, metallic
+};
+layout(set = 2, binding = 0) uniform accelerationStructureEXT world;
+layout(set = 2, binding = 1, std430) readonly buffer Surfaces { Surface surfaces[]; };
+layout(set = 2, binding = 2) uniform sampler2D maps[256];
+
+bool blocked(vec3 from, vec3 direction, float farthest) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, from, 0.0, direction, farthest);
+    while (rayQueryProceedEXT(query)) {}
+    return rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+vec3 skyAlong(vec3 direction, float blur) {
+    if (scene.environment.x < 0.5) return vec3(kAmbient);
+    return textureLod(environmentMap, panoramaAt(turned(direction)), blur * scene.environment.w).rgb * scene.environment.y;
+}
+
+// linear light arriving from `direction`: what the ray hits, lit by the scene's lights (with shadow rays), or the sky
+vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0xFF, from, 0.0, direction, 1e30);
+    while (rayQueryProceedEXT(query)) {}
+    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) return skyAlong(direction, skyBlur);
+    const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
+    const uint first = s.range.x + 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
+    const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
+    const vec3 weight = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    Floats vertices = Floats(s.vertices);
+    Indices indices = Indices(s.indices);
+    vec3 normal = vec3(0.0);
+    vec2 uv = vec2(0.0);
+    for (int k = 0; k < 3; ++k) {
+        const uint v = indices.i[first + uint(k)] * 8u;
+        normal += weight[k] * vec3(vertices.v[v + 3u], vertices.v[v + 4u], vertices.v[v + 5u]);
+        uv += weight[k] * vec2(vertices.v[v + 6u], vertices.v[v + 7u]);
+    }
+    vec3 n = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
+    if (dot(n, direction) > 0.0) n = -n;
+    const vec3 colour = clamp(textureLod(maps[nonuniformEXT(s.range.y)], uv, 2.0).rgb * s.color.rgb, 0.0, 1.0);
+    if (s.color.w < 0.5) return toLinear(colour) / scene.exposure.x;   // constant materials give off their colour
+    const vec3 albedo = toLinear(colour) * (1.0 - 0.5 * s.values.y);
+    const float t = rayQueryGetIntersectionTEXT(query, true);
+    const vec3 p = from + direction * t + n * scene.sizes.x * 0.0015;
+    const vec3 seen = (scene.view * vec4(p, 1.0)).xyz, viewNormal = normalize(mat3(scene.view) * n);
+    vec3 light = scene.environment.x > 0.5 ? irradiance(viewNormal) : vec3(kAmbient);
+    const int count = int(scene.info.z);
+    for (int i = 0; i < count; ++i) {
+        float reach;
+        const vec3 l = towardsLight(i, seen, reach);
+        const float facing = dot(viewNormal, l);
+        if (facing <= 0.0 || reach <= 0.0) continue;
+        const int type = int(scene.lights[i].positionType.w + 0.5);
+        const float distance_ = type == 0 || type == 2 ? length(scene.lights[i].positionType.xyz - seen) : 1e30;
+        if (!blocked(p, toWorld(l), distance_)) light += scene.lights[i].color.rgb * (facing * reach);
+    }
+    if (count == 0 && scene.environment.x < 0.5) light += vec3(0.5 * max(dot(n, -direction), 0.0));
+    return albedo * light;
+}
+
+// the i-th of `count` directions spread over a hemisphere around n, more of them near n (cosine weighted)
+vec3 spread(vec3 n, int i, int count, float turn) {
+    const float f = (float(i) + fract(turn * 7.31)) / float(count), r = sqrt(f), a = float(i) * 2.399963 + turn * 6.2831853;
+    const vec3 t = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n)), b = cross(n, t);
+    return normalize(t * (cos(a) * r) + b * (sin(a) * r) + n * sqrt(max(0.0, 1.0 - f)));
+}

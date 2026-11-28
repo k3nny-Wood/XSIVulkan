@@ -27,5 +27,8 @@ void MirrorLights(ViewFrame& frame);
 // The HDR environment set in the scene root's XsiVkEnvironment property (loaded when the file changes).
 bool MirrorEnvironment(ViewFrame& frame, std::string& err);
 
+// Shadows, occlusion, reflections and bounce light, from the scene root's XsiVkEffects property (defaults without it).
+void MirrorEffects(ViewFrame& frame);
+
 // What XSI should still draw itself, as wireframe: selected objects and everything that is not a polygon mesh.
 XSI::CRefArray MirrorOverlayObjects();
