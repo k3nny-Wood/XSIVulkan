@@ -57,6 +57,7 @@ struct Entry {
     std::vector<int> nodeUvSet;         // which of the mesh's UV properties each node uses, by its polygon's material
     bool visible = false, uploaded = false;
     unsigned long long positionsHash = 0;   // of the points last read
+    long subdivision = 0;   // the viewport's subdivision level, as XSI draws the wireframe
 };
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
@@ -519,12 +520,23 @@ unsigned long long Hash(const CDoubleArray& values) {
     return h;
 }
 
+// The level the viewports show (Geometry Approximation, which may be inherited; numpad + and - change it).
+long SubdivisionOf(const X3DObject& o) {
+    CRef found;
+    found.Set(o.GetFullName() + L".geomapprox");
+    const Property approximation(found);
+    if (!approximation.IsValid()) return 0;
+    const CValue level = approximation.GetParameterValue(L"gapproxmosl");
+    return level.IsEmpty() ? 0 : (std::min)((std::max)(long(LONG(level)), 0l), 6l);
+}
+
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions and normals are. With `onlyIfMoved` nothing more is done when no point has moved.
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false) {
     const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
     if (!mesh.IsValid()) return true;
-    const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, 0);
+    if (topology || !e.uploaded) e.subdivision = SubdivisionOf(e.object);   // a change of the level arrives as a value change
+    const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(e.subdivision));
     const long vertices = acc.GetVertexCount(), triangles = acc.GetTriangleCount(), nodes = acc.GetNodeCount();
     if (!e.uploaded || vertices != e.vertexCount || triangles != e.triangleCount || nodes != e.nodeCount) topology = true;
 
@@ -605,7 +617,11 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         CBitArray set;
         uv.GetValues(values, set);
         const LONG width = uv.GetValueSize();
-        if (width < 2 || values.GetCount() < nodes * width) continue;
+        if (width < 2 || values.GetCount() < nodes * width) {
+            static int told = 0;
+            if (e.subdivision && told < 5) { ++told; Report(std::string("subdivided ") + e.object.GetName().GetAsciiString() + ": UVs have " + std::to_string(values.GetCount()) + " values for " + std::to_string(nodes) + " nodes, not used\n", true); }
+            continue;
+        }
         for (long n = 0; n < nodes; ++n) {
             if (e.nodeUvSet[size_t(n)] != int(k)) continue;
             data[size_t(n) * 8 + 6] = values[LONG(n * width)];
@@ -615,6 +631,11 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
     static const uint32_t none = 0;
     const uint32_t* tri = topology ? (indices.empty() ? &none : indices.data()) : nullptr;
     if (!InteropSetMesh(id, data.data(), uint32_t(nodes), tri, uint32_t(indices.size()), err)) { e.uploaded = false; return false; }
+    static int levels = 0;
+    if (topology && e.subdivision && levels < 10) {
+        ++levels;
+        Report(std::string("mesh ") + e.object.GetName().GetAsciiString() + " at subdivision level " + std::to_string(e.subdivision) + ": " + std::to_string(vertices) + " vertices, " + std::to_string(triangles) + " triangles\n", true);
+    }
     e.vertexCount = vertices; e.triangleCount = triangles; e.nodeCount = nodes; e.positionsHash = hash; e.uploaded = true;
     return true;
 }
@@ -650,7 +671,7 @@ void Trace(bool full) {
         const PolygonMesh mesh(m.second.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
         if (!mesh.IsValid()) continue;
         CDoubleArray positions;
-        mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, 0).GetVertexPositions(positions);
+        mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(m.second.subdivision)).GetVertexPositions(positions);
         const unsigned long long h = Hash(positions);
         const auto before = g_traceHashes.find(m.first);
         if (before != g_traceHashes.end() && before->second != h) { ++moved; line += std::string("\n    points moved: ") + m.second.object.GetFullName().GetAsciiString(); }

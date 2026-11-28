@@ -110,7 +110,8 @@ XsiVulkan mode.
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
   current image, per polygon cluster, with that material's current UVs. No
   reflectivity setting, transparency or bump (height) maps yet; no procedural textures or UV tiling settings.
-- No geometry approximation (subdivision) and no ICE instances, hair or particles.
+- Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). No NURBS surfaces, ICE instances, hair or
+  particles.
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
   compound), as tangent-space maps with per-triangle tangents taken from the UVs; the shader's own settings are not
   read. `Application.XsiVkFlipNormals()` turns the green channel over.
