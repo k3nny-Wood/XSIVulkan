@@ -23,6 +23,8 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -32,6 +34,10 @@
 void Report(const std::string& text, bool append);   // defined below; shared with scene_timing.cpp
 
 namespace {
+
+struct Rect { GLint x = 0, y = 0, w = 0, h = 0; };
+std::map<HDC, Rect> g_wholeViews;   // each view's viewport at the start of its latest frame
+int g_viewReports = 0;
 
 bool g_audited = false, g_failed = false, g_reported = false;
 bool g_invertNormalY = false;   // XsiVkFlipNormals
@@ -135,6 +141,96 @@ PLUGIN_EXPORT XSI::CStatus XSIUnloadPlugin(const XSI::PluginRegistrar&) {
     return XSI::CStatus::OK;
 }
 
+// ---- the whole view ----
+// XSI gives a custom display mode only the camera's picture rectangle (its picture ratio inside the view), while its own
+// modes draw the whole view. For the pass, and the wireframe drawn after it, the viewport is widened to the whole view and
+// the projection with it, so that the rectangle's picture stays exactly where it was.
+namespace {
+class WholeView {
+public:
+    // `projection` is XSI's for the rectangle; it is changed to the one for the whole view.
+    WholeView(const XSI::CGraphicSequencer& seq, const Rect& picture, float projection[16]) : picture_(picture), whole_(picture) {
+        auto holds = [&](const Rect& r) {
+            return r.x <= picture.x && r.y <= picture.y && r.x + r.w >= picture.x + picture.w && r.y + r.h >= picture.y + picture.h && (r.w > picture.w + 1 || r.h > picture.h + 1);
+        };
+        const auto begun = g_wholeViews.find(wglGetCurrentDC());
+        UINT x = 0, y = 0, w = 0, h = 0;
+        const bool told = seq.GetViewportSize(x, y, w, h) == XSI::CStatus::OK;
+        const Rect asked{GLint(x), GLint(y), GLint(w), GLint(h)};
+        // XSI reports the rectangle itself in both places above; the view's window shows the whole size. The rectangle sits
+        // in the middle of its view, which tells whether the window is that view's own.
+        Rect window{}, scissor{};
+        RECT client{};
+        const HWND shown = WindowFromDC(wglGetCurrentDC());
+        if (shown && GetClientRect(shown, &client)) window = Rect{0, 0, GLint(client.right), GLint(client.bottom)};
+        glGetIntegerv(GL_SCISSOR_BOX, &scissor.x);
+        const bool centred = std::abs(2 * picture.x + picture.w - window.w) <= 3 && std::abs(2 * picture.y + picture.h - window.h) <= 3;
+        if (begun != g_wholeViews.end() && holds(begun->second)) whole_ = begun->second;
+        else if (told && holds(asked)) whole_ = asked;
+        else if (holds(window) && centred) whole_ = window;
+        else if (holds(scissor) && std::abs(2 * (picture.x - scissor.x) + picture.w - scissor.w) <= 3 && std::abs(2 * (picture.y - scissor.y) + picture.h - scissor.h) <= 3) whole_ = scissor;
+        if (g_viewReports < 12 && (std::memcmp(&picture, &last_, sizeof picture) != 0)) {
+            ++g_viewReports;
+            last_ = picture;
+            char line[320];
+            snprintf(line, sizeof line, "view: picture %d %d %d %d, window %d %d, scissor %d %d %d %d (%d), drawing %d %d %d %d\n", picture.x, picture.y, picture.w, picture.h, window.w, window.h,
+                     scissor.x, scissor.y, scissor.w, scissor.h, int(glIsEnabled(GL_SCISSOR_TEST)), whole_.x, whole_.y, whole_.w, whole_.h);
+            Report(line, true);
+        }
+        if (!wider()) return;
+        // XSI's state is saved here and put back by hand: its matrix stacks can be full (the projection one holds only a
+        // few), and a push that overflows leaves an error behind that stops the renderer.
+        std::memcpy(projection_, projection, sizeof projection_);
+        glGetIntegerv(GL_SCISSOR_BOX, &scissor_.x);
+        scissored_ = glIsEnabled(GL_SCISSOR_TEST);
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask_);
+        glGetIntegerv(GL_MATRIX_MODE, &matrixMode_);
+        const float sx = float(picture.w) / whole_.w, sy = float(picture.h) / whole_.h;
+        const float ox = (picture.x - whole_.x + picture.w * 0.5f - whole_.w * 0.5f) * 2.0f / whole_.w;
+        const float oy = (picture.y - whole_.y + picture.h * 0.5f - whole_.h * 0.5f) * 2.0f / whole_.h;
+        for (int c = 0; c < 4; ++c) {
+            projection[c * 4 + 0] = sx * projection[c * 4 + 0] + ox * projection[c * 4 + 3];
+            projection[c * 4 + 1] = sy * projection[c * 4 + 1] + oy * projection[c * 4 + 3];
+        }
+        glMatrixMode(GL_PROJECTION);
+        glLoadMatrixf(projection);
+        // nothing has been drawn beside the rectangle yet: its depth there may be left over
+        glEnable(GL_SCISSOR_TEST);
+        glDepthMask(GL_TRUE);
+        const Rect beside[4] = {{whole_.x, whole_.y, picture.x - whole_.x, whole_.h}, {picture.x + picture.w, whole_.y, whole_.x + whole_.w - picture.x - picture.w, whole_.h},
+                                {picture.x, whole_.y, picture.w, picture.y - whole_.y}, {picture.x, picture.y + picture.h, picture.w, whole_.y + whole_.h - picture.y - picture.h}};
+        for (const Rect& r : beside)
+            if (r.w > 0 && r.h > 0) { glScissor(r.x, r.y, r.w, r.h); glClear(GL_DEPTH_BUFFER_BIT); }
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(whole_.x, whole_.y, whole_.w, whole_.h);
+        changed_ = true;
+    }
+    ~WholeView() {
+        if (!changed_) return;
+        glMatrixMode(GL_PROJECTION);
+        glLoadMatrixf(projection_);
+        glMatrixMode(GLenum(matrixMode_));
+        glViewport(picture_.x, picture_.y, picture_.w, picture_.h);
+        glScissor(scissor_.x, scissor_.y, scissor_.w, scissor_.h);
+        if (scissored_) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+        glDepthMask(depthMask_);
+    }
+    int width() const { return whole_.w; }
+    int height() const { return whole_.h; }
+
+private:
+    bool wider() const { return whole_.w != picture_.w || whole_.h != picture_.h; }
+    Rect picture_, whole_;
+    bool changed_ = false;
+    float projection_[16] = {};
+    Rect scissor_;
+    GLboolean scissored_ = GL_FALSE, depthMask_ = GL_TRUE;
+    GLint matrixMode_ = GL_MODELVIEW;
+    static Rect last_;
+};
+Rect WholeView::last_{};
+}  // namespace
+
 // ---- spike 2: what does the viewport's context offer? ----
 PLUGIN_EXPORT void XsiVkAudit_Init(XSI::CRef ref, LPVOID*) {
     XSI::GraphicSequencerContext ctx = ref;
@@ -143,7 +239,13 @@ PLUGIN_EXPORT void XsiVkAudit_Init(XSI::CRef ref, LPVOID*) {
 }
 
 PLUGIN_EXPORT void XsiVkAudit_Execute(XSI::CRef, LPVOID*) {
-    if (g_audited || !wglGetCurrentContext()) return;
+    if (!wglGetCurrentContext()) return;
+    {   // at the start of a frame the viewport is the whole view
+        Rect whole;
+        glGetIntegerv(GL_VIEWPORT, &whole.x);
+        g_wholeViews[wglGetCurrentDC()] = whole;
+    }
+    if (g_audited) return;
     g_audited = true;
     Report("--- OpenGL audit of the Softimage viewport ---\n" + GlAudit(), true);   // appended: each XSI session has its own temp folder, and a view mode line may be there already
     Log("full report: " + ReportPath());
@@ -169,16 +271,18 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
     const char* work = "failed";
     const double start = NowMs();
     double synced = start, rendered = start;
+    std::unique_ptr<WholeView> whole;   // stays until XSI's overlay is drawn too
     if (!g_failed && wglGetCurrentContext()) {
         GLint vp[4] = {};
         GLfloat mv[16], pr[16];
         glGetIntegerv(GL_VIEWPORT, vp);
         glGetFloatv(GL_MODELVIEW_MATRIX, mv);
         glGetFloatv(GL_PROJECTION_MATRIX, pr);
+        whole = std::make_unique<WholeView>(seq, Rect{vp[0], vp[1], vp[2], vp[3]}, pr);
         ViewFrame f{};
         std::memcpy(f.view, mv, sizeof mv);
         std::memcpy(f.projection, pr, sizeof pr);
-        f.width = vp[2]; f.height = vp[3];
+        f.width = whole->width(); f.height = whole->height();
         f.invertNormalY = g_invertNormalY ? 1 : 0;
 
         // no clear here: whatever XSI has drawn into the frame before this pass (grid, background) stays

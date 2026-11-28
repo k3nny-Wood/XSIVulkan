@@ -1594,6 +1594,7 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     if (!t) return false;
     t->lastUse = ++S.frame;
     if (!RenderVulkan(*t, f, items, err)) return false;
+    while (glGetError() != GL_NO_ERROR) {}   // what the host left behind is not ours to stop for
 
     const GLuint textures[2] = {t->img[0].glTexture, t->img[1].glTexture};
     const GLenum layouts[2] = {GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT};
