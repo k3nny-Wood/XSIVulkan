@@ -2,6 +2,7 @@
 #include <xsi_application.h>
 #include <xsi_bitarray.h>
 #include <xsi_clusterproperty.h>
+#include <xsi_geometry.h>
 #include <xsi_color.h>
 #include <xsi_image.h>
 #include <xsi_imageclip.h>
@@ -530,12 +531,26 @@ long SubdivisionOf(const X3DObject& o) {
     return level.IsEmpty() ? 0 : (std::min)((std::max)(long(LONG(level)), 0l), 6l);
 }
 
+// A duplicated mesh with user normals (imported FBX files have them) gives wrong normals, many pointing straight up,
+// until something has asked for the stored values: XSI does not load them by itself. Asking puts it right.
+bool WakeUserNormals(const CGeometryAccessor& acc) {
+    const CRefArray stored = acc.GetUserNormals();
+    for (LONG k = 0; k < stored.GetCount(); ++k) {
+        const ClusterProperty normals(stored[k]);
+        if (!normals.IsValid()) continue;
+        const CDoubleArray unused = normals.GetElements().GetArray();
+        (void)unused;
+    }
+    return stored.GetCount() > 0;
+}
+
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions and normals are. With `onlyIfMoved` nothing more is done when no point has moved.
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false) {
     const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
     if (!mesh.IsValid()) return true;
     if (topology || !e.uploaded) e.subdivision = SubdivisionOf(e.object);   // a change of the level arrives as a value change
+    if (topology || !e.uploaded) WakeUserNormals(mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, 0));
     const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(e.subdivision));
     const long vertices = acc.GetVertexCount(), triangles = acc.GetTriangleCount(), nodes = acc.GetNodeCount();
     if (!e.uploaded || vertices != e.vertexCount || triangles != e.triangleCount || nodes != e.nodeCount) topology = true;

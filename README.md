@@ -67,6 +67,21 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
 
+## Megascans (Quixel Bridge)
+
+Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; needs the Sycles add-on).
+
+- **Bridge:** under **Export Settings**, choose a custom (socket) export to port **28888**, with **FBX** or **OBJ** meshes,
+  then press Export. The add-on listens while Softimage runs; **File > Import > Megascans (Quixel Bridge)** switches the
+  link off and on, and imports a saved asset description (`.json`). Only one program can listen: close ISX or other
+  tools using the port.
+- Binary FBX files of version 7500 and newer (what Bridge writes) cannot be read by Softimage 2015, so a copy
+  rewritten as 7400 is made in the temporary folder and imported.
+- The meshes are imported and get a **cycPrincipledBSDF** made from the maps: albedo (times ambient occlusion),
+  roughness or inverted gloss, metalness, specular, emission, opacity, translucency / transmission, normal, bump and
+  displacement (scale 1, so check it against your scene's units). Surfaces without a mesh go on the selected meshes or a
+  200 unit grid, tiled through a cycMapping node.
+
 ## Post effects
 
 **Application.XsiVkPostSettings()** (also in the **Vulkan View Options** menu) adds and opens them on the scene root,

@@ -9,12 +9,14 @@
 #include <xsi_decl.h>
 #include <xsi_graphicsequencer.h>
 #include <xsi_graphicsequencercontext.h>
+#include <xsi_argument.h>
 #include <xsi_menu.h>
 #include <xsi_menuitem.h>
 #include <xsi_pluginregistrar.h>
 #include <xsi_status.h>
 #include "gl_api.h"
 #include "interop.h"
+#include "megascans.h"
 #include "scene_mirror.h"
 #include "scene_timing.h"
 #include <algorithm>
@@ -120,6 +122,11 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterEvent(L"XsiVkNewScene", XSI::siOnEndNewScene);
     reg.RegisterCommand(L"XsiVkRefresh", L"XsiVkRefresh");
     reg.RegisterCommand(L"XsiVkSetView", L"XsiVkSetView");
+    reg.RegisterCommand(L"XsiVkImportMegascans", L"XsiVkImportMegascans");
+    reg.RegisterCommand(L"XsiVkMegascansLink", L"XsiVkMegascansLink");
+    reg.RegisterMenu(XSI::siMenuMainFileImportID, L"XsiVkMegascansMenu", true, false);
+    reg.RegisterTimerEvent(L"XsiVkBridge", 500, 0);   // builds what Quixel Bridge has sent
+    if (XSI::Application().IsInteractive()) MegascansStartLink();
     reg.RegisterMenu(XSI::siMenuVMDisplayID, L"XsiVkViewMenu", true, false);   // in a viewport's display mode menu
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
@@ -136,6 +143,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
 }
 
 PLUGIN_EXPORT XSI::CStatus XSIUnloadPlugin(const XSI::PluginRegistrar&) {
+    MegascansStopLink();
     MirrorReset();
     InteropShutdown();
     return XSI::CStatus::OK;
@@ -194,6 +202,7 @@ public:
         }
         glMatrixMode(GL_PROJECTION);
         glLoadMatrixf(projection);
+        glMatrixMode(GLenum(matrixMode_));   // XSI multiplies each object's matrix onto whatever is current when it draws the wireframe
         // nothing has been drawn beside the rectangle yet: its depth there may be left over
         glEnable(GL_SCISSOR_TEST);
         glDepthMask(GL_TRUE);
@@ -390,6 +399,42 @@ PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
     menu.AddSeparatorItem();
     menu.AddCommandItem(L"Flip normal map green", L"XsiVkFlipNormals", item);
     menu.AddCommandItem(L"Re-read the scene", L"XsiVkRefresh", item);
+    return XSI::CStatus::OK;
+}
+
+// ---- Megascans (Quixel Bridge) ----
+PLUGIN_EXPORT XSI::CStatus XsiVkBridge_OnEvent(XSI::CRef&) { MegascansTick(); return XSI::CStatus::False; }
+
+PLUGIN_EXPORT XSI::CStatus XsiVkImportMegascans_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Command command = context.GetSource();
+    command.PutDescription(L"Import a Megascans asset description (.json)");
+    command.GetArguments().Add(L"File", L"");
+    return XSI::CStatus::OK;
+}
+PLUGIN_EXPORT XSI::CStatus XsiVkImportMegascans_Execute(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    const XSI::CValueArray arguments = context.GetAttribute(L"Arguments");
+    std::wstring file = arguments.GetCount() > 0 ? XSI::CString(arguments[0]).GetWideString() : L"";
+    if (file.empty() && XSI::Application().IsInteractive()) file = MegascansAskForFile();
+    if (file.empty()) return XSI::CStatus::OK;
+    return MegascansImportFile(file) ? XSI::CStatus::OK : XSI::CStatus::Fail;
+}
+
+PLUGIN_EXPORT XSI::CStatus XsiVkMegascansLink_Init(XSI::CRef&) { return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkMegascansLink_Execute(XSI::CRef&) {
+    if (MegascansLinked()) { MegascansStopLink(); Log("Megascans link off"); }
+    else MegascansStartLink();
+    return XSI::CStatus::OK;
+}
+
+PLUGIN_EXPORT XSI::CStatus XsiVkMegascansMenu_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Menu menu = context.GetSource();
+    menu.PutName(L"Megascans (Quixel Bridge)");
+    XSI::MenuItem item;
+    menu.AddCommandItem(L"Import asset file (.json)...", L"XsiVkImportMegascans", item);
+    menu.AddCommandItem(L"Bridge link on / off", L"XsiVkMegascansLink", item);
     return XSI::CStatus::OK;
 }
 
