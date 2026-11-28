@@ -9,6 +9,8 @@
 #include <xsi_decl.h>
 #include <xsi_graphicsequencer.h>
 #include <xsi_graphicsequencercontext.h>
+#include <xsi_menu.h>
+#include <xsi_menuitem.h>
 #include <xsi_pluginregistrar.h>
 #include <xsi_status.h>
 #include "gl_api.h"
@@ -112,6 +114,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterEvent(L"XsiVkNewScene", XSI::siOnEndNewScene);
     reg.RegisterCommand(L"XsiVkRefresh", L"XsiVkRefresh");
     reg.RegisterCommand(L"XsiVkSetView", L"XsiVkSetView");
+    reg.RegisterMenu(XSI::siMenuVMDisplayID, L"XsiVkViewMenu", true, false);   // in a viewport's display mode menu
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
     reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
@@ -266,6 +269,20 @@ PLUGIN_EXPORT XSI::CStatus XsiVkSetView_Execute(XSI::CRef&) {
     const XSI::CStatus st = XSI::Application().ExecuteScriptCode(kSetViewScript, L"VBScript");
     if (st != XSI::CStatus::OK) Log("XsiVkSetView: the view mode could not be set");
     return st;
+}
+
+// The add-on's settings and commands, where a view's display mode is chosen.
+PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Menu menu = context.GetSource();
+    menu.PutName(L"Vulkan View Options");
+    XSI::MenuItem item;
+    menu.AddCommandItem(L"Effects (shadows, reflections, refraction)...", L"XsiVkEffectsSettings", item);
+    menu.AddCommandItem(L"Environment (HDR lighting, background)...", L"XsiVkEnvironmentSettings", item);
+    menu.AddSeparatorItem();
+    menu.AddCommandItem(L"Flip normal map green", L"XsiVkFlipNormals", item);
+    menu.AddCommandItem(L"Re-read the scene", L"XsiVkRefresh", item);
+    return XSI::CStatus::OK;
 }
 
 PLUGIN_EXPORT XSI::CStatus XsiVkTrace_Init(XSI::CRef&) { return XSI::CStatus::OK; }

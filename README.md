@@ -98,6 +98,9 @@ ground shadow.
   other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
 - Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
 
+**Menu:** a viewport's display mode menu has **Vulkan View Options**: the effects and environment settings, flipping
+normal maps and re-reading the scene.
+
 **Hotkey:** bind the command `XsiVkSetView` in Softimage's keyboard mapping; it puts the view under the mouse in the
 XsiVulkan mode.
 
