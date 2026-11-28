@@ -1,6 +1,7 @@
 #version 450
 // Scene meshes. mvp uses the host's OpenGL matrices (projection * view * model), so clip space arrives in GL convention.
-// n0..n2 are the columns of the normal matrix (object normals -> view space). color.a: 1 lit, 0 constant.
+// n0..n2 are the columns of the normal matrix (object normals -> view space); their w: the specular colour.
+// color.a: 4 * Phong exponent + mode (0 constant, 1 lit, 2 and 3 with a normal map).
 layout(push_constant) uniform Push { mat4 mvp; vec4 n0; vec4 n1; vec4 n2; vec4 color; } pc;
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;

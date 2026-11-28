@@ -183,8 +183,8 @@ bool InitVulkan(std::string& err) {
     sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT; sci.maxLod = VK_LOD_CLAMP_NONE;
     VKCHECK(vkCreateSampler(S.device, &sci, nullptr, &S.sampler));
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    const VkDescriptorSetLayout setLayouts[3] = {S.setLayout, S.lightLayout, S.setLayout};   // picture, lights, normal map
-    pl.setLayoutCount = 3; pl.pSetLayouts = setLayouts;
+    const VkDescriptorSetLayout setLayouts[4] = {S.setLayout, S.lightLayout, S.setLayout, S.setLayout};   // picture, lights, normal map, specular map
+    pl.setLayoutCount = 4; pl.pSetLayouts = setLayouts;
     pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &range;
     VKCHECK(vkCreatePipelineLayout(S.device, &pl, nullptr, &S.layout));
 
@@ -664,7 +664,13 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
         const bool bumped = normal != S.textures.end() && d.color[3] > 0.5f;
         if (normal == S.textures.end()) normal = S.textures.find(0);
         vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 2, 1, &normal->second.set, 0, nullptr);
-        if (bumped) pc.color[3] = f.invertNormalY ? 3.0f : 2.0f;
+        auto gloss = d.specularMap ? S.textures.find(d.specularMap) : S.textures.end();
+        if (gloss == S.textures.end()) gloss = S.textures.find(0);
+        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 3, 1, &gloss->second.set, 0, nullptr);
+        const float mode = d.color[3] <= 0.5f ? 0.0f : !bumped ? 1.0f : f.invertNormalY ? 3.0f : 2.0f;
+        const float exponent = d.shininess < 0.0f ? 0.0f : d.shininess > 1000.0f ? 1000.0f : std::floor(d.shininess);
+        pc.color[3] = mode + 4.0f * exponent;
+        for (int k = 0; k < 3; ++k) pc.normal[k][3] = d.specular[k];
         vkCmdPushConstants(t.cmd, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         const VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(t.cmd, 0, 1, &m.vertices.buffer, &zero);

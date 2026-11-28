@@ -50,12 +50,14 @@ XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn 
 ## Mesh renderer: current limits
 
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
-  current image, per polygon cluster, with that material's current UVs. No specular,
-  transparency, bump (height) maps or shadows yet; no procedural textures or UV tiling settings.
+  current image, per polygon cluster, with that material's current UVs. No
+  reflection, transparency, bump (height) maps or shadows yet; no procedural textures or UV tiling settings.
 - No geometry approximation (subdivision) and no ICE instances, hair or particles.
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
   compound), as tangent-space maps with per-triangle tangents taken from the UVs; the shader's own settings are not
   read. `Application.XsiVkFlipNormals()` turns the green channel over.
+- Phong highlights for Phong and Blinn materials: XSI's specular colour and decay, or an image wired to the surface
+  shader's `specular` input; the shader's "Enable Specular" switch is honoured.
 - Up to 16 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
   headlight when the scene has none.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.

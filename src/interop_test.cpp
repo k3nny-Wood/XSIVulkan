@@ -144,6 +144,28 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     Check(Near(bump(31, 9, 0, -1, 0, 1), 30, 30, 30), "inverting green turns it over");
     f.lightCount = 0; f.invertNormalY = 0;
     InteropClearTextures();
+    // highlights, on the same kind of quad facing the camera
+    Check(InteropSetMesh(33, mappedQuad, 4, two, 6, err), "specular quad uploads");
+    const uint8_t black[4] = {0, 0, 0, 255}, grey[4] = {128, 128, 128, 255};
+    Check(InteropSetTexture(10, black, 1, 1, err) && InteropSetTexture(11, grey, 1, 1, err), "specular maps upload");
+    auto shine = [&](float dx, float dz, float exponent, uint32_t map) {
+        f.lightCount = 1;
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {dx, 0, dz}, 0};
+        DrawItem d = Item(33, 200, 200, 200); d.specular[0] = 0.2f; d.shininess = exponent; d.specularMap = map;
+        draw({d});
+        return at(-0.5f, -0.5f);
+    };
+    Check(Near(shine(0, -1, 50, 0), 156, 130, 130), "a highlight in the specular colour, face on");
+    Check(Near(shine(0, -1, 1000, 0), 156, 130, 130), "the largest exponent");
+    Check(Near(shine(0, -1, 50, 10), 130, 130, 130), "a black specular map removes it");
+    Check(Near(shine(0, -1, 50, 11), 143, 130, 130), "a grey specular map halves it");
+    Check(Near(shine(-0.8660254f, -0.5f, 2, 0), 86, 80, 80), "a wide highlight seen off its centre");
+    Check(Near(shine(-0.8660254f, -0.5f, 50, 0), 80, 80, 80), "a tight one is gone there");
+    DrawItem unlit = Item(33, 200, 200, 200); unlit.color[3] = 0.0f; unlit.specular[0] = 1.0f; unlit.shininess = 50;
+    draw({unlit});
+    Check(Near(at(-0.5f, -0.5f), 200, 200, 200), "constant materials have no highlight");
+    f.lightCount = 0;
+    InteropClearTextures();
     InteropClearMeshes();
     printf("mesh checks done\n");
 }

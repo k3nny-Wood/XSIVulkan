@@ -72,7 +72,9 @@ std::map<uint32_t, unsigned long long> g_traceHashes;
 // ---- materials: what XSI's own textured view would use (its OpenGL translation of the render tree) ----
 struct MaterialInfo {
     float color[4] = {0.72f, 0.72f, 0.72f, 1.0f};   // a: 1 lit, 0 constant
-    uint32_t texture = 0, normalMap = 0;
+    uint32_t texture = 0, normalMap = 0, specularMap = 0;
+    float specular[3] = {0, 0, 0};
+    float shininess = 50.0f;
     std::wstring uvName;
 };
 std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whenever a parameter may have changed
@@ -205,6 +207,42 @@ uint32_t NormalMapOf(const Material& material, std::string& text) {
     return 0;
 }
 
+// Highlights: Phong-like shaders only. The colour and exponent are XSI's OpenGL translation; an image wired to the
+// surface shader's `specular` input replaces the colour.
+void SpecularOf(const Material& material, const OGLMaterial& ogl, MaterialInfo& info, std::string& text) {
+    const siShadingModel model = ogl.GetShadingModel();
+    if (model != siShadingModelPhong && model != siShadingModelBlinn) return;
+    const CColor c = ogl.GetSpecular();
+    info.specular[0] = float(c.r); info.specular[1] = float(c.g); info.specular[2] = float(c.b);
+    const double decay = ogl.GetDecay();
+    if (decay > 0) info.shininess = float(decay);
+    CParameterRefArray& params = material.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter surface(params[i]);
+        if (std::string(surface.GetScriptName().GetAsciiString()) != "surface" || !surface.GetSource().IsValid()) continue;
+        Shader shader(surface.GetSource());
+        if (!shader.IsValid()) shader = Shader(SIObject(surface.GetSource()).GetParent());
+        if (!shader.IsValid()) break;
+        CParameterRefArray& inputs = shader.GetParameters();
+        bool inUse = true;
+        CRef clipRef;
+        bool mapped = false;
+        for (LONG k = 0; k < inputs.GetCount(); ++k) {
+            const Parameter p(inputs[k]);
+            const std::string name = p.GetScriptName().GetAsciiString();
+            if (name == "specular_inuse") inUse = bool(p.GetValue());
+            else if (name == "specular") mapped = FindNormalClip(p.GetSource(), true, 0, clipRef);
+        }
+        if (!inUse) { info.specular[0] = info.specular[1] = info.specular[2] = 0.0f; return; }
+        if (mapped) {
+            ImageClip2 clip(clipRef);
+            info.specularMap = LoadClip(clip, false, text);
+            if (info.specularMap) info.specular[0] = info.specular[1] = info.specular[2] = 1.0f;
+        }
+        break;
+    }
+}
+
 const MaterialInfo& MaterialOf(const Material& material) {
     const uint32_t id = uint32_t(material.GetObjectID());
     const auto known = g_materials.find(id);
@@ -220,6 +258,8 @@ const MaterialInfo& MaterialOf(const Material& material) {
         }
         info.color[0] = float(c.r); info.color[1] = float(c.g); info.color[2] = float(c.b);
     }
+    std::string gloss;
+    if (ogl.IsValid()) SpecularOf(material, ogl, info, gloss);
     info.texture = TextureOf(material, image);
     if (info.texture) info.color[0] = info.color[1] = info.color[2] = 1.0f;
     std::string bumps;
@@ -227,9 +267,10 @@ const MaterialInfo& MaterialOf(const Material& material) {
     const ClusterProperty uv = material.GetCurrentUV();
     if (uv.IsValid()) info.uvName = uv.GetName().GetWideString();
     if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
-        char colour[96];
-        snprintf(colour, sizeof colour, "colour %.2f %.2f %.2f%s", info.color[0], info.color[1], info.color[2], info.color[3] > 0.5f ? "" : " constant");
-        Report(std::string("material ") + material.GetName().GetAsciiString() + ": " + colour + (image.empty() ? ", no image" : ", " + image) + (bumps.empty() ? "" : "; normal map " + bumps) + "\n", true);
+        char colour[200];
+        snprintf(colour, sizeof colour, "colour %.2f %.2f %.2f%s, specular %.2f %.2f %.2f exponent %.1f", info.color[0], info.color[1], info.color[2], info.color[3] > 0.5f ? "" : " constant",
+                 info.specular[0], info.specular[1], info.specular[2], info.shininess);
+        Report(std::string("material ") + material.GetName().GetAsciiString() + ": " + colour + (image.empty() ? ", no image" : ", " + image) + (bumps.empty() ? "" : "; normal map " + bumps) + (gloss.empty() ? "" : "; specular map " + gloss) + "\n", true);
     }
     return g_materials[id] = info;
 }
@@ -556,7 +597,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             const auto found = g_materials.find(part.material);
             const MaterialInfo info = found != g_materials.end() ? found->second : MaterialInfo();
             std::memcpy(d.color, info.color, sizeof d.color);
-            d.texture = info.texture; d.normalMap = info.normalMap; d.firstIndex = part.first; d.indexCount = part.count;
+            d.texture = info.texture; d.normalMap = info.normalMap; d.specularMap = info.specularMap; d.shininess = info.shininess;
+            std::memcpy(d.specular, info.specular, sizeof d.specular); d.firstIndex = part.first; d.indexCount = part.count;
             items.push_back(d);
         }
         ++meshes;

@@ -30,6 +30,9 @@ struct DrawItem {
     float color[4];     // rgb multiplies the texture; a: 1 lit, 0 constant (unlit)
     uint32_t texture;   // id given to InteropSetTexture; 0 = none
     uint32_t normalMap; // a tangent-space normal map (a texture id); 0 = none
+    float specular[3];  // highlight colour, multiplied by the specular map
+    float shininess;    // Phong exponent (whole numbers, up to 1000)
+    uint32_t specularMap;   // a texture id; 0 = none
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 
