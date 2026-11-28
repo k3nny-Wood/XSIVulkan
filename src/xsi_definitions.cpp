@@ -17,7 +17,12 @@
 #include <xsi_shaderparamdefcontainer.h>
 #include <xsi_shaderparamdefoptions.h>
 #include <xsi_status.h>
+#include "scene_mirror.h"
 #include "scene_timing.h"
+#include <xsi_plugin.h>
+#include <xsi_ppgeventcontext.h>
+#include <cwchar>
+#include <string>
 #include <initializer_list>
 
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
@@ -64,6 +69,131 @@ CStatus OpenRootProperty(const wchar_t* type) {
     application.ExecuteCommand(L"InspectObj", arguments, result);
     return CStatus::OK;
 }
+
+// ---- the page and the Cycles background (Sycles add-on) kept the same ----
+// Makes the scene's Cycles Background (creating one if there is none) show the page's file at its intensity and turn:
+// cycEnvironmentTexture -> cycBackground -> the object's material, with texture coordinate and mapping nodes for a turn.
+const wchar_t* const kBackgroundScript = LR"vbs(
+Function VkProgram(vkShader, vkPart)
+    VkProgram = False
+    If Not vkShader Is Nothing Then VkProgram = InStr(1, vkShader.ProgID, vkPart, 1) > 0
+End Function
+
+Function VkFeeding(vkShader, vkPort)
+    Set VkFeeding = Nothing
+    Set vkParam = vkShader.Parameters(vkPort)
+    Set vkSource = vkParam.Source
+    If Not vkSource Is Nothing Then Set VkFeeding = vkSource.Parent
+End Function
+
+Sub VkSync()
+    Set vkRoot = Application.ActiveProject.ActiveScene.Root
+    Set vkObject = Nothing
+    For Each vkChild In vkRoot.FindChildren("*", "", "", True)
+        If vkChild.Type = "cyclesBackground" Then
+            If Application.GetValue(vkChild.FullName & ".visibility.rendvis") Then Set vkObject = vkChild
+        End If
+    Next
+    If vkObject Is Nothing Then
+        If vkFile = "" Then Exit Sub
+        Set vkObject = Application.GetPrim("cyclesBackground", "cyclesBackground", vkRoot)
+    End If
+
+    Set vkSurface = Nothing
+    Set vkMaterial = vkObject.Material
+    Set vkSource = vkMaterial.Parameters("surface").Source
+    If Not vkSource Is Nothing Then Set vkSurface = vkSource.Parent
+    If Not VkProgram(vkSurface, "CyclesBackground") Then
+        Set vkMaterial = vkObject.AddMaterial("Phong")
+        vkPath = vkMaterial.FullName
+        Set vkSurface = Application.CreateShaderFromProgID("CyclesShadersPlugin.CyclesBackground.1.0", vkPath, "cycBackground")
+        Application.SIConnectShaderToCnxPoint vkSurface.FullName & ".outBackground", vkPath & ".surface", False
+        Application.DisconnectAndDeleteOrUnnestShaders vkPath & ".Phong", vkPath
+    End If
+    vkPath = vkMaterial.FullName
+    Application.SetValue vkSurface.FullName & ".Strength", vkStrength
+
+    Set vkTexture = VkFeeding(vkSurface, "Color")
+    If Not VkProgram(vkTexture, "CyclesEnvironmentTexture") Then
+        If vkFile = "" Then Exit Sub
+        Set vkTexture = Application.CreateShaderFromProgID("CyclesShadersPlugin.CyclesEnvironmentTexture.1.0", vkPath, "cycEnvironmentTexture")
+        Application.SIConnectShaderToCnxPoint vkTexture.FullName & ".outColor", vkSurface.FullName & ".Color", False
+        vkNewImage = True
+    End If
+    If vkNewImage And vkFile <> "" Then
+        Set vkMade = Application.SICreateImageClip2(vkFile)
+        Application.SIConnectShaderToCnxPoint vkMade(0).FullName, vkTexture.FullName & ".image", False
+    End If
+
+    Set vkMapping = VkFeeding(vkTexture, "Vector")
+    If Not VkProgram(vkMapping, "CyclesMapping") Then
+        If vkRotation = 0 Then Exit Sub
+        Set vkCoordinates = Application.CreateShaderFromProgID("CyclesShadersPlugin.CyclesTextureCoordinate.1.0", vkPath, "cycTextureCoordinate")
+        Set vkMapping = Application.CreateShaderFromProgID("CyclesShadersPlugin.CyclesMapping.1.0", vkPath, "cycMapping")
+        Application.SIConnectShaderToCnxPoint vkCoordinates.FullName & ".outGenerated", vkMapping.FullName & ".Vector", False
+        Application.SIConnectShaderToCnxPoint vkMapping.FullName & ".outVector", vkTexture.FullName & ".Vector", False
+    End If
+    If Application.GetValue(vkMapping.FullName & ".Type") = "Texture" Then vkRotation = -vkRotation
+    Application.SetValue vkMapping.FullName & ".RotationY", vkRotation
+End Sub
+
+VkSync
+)vbs";
+
+bool HasSycles() {
+    const CRefArray plugins = Application().GetPlugins();
+    for (LONG i = 0; i < plugins.GetCount(); ++i)
+        if (Plugin(plugins[i]).GetName() == L"CyclesShadersPlugin") return true;
+    return false;
+}
+
+CStatus SyncBackground() {
+    const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEnvironment"));
+    if (!settings.IsValid() || !HasSycles()) return CStatus::OK;
+    std::wstring file = CString(settings.GetParameterValue(L"File")).GetWideString();
+    const double strength = double(settings.GetParameterValue(L"Intensity")), rotation = double(settings.GetParameterValue(L"Rotation"));
+    std::wstring shown;
+    double shownStrength = 0, shownRotation = 0;
+    const bool there = MirrorBackgroundValues(shown, shownStrength, shownRotation);
+    std::wstring quoted;
+    for (wchar_t c : file) { quoted += c; if (c == L'"') quoted += c; }
+    wchar_t numbers[160];
+    swprintf_s(numbers, L"vkStrength = %.9g\nvkRotation = %.9g\nvkNewImage = %ls\n", strength, rotation, !there || shown != file ? L"True" : L"False");
+    const std::wstring script = L"vkFile = \"" + quoted + L"\"\n" + numbers + kBackgroundScript;
+    const CStatus st = Application().ExecuteScriptCode(CString(script.c_str()), L"VBScript");
+    if (st != CStatus::OK) Report("the Cycles background could not be updated from the environment page\n", true);
+    return st;
+}
+
+// Puts the scene's Cycles background on the page, so that the page shows what is rendered.
+void ReadBackground(CustomProperty& property) {
+    std::wstring file;
+    double strength = 0, rotation = 0;
+    if (!MirrorBackgroundValues(file, strength, rotation)) return;
+    property.PutParameterValue(L"File", CString(file.c_str()));
+    property.PutParameterValue(L"Intensity", strength);
+    property.PutParameterValue(L"Rotation", rotation);
+}
+
+}  // namespace
+
+PLUGIN_EXPORT CStatus XsiVkEnvironment_PPGEvent(CRef& in_context) {
+    PPGEventContext context(in_context);
+    if (context.GetEventID() == PPGEventContext::siOnInit) {
+        const CRefArray inspected = context.GetInspectedObjects();
+        for (LONG i = 0; i < inspected.GetCount(); ++i) { CustomProperty property(inspected[i]); if (property.IsValid()) ReadBackground(property); }
+    } else if (context.GetEventID() == PPGEventContext::siParameterChange) {
+        const Parameter changed(context.GetSource());
+        const CString name = changed.GetScriptName();
+        if (name == L"File" || name == L"Intensity" || name == L"Rotation") SyncBackground();
+    }
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkSyncBackground_Init(CRef&) { return CStatus::OK; }
+PLUGIN_EXPORT CStatus XsiVkSyncBackground_Execute(CRef&) { return SyncBackground(); }
+
+namespace {
 
 }  // namespace
 

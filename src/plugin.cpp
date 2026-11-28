@@ -120,6 +120,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
     reg.RegisterShader(L"XsiVkPBR", 1, 0);                  // defined in xsi_definitions.cpp
     reg.RegisterProperty(L"XsiVkEnvironment");
+    reg.RegisterCommand(L"XsiVkSyncBackground", L"XsiVkSyncBackground");
     reg.RegisterCommand(L"XsiVkEnvironmentSettings", L"XsiVkEnvironmentSettings");
     reg.RegisterProperty(L"XsiVkEffects");
     reg.RegisterCommand(L"XsiVkEffectsSettings", L"XsiVkEffectsSettings");

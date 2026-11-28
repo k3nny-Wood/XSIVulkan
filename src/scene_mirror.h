@@ -28,6 +28,10 @@ void MirrorLights(ViewFrame& frame);
 // XsiVkEnvironment property. Loaded when the picture changes.
 bool MirrorEnvironment(ViewFrame& frame, std::string& err);
 
+// The scene's Cycles background (Sycles add-on), if it has one: its image ("" for a plain colour), strength and turn
+// about Y in degrees.
+bool MirrorBackgroundValues(std::wstring& file, double& strength, double& rotation);
+
 // Shadows, occlusion, reflections and bounce light, from the scene root's XsiVkEffects property (defaults without it).
 void MirrorEffects(ViewFrame& frame);
 

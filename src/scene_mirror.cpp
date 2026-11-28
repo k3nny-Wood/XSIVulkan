@@ -886,14 +886,10 @@ struct CyclesSky {
     std::string note;             // why a background object is not shown, or what of it is left out
 };
 
-CyclesSky FindCyclesSky() {
+CyclesSky ReadCyclesSky(const X3DObject& object) {
     CyclesSky sky;
-    const Other* object = nullptr;
-    for (const Other& o : g_others)
-        if (o.background && o.object.IsValid() && IsVisible(o.renderVisibility)) object = &o;
-    if (!object) return sky;
-    const std::string name = std::string("Cycles background ") + object->object.GetName().GetAsciiString();
-    const Shader background = SurfaceShader(object->object.GetMaterial());
+    const std::string name = std::string("Cycles background ") + object.GetName().GetAsciiString();
+    const Shader background = SurfaceShader(object.GetMaterial());
     if (!IsProgram(background, "CyclesBackground")) { sky.note = name + ": its Surface is not a cycBackground shader"; return sky; }
     const CParameterRefArray& inputs = background.GetParameters();
     const Parameter strength(inputs.GetItem(L"Strength")), colour(inputs.GetItem(L"Color"));
@@ -949,6 +945,30 @@ bool LoadThroughClip(const CRef& ref, EnvironmentLevel& panorama, std::string& w
 }
 
 }  // namespace
+
+CyclesSky FindCyclesSky() {
+    const Other* last = nullptr;
+    for (const Other& o : g_others)
+        if (o.background && o.object.IsValid() && IsVisible(o.renderVisibility)) last = &o;
+    return last ? ReadCyclesSky(last->object) : CyclesSky();
+}
+
+bool MirrorBackgroundValues(std::wstring& file, double& strength, double& rotation) {
+    const CRefArray all = Application().GetActiveSceneRoot().FindChildren2(L"", L"", CStringArray(), true);
+    CyclesSky sky;
+    for (LONG i = 0; i < all.GetCount(); ++i) {
+        const X3DObject o(all[i]);
+        if (!o.IsValid() || o.GetType() != L"cyclesBackground") continue;
+        const Property vis(o.GetProperties().GetItem(L"Visibility"));
+        if (vis.IsValid() && !IsVisible(Parameter(vis.GetParameters().GetItem(L"rendvis")))) continue;
+        sky = ReadCyclesSky(o);
+    }
+    if (!sky.found) return false;
+    file = sky.path;
+    strength = sky.strength;
+    rotation = double(sky.rotation - 1.57079633f) * 180.0 / 3.14159265358979;
+    return true;
+}
 
 bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
     frame.environmentIntensity = 1.0f; frame.environmentRotation = 0.0f; frame.exposure = 0.0f;

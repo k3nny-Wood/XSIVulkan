@@ -90,6 +90,9 @@ ground shadow.
 - **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
   intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of
   the others. Perspective views show it as the background (switch and blur in the same panel); the grid stays on top.
+- **The page drives Cycles:** with Sycles installed, changing the file, intensity or rotation on the environment page
+  creates or updates a Cycles Background with that setup, so renders match; opening the page reads the background back.
+  Exposure, the background switch and blur change the viewport only. Clearing the file leaves the background as it is.
 - **Cycles background (Sycles add-on):** a **Cycles Background** object whose Surface is a **cycBackground** lights
   the viewport and shows behind it, with no viewport setting needed. Connect an image to a **cycEnvironmentTexture** and
   that to Color, or just pick a colour. Strength and, through a **cycMapping** on Vector, the Y rotation follow it. It
