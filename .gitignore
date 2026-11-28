@@ -1,0 +1,4 @@
+build/
+workgroup/
+*.pdb
+__pycache__/

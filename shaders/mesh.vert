@@ -1,0 +1,13 @@
+#version 450
+// Scene meshes. mvp uses the host's OpenGL matrices (projection * view * model), so clip space arrives in GL convention.
+// n0..n2 are the columns of the normal matrix (object normals -> view space).
+layout(push_constant) uniform Push { mat4 mvp; vec4 n0; vec4 n1; vec4 n2; vec4 color; } pc;
+layout(location = 0) in vec3 inPosition;
+layout(location = 1) in vec3 inNormal;
+layout(location = 0) out vec3 vNormal;
+void main() {
+    vec4 c = pc.mvp * vec4(inPosition, 1.0);
+    c.z = (c.z + c.w) * 0.5;   // GL depth [-w, w] -> Vulkan [0, w]; the stored value equals GL window depth
+    gl_Position = c;           // no Y flip: Vulkan's row 0 is GL texture row 0 (bottom of the screen)
+    vNormal = mat3(pc.n0.xyz, pc.n1.xyz, pc.n2.xyz) * inNormal;
+}
