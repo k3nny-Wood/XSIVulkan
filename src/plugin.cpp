@@ -17,6 +17,7 @@
 #include "gl_api.h"
 #include "interop.h"
 #include "megascans.h"
+#include "render_stall.h"
 #include "scene_mirror.h"
 #include "scene_timing.h"
 #include <algorithm>
@@ -95,6 +96,24 @@ bool OnlyViewChange(XSI::CRef& event) {
     return name.find("camera") != std::string::npos || name.find("camdisp") != std::string::npos || name.compare(0, 5, "views") == 0;
 }
 
+// The render core's freeze (render_stall.h): installs the workaround once the render core is there, and tells when it was needed.
+void CheckRenderStall() {
+    static bool told = false;
+    const char* why = nullptr;
+    const bool on = RenderStallInstall(&why);
+    if (!told && (on || why)) {
+        told = true;
+        if (on) Log("render freeze workaround on");
+        else Log(std::string("render freeze workaround off: ") + why, XSI::siWarningMsg);
+    }
+    const RenderStallCounts counts = RenderStallTake();
+    if (counts.refused) Log("render freeze workaround: stopped the render core starting a second render thread (" + std::to_string(counts.refused) + " time(s))");
+    if (!counts.stalls) return;
+    std::ostringstream o;
+    o << "render freeze workaround: " << counts.stalls << " pause(s) of the render core waited " << counts.seconds << " s in all; the quit signal was sent again " << counts.signals << " time(s)";
+    Log(o.str());
+}
+
 }  // namespace
 
 void Report(const std::string& text, bool append) {
@@ -126,6 +145,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkMegascansLink", L"XsiVkMegascansLink");
     reg.RegisterMenu(XSI::siMenuMainFileImportID, L"XsiVkMegascansMenu", true, false);
     reg.RegisterTimerEvent(L"XsiVkBridge", 500, 0);   // builds what Quixel Bridge has sent
+    CheckRenderStall();   // before anything can add a material
     if (XSI::Application().IsInteractive()) MegascansStartLink();
     reg.RegisterMenu(XSI::siMenuVMDisplayID, L"XsiVkViewMenu", true, false);   // in a viewport's display mode menu
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
@@ -144,6 +164,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
 
 PLUGIN_EXPORT XSI::CStatus XSIUnloadPlugin(const XSI::PluginRegistrar&) {
     MegascansStopLink();
+    RenderStallRemove();
     MirrorReset();
     InteropShutdown();
     return XSI::CStatus::OK;
@@ -403,7 +424,12 @@ PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
 }
 
 // ---- Megascans (Quixel Bridge) ----
-PLUGIN_EXPORT XSI::CStatus XsiVkBridge_OnEvent(XSI::CRef&) { MegascansTick(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkBridge_OnEvent(XSI::CRef&) {
+    CheckRenderStall();
+    MegascansTick();
+    CheckRenderStall();   // reports a freeze the import ran into
+    return XSI::CStatus::False;
+}
 
 PLUGIN_EXPORT XSI::CStatus XsiVkImportMegascans_Init(XSI::CRef& ref) {
     XSI::Context context(ref);

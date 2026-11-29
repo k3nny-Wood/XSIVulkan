@@ -121,6 +121,19 @@ Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; ne
   displacement (1 cm of relief). Surfaces without a mesh go on the selected meshes or a
   20 unit (2 m) grid, tiled through a cycMapping node.
 
+## Softimage freeze during imports
+
+Softimage 2015's render core can start a second render thread on the same object. The two then lock each other up, or,
+when the core pauses (as when the FBX importer adds a material), one takes the "quit" signal meant for the other, and
+Softimage freezes for good. Bridge imports ran into both, also with a render region open.
+
+While the add-on is loaded no second thread is started, and as a fallback a pause that has not ended after half a second
+sends the signal again; the script log says when either was needed. Three calls inside `rendercore.dll` are redirected in
+memory (no file is changed). On a build whose code differs from 2015 SP2's it stays off, with a warning.
+
+Test (calls the installed render core): add Softimage's `Application\bin` to `PATH`, then
+`build\render_stall_test.exe "C:\Program Files\Autodesk\Softimage 2015 SP2\Application\bin"`.
+
 ## Post effects
 
 **Application.XsiVkPostSettings()** (also in the **Vulkan View Options** menu) adds and opens them on the scene root,
