@@ -92,6 +92,125 @@ void Basis(const float d[3], float y[9]) {
     y[7] = 1.092548f * x * z; y[8] = 0.546274f * (x * x - u * u);
 }
 
+// diffuse light: the panorama projected on spherical harmonics, then convolved with the cosine lobe
+void Harmonics(const EnvironmentLevel& small, float out[9][3]) {
+    double total = 0, sum[9][3] = {};
+    for (int y = 0; y < small.height; ++y) {
+        const double weight = std::sin(kPi * (y + 0.5) / small.height);
+        for (int x = 0; x < small.width; ++x) {
+            float d[3], basis[9];
+            Direction((x + 0.5f) / small.width, (y + 0.5f) / small.height, d);
+            Basis(d, basis);
+            total += weight;
+            for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) sum[i][k] += weight * basis[i] * small.rgb[(size_t(y) * small.width + x) * 3 + k];
+        }
+    }
+    for (int i = 0; i < 9; ++i) {
+        const double lobe = i == 0 ? 1.0 : i < 4 ? 2.0 / 3.0 : 0.25;   // A_l / pi
+        for (int k = 0; k < 3; ++k) out[i][k] = float(sum[i][k] * 4.0 * kPi / total * lobe);
+    }
+}
+
+float Luminance(const float* c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
+
+// Splits the sky at a threshold: what is above it is shared out over lights of about equal brightness (median cut), so
+// that a sun gets many of them across its disc, which softens its shadow; the rest stays a smooth sky.
+void SplitSky(const EnvironmentLevel& image, int count, EnvironmentData& out) {
+    std::memcpy(out.rest, out.diffuse, sizeof out.rest);
+    double total = 0, whole = 0;
+    for (int y = 0; y < image.height; ++y) {
+        const double weight = std::sin(kPi * (y + 0.5) / image.height);
+        double row = 0;
+        for (int x = 0; x < image.width; ++x) row += Luminance(&image.rgb[(size_t(y) * image.width + x) * 3]);
+        total += row * weight; whole += double(image.width) * weight;
+    }
+    if (total <= 0 || count < 1) return;
+    const float threshold = float(total / whole) * 3.0f;
+    // the bright part gathered on a grid: its light, and where on average it sits
+    const int gw = (std::min)(image.width, 512), gh = (std::min)(image.height, 256);
+    struct Cell { double energy = 0, colour[3] = {}, toward[3] = {}; };
+    std::vector<Cell> grid(size_t(gw) * gh);
+    EnvironmentLevel rest = image;
+    double bright = 0;
+    for (int y = 0; y < image.height; ++y) {
+        const double solid = std::sin(kPi * (y + 0.5) / image.height) * (2.0 * kPi / image.width) * (kPi / image.height);
+        for (int x = 0; x < image.width; ++x) {
+            const size_t at = (size_t(y) * image.width + x) * 3;
+            const float l = Luminance(&image.rgb[at]);
+            if (l <= threshold) continue;
+            const float share = (l - threshold) / l;
+            Cell& c = grid[size_t((long long)y * gh / image.height) * gw + size_t((long long)x * gw / image.width)];
+            float d[3];
+            Direction((x + 0.5f) / image.width, (y + 0.5f) / image.height, d);
+            const double energy = (l - threshold) * solid;
+            c.energy += energy; bright += energy;
+            for (int k = 0; k < 3; ++k) {
+                c.colour[k] += image.rgb[at + k] * share * solid;
+                c.toward[k] += d[k] * energy;
+                rest.rgb[at + k] = image.rgb[at + k] * (1.0f - share);
+            }
+        }
+    }
+    if (bright < total * (2.0 * kPi / image.width) * (kPi / image.height) * 0.03) return;   // too little to cast a shadow
+    struct Region { int x0, y0, x1, y1; double energy; };
+    auto energyOf = [&](int x0, int y0, int x1, int y1) { double e = 0; for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) e += grid[size_t(y) * gw + x].energy; return e; };
+    std::vector<Region> regions{{0, 0, gw, gh, bright}};
+    while (int(regions.size()) < count) {
+        int pick = -1;
+        for (int i = 0; i < int(regions.size()); ++i) {
+            const Region& r = regions[i];
+            if ((r.x1 - r.x0 > 1 || r.y1 - r.y0 > 1) && r.energy > 0 && (pick < 0 || r.energy > regions[pick].energy)) pick = i;
+        }
+        if (pick < 0) break;
+        const Region r = regions[pick];
+        const double wide = (r.x1 - r.x0) * (2.0 * kPi / gw) * std::sin(kPi * (r.y0 + r.y1) * 0.5 / gh), tall = (r.y1 - r.y0) * (kPi / gh);
+        const bool across = r.x1 - r.x0 > 1 && (wide >= tall || r.y1 - r.y0 < 2);
+        // the cut that comes closest to half of the light on each side
+        double below = 0, best = 1e300, first = 0;
+        int cut = 0;
+        for (int at = (across ? r.x0 : r.y0) + 1; at < (across ? r.x1 : r.y1); ++at) {
+            below += across ? energyOf(at - 1, r.y0, at, r.y1) : energyOf(r.x0, at - 1, r.x1, at);
+            const double off = std::fabs(below - r.energy * 0.5);
+            if (off < best) { best = off; cut = at; first = below; }
+        }
+        Region a = r, b = r;
+        if (across) { a.x1 = cut; b.x0 = cut; } else { a.y1 = cut; b.y0 = cut; }
+        a.energy = first; b.energy = r.energy - first;
+        if (a.energy <= r.energy * 1e-9) a.energy = 0;
+        if (b.energy <= r.energy * 1e-9) b.energy = 0;
+        regions[pick] = a;
+        regions.push_back(b);
+    }
+    for (const Region& r : regions) {
+        double energy = 0, colour[3] = {}, toward[3] = {};
+        for (int y = r.y0; y < r.y1; ++y)
+            for (int x = r.x0; x < r.x1; ++x) {
+                const Cell& c = grid[size_t(y) * gw + x];
+                energy += c.energy;
+                for (int k = 0; k < 3; ++k) { colour[k] += c.colour[k]; toward[k] += c.toward[k]; }
+            }
+        const double length = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
+        if (energy <= 0 || length <= 0) continue;
+        double spread = 0;   // mean square angle of the light around its direction
+        for (int y = r.y0; y < r.y1; ++y)
+            for (int x = r.x0; x < r.x1; ++x) {
+                const Cell& c = grid[size_t(y) * gw + x];
+                const double own = std::sqrt(c.toward[0] * c.toward[0] + c.toward[1] * c.toward[1] + c.toward[2] * c.toward[2]);
+                if (own <= 0) continue;
+                double along = (c.toward[0] * toward[0] + c.toward[1] * toward[1] + c.toward[2] * toward[2]) / (own * length);
+                along = along > 1 ? 1 : along < -1 ? -1 : along;
+                spread += c.energy * std::acos(along) * std::acos(along);
+            }
+        const double radius = (std::min)((std::max)(std::sqrt(spread / energy) * 1.4, 0.005), 0.35);
+        for (int k = 0; k < 3; ++k) out.lamps.push_back(float(toward[k] / length));
+        out.lamps.push_back(float(radius));
+        for (int k = 0; k < 3; ++k) out.lamps.push_back(float(colour[k] / kPi));
+        out.lamps.push_back(0.0f);
+    }
+    out.lampThreshold = threshold;
+    Harmonics(Resize(rest, (std::min)(rest.width, 128), (std::min)(rest.height, 64)), out.rest);
+}
+
 }  // namespace
 
 bool LoadHdr(const std::wstring& path, EnvironmentLevel& image, std::string& err) {
@@ -122,6 +241,10 @@ bool LoadHdr(const std::wstring& path, EnvironmentLevel& image, std::string& err
     return true;
 }
 
+void AsSrgbPicture(EnvironmentLevel& image) {
+    for (float& v : image.rgb) v = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+}
+
 void ConstantEnvironment(const float rgb[3], EnvironmentData& out) {
     out = EnvironmentData{};
     auto filled = [&](int w, int h) {
@@ -132,9 +255,10 @@ void ConstantEnvironment(const float rgb[3], EnvironmentData& out) {
     out.background = filled(4, 2);
     for (int level = 0; level < kLevels; ++level) out.specular.push_back(filled(kBaseWidth >> level, kBaseHeight >> level));
     for (int k = 0; k < 3; ++k) out.diffuse[0][k] = rgb[k] / 0.282095f;   // the constant harmonic alone
+    std::memcpy(out.rest, out.diffuse, sizeof out.rest);
 }
 
-void PrepareEnvironment(const EnvironmentLevel& image, EnvironmentData& out) {
+void PrepareEnvironment(const EnvironmentLevel& image, EnvironmentData& out, int lamps) {
     out = EnvironmentData{};
     out.background = image.width > 4096 ? Resize(image, 4096, (std::max)(1, int((long long)image.height * 4096 / image.width))) : image;
     // plain downsampled copies of the panorama: the source the blurred levels are gathered from
@@ -142,23 +266,8 @@ void PrepareEnvironment(const EnvironmentLevel& image, EnvironmentData& out) {
     source.push_back(Resize(image, kBaseWidth, kBaseHeight));
     while (source.back().height > 4) source.push_back(Resize(source.back(), source.back().width / 2, source.back().height / 2));
 
-    // diffuse light: the panorama projected on spherical harmonics, then convolved with the cosine lobe
-    const EnvironmentLevel& small = source[(std::min)(size_t(2), source.size() - 1)];
-    double total = 0, sum[9][3] = {};
-    for (int y = 0; y < small.height; ++y) {
-        const double weight = std::sin(kPi * (y + 0.5) / small.height);
-        for (int x = 0; x < small.width; ++x) {
-            float d[3], basis[9];
-            Direction((x + 0.5f) / small.width, (y + 0.5f) / small.height, d);
-            Basis(d, basis);
-            total += weight;
-            for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) sum[i][k] += weight * basis[i] * small.rgb[(size_t(y) * small.width + x) * 3 + k];
-        }
-    }
-    for (int i = 0; i < 9; ++i) {
-        const double lobe = i == 0 ? 1.0 : i < 4 ? 2.0 / 3.0 : 0.25;   // A_l / pi
-        for (int k = 0; k < 3; ++k) out.diffuse[i][k] = float(sum[i][k] * 4.0 * kPi / total * lobe);
-    }
+    Harmonics(source[(std::min)(size_t(2), source.size() - 1)], out.diffuse);
+    SplitSky(image, (std::min)(lamps, 64), out);
 
     // specular light: level 0 as it is, each further level the GGX-weighted average for a growing roughness
     out.specular.push_back(source[0]);

@@ -68,6 +68,16 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
 
+## Shadows from the HDR
+
+With ray tracing, the bright parts of an environment (sun, lamps, windows) cast shadows. They are split off the sky
+into lights of about equal brightness (32; 8 to 64 in the effects settings), each traced against the scene, so a sun
+gives a crisp shadow and a large window a soft one. The rest of the sky lights as before, and the brightness in the
+open does not change. A sky without clearly bright parts has no such shadows. Switch: **Shadows from the HDR** in
+**Application.XsiVkEffectsSettings()** (on by default; a settings panel saved by an older version is updated when
+opened). Limits: traced at half resolution, so thin light or dark rims can show at edges; wide soft sources may show
+faint overlapping shadows; reflections and bounced light judge the sky shadows from a few of the lights only.
+
 ## Match Cycles
 
 When **Cycles Renderer** is chosen for a view's Render Region, for the current pass or in the scene's render options,
@@ -153,7 +163,11 @@ ground shadow.
   the viewport and shows behind it, with no viewport setting needed. Connect an image to a **cycEnvironmentTexture** and
   that to Color, or just pick a colour. Strength and, through a **cycMapping** on Vector, the Y rotation follow it. It
   takes the place of the file, intensity and rotation above; exposure, background switch and blur still apply.
-  Render visibility switches it off. `.hdr` files keep their full range; other formats are read with 8 bits. Not read:
+  Render visibility switches it off. `.hdr` files keep their full range; other formats are read with 8 bits.
+  The texture's **Color Space** is followed. Its default, `color`, makes Sycles read even an `.hdr` as sRGB, which
+  lights far brighter than the file holds (bright parts most of all); choose `none` for the file's own light. The page
+  without a Cycles background always uses the file's own light, and when it puts an `.hdr` or `.exr` file on a texture
+  it chooses `none` (`color` for other pictures). Not read:
   other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
 - Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
 

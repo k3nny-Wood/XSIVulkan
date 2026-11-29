@@ -57,6 +57,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float shadows[kShadowLayers][16];
     float shadowInfo[kShadowLayers][4];
     float view[16], trace[4], trace2[4];
+    float skyInfo[4], skyLamps[128][4];
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4]; };   // as in mesh.frag
@@ -157,6 +158,8 @@ struct State {
     bool hasColourTable = false;
     int environmentLevels = 0;
     float harmonics[27] = {};
+    float restHarmonics[27] = {}, skyLamps[64 * 8] = {}, skyThreshold = 0.0f;   // for shadows cast by the sky
+    int skyLampCount = 0;
     VkDescriptorSetLayout setLayout{}, lightLayout{};
     VkDescriptorPool descriptors{};
     bool inFlight = false;   // work was submitted since the queue was last idle: buffers may still be read
@@ -1346,6 +1349,13 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     ShadowPlan plan;
     FillScene(f, items, lights, plan);
     const bool bounce = S.rays && f.bounceRays > 0 && !items.empty(), mirrors = S.rays && f.reflectionRays > 0 && !items.empty();
+    const bool skyShadows = S.rays && f.skyShadows > 0 && !items.empty() && S.environmentLevels > 0 && S.skyLampCount > 0;
+    const bool around = bounce || skyShadows;   // the pass that traces what surrounds each point
+    if (skyShadows) {
+        lights.skyInfo[0] = float(S.skyLampCount); lights.skyInfo[1] = S.skyThreshold;
+        for (int i = 0; i < S.skyLampCount; ++i) for (int k = 0; k < 8; ++k) lights.skyLamps[2 * i + k / 4][k % 4] = S.skyLamps[i * 8 + k];
+        for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) lights.harmonics[i][k] = S.restHarmonics[i * 3 + k];
+    }
     lights.trace[0] = bounce ? 1.0f : 0.0f; lights.trace[1] = mirrors ? 1.0f : 0.0f;
     lights.trace[2] = float((std::min)((std::max)(f.bounceRays, 0), 64)); lights.trace[3] = float((std::min)((std::max)(f.reflectionRays, 0), 64));
     lights.trace2[0] = f.bounceStrength;
@@ -1367,7 +1377,7 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     Sampled(t.lightSet, 1, S.environmentSampler, sky ? S.environment.view : S.black.view, readable);
     Sampled(t.lightSet, 2, S.environmentSampler, sky ? S.background.view : S.black.view, readable);
     Sampled(t.lightSet, 3, S.pointSampler, f.occlusion ? t.blurred.view : S.textures[0].view, readable);
-    Sampled(t.lightSet, 5, S.environmentSampler, bounce ? t.bounce.view : S.textures[0].view, readable);
+    Sampled(t.lightSet, 5, S.environmentSampler, around ? t.bounce.view : S.textures[0].view, readable);
     // the extra material values, one per item, found by the instance index
     std::vector<GpuExtra> extras((std::max)(items.size(), size_t(1)));
     bool scatters = false;
@@ -1403,12 +1413,15 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
     VkClearValue far_{};
     far_.depthStencil.depth = 1.0f;
     bool rays = false;
-    if (bounce || mirrors || bent) {
+    if (around || mirrors || bent) {
         if (!PrepareRays(t, items, glass, rays, err)) return false;
         if (!rays) {   // nothing to trace against: the block was already written for rays, so say there are none
             std::memset(static_cast<char*>(t.lightBuffer.mapped) + offsetof(LightBlock, trace), 0, sizeof lights.trace);
             std::memset(static_cast<char*>(t.lightBuffer.mapped) + offsetof(LightBlock, trace2) + 2 * sizeof(float), 0, sizeof(float));
             Sampled(t.lightSet, 5, S.environmentSampler, S.textures[0].view, readable);
+            LightBlock* mapped = static_cast<LightBlock*>(t.lightBuffer.mapped);
+            mapped->skyInfo[0] = 0.0f;   // and the whole sky lights as one again
+            for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) mapped->harmonics[i][k] = S.harmonics[i * 3 + k];
         }
     }
     for (int i = 0; i < plan.layers; ++i) {
@@ -1445,7 +1458,7 @@ bool RenderVulkan(Target& t, const ViewFrame& f, const std::vector<DrawItem>& it
         FullScreen(t.cmd, t, S.occlusionPass, t.fbOcclusion, S.occlusionPipeline);
         FullScreen(t.cmd, t, S.occlusionPass, t.fbBlur, S.blurPipeline);
     }
-    if (rays && bounce) {
+    if (rays && around) {
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.bouncePipeline, VK_NULL_HANDLE, true);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounceTemp, S.blurPipeline1, t.blurSet[0]);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.blurPipeline2, t.blurSet[1]);
@@ -1588,7 +1601,16 @@ bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const floa
     if (!BuildEnvironment(S.environment, levels, count, err) || !BuildEnvironment(S.background, &background, 1, err)) return false;
     std::memcpy(S.harmonics, diffuse, sizeof S.harmonics);
     S.environmentLevels = count;
+    S.skyLampCount = 0;
     return true;
+}
+
+void InteropSetSkyLights(const float* lights, int count, const float rest[27], float threshold) {
+    S.skyLampCount = !lights || !rest ? 0 : (std::max)((std::min)(count, 64), 0);
+    if (!S.skyLampCount) return;
+    std::memcpy(S.skyLamps, lights, size_t(S.skyLampCount) * 8 * sizeof(float));
+    std::memcpy(S.restHarmonics, rest, sizeof S.restHarmonics);
+    S.skyThreshold = threshold;
 }
 
 void InteropClearEnvironment() { S.environmentLevels = 0; }

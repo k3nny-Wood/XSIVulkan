@@ -75,6 +75,14 @@ vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec
 
 // the light arriving from all around, already shaded by what is in the way
 vec3 bounced() { return textureLod(bounceMap, gl_FragCoord.xy / scene.info.xy, 0.0).rgb; }
+// What the surroundings send onto a surface (divided by pi): traced bounce light when that is on, and the sky's bright
+// parts with their shadows when those are. A surface seen through takes the plain environment.
+vec3 fromAround(vec3 n, float occlusion, bool through) {
+    const bool shadows = scene.skyInfo.x > 0.5 && !through;
+    const vec3 lamps = shadows ? lampLight(n) * textureLod(bounceMap, gl_FragCoord.xy / scene.info.xy, 0.0).a : vec3(0.0);
+    if (scene.trace.x > 0.5 && !through) return bounced() + lamps;
+    return shadows ? restIrradiance(n) * occlusion + lamps : irradiance(n) * occlusion;
+}
 bool seeThrough = false;   // glass: the screen space images belong to what is behind it
 
 // Direct and surrounding light: the highlights are returned, the diffuse light (still without the surface colour) goes
@@ -110,7 +118,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
         const vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
         const vec3 f = f0 * ab.x + ab.y;
-        const vec3 around = scene.trace.x > 0.5 && !seeThrough ? bounced() : irradiance(n) * occlusion;
+        const vec3 around = fromAround(n, occlusion, seeThrough);
         diffuse += around * (1.0 - metallic) * (1.0 - f) * ao;
         weight = f * (ao * occlusion);
     } else {
@@ -248,7 +256,8 @@ void main() {
         light = (bouncing ? bounced() * (0.25 / kAmbient) : vec3(0.25 * occlusion)) + vec3(0.75 * abs(n.z) * direct);
         shine = vec3(highlight(n, toEye, toEye, exponent));
     } else {
-        light = !bouncing ? ambient * occlusion : scene.environment.x > 0.5 ? toScreen(clamp(bounced(), 0.0, 1.0)) : bounced();
+        if (scene.environment.x > 0.5 && scene.skyInfo.x > 0.5) light = toScreen(clamp(fromAround(n, occlusion, false), 0.0, 1.0));
+        else light = !bouncing ? ambient * occlusion : scene.environment.x > 0.5 ? toScreen(clamp(bounced(), 0.0, 1.0)) : bounced();
         vec3 measured = vec3(0.0);   // physical lights are linear light: added up first, then made a screen colour
         for (int i = 0; i < count; ++i) {
             float reach;

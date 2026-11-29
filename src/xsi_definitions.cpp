@@ -24,6 +24,8 @@
 #include <cwchar>
 #include <string>
 #include <initializer_list>
+#include <utility>
+#include <vector>
 
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
@@ -53,15 +55,30 @@ void Number(ShaderParamDefContainer& inputs, const wchar_t* name, const wchar_t*
     inputs.AddParamDef(name, siShaderDataTypeScalar, ref);
 }
 
-// Adds a property of the add-on to the scene root if it is not there yet, and opens it.
-CStatus OpenRootProperty(const wchar_t* type) {
+// Adds a property of the add-on to the scene root if it is not there yet, and opens it. A property made before the
+// setting `newest` existed (a scene saved with an older version) is made again, keeping its values.
+CStatus OpenRootProperty(const wchar_t* type, const wchar_t* newest = nullptr) {
     Application application;
     Model root = application.GetActiveSceneRoot();
     CRef found = root.GetProperties().GetItem(type);
+    std::vector<std::pair<CString, CValue>> kept;
+    if (found.IsValid() && newest) {
+        const CustomProperty old(found);
+        if (!Parameter(old.GetParameters().GetItem(newest)).IsValid()) {
+            const CParameterRefArray& parameters = old.GetParameters();
+            for (LONG i = 0; i < parameters.GetCount(); ++i) { const Parameter one(parameters[i]); kept.push_back({one.GetScriptName(), one.GetValue()}); }
+            CValueArray arguments(1);
+            arguments[0] = CValue(old.GetFullName());
+            CValue result;
+            application.ExecuteCommand(L"DeleteObj", arguments, result);
+            found = CRef();
+        }
+    }
     if (!found.IsValid()) {
         Property made;
         if (root.AddProperty(type, false, type, made) != CStatus::OK) { Report("the settings property could not be added\n", true); return CStatus::Fail; }
         found = made.GetRef();
+        for (const auto& value : kept) { Parameter one(made.GetParameters().GetItem(value.first)); if (one.IsValid()) one.PutValue(value.second); }
     }
     CValueArray arguments(1);
     arguments[0] = CValue(found);
@@ -123,6 +140,12 @@ Sub VkSync()
     If vkNewImage And vkFile <> "" Then
         Set vkMade = Application.SICreateImageClip2(vkFile)
         Application.SIConnectShaderToCnxPoint vkMade(0).FullName, vkTexture.FullName & ".image", False
+        ' A panorama of light holds linear values: left at "color", Sycles reads them as sRGB and lights far brighter.
+        ' Chosen when the picture changes only, so that a choice made on the node afterwards stays.
+        vkSpace = "color"
+        vkEnding = LCase(Right(vkFile, 4))
+        If vkEnding = ".hdr" Or vkEnding = ".exr" Then vkSpace = "none"
+        Application.SetValue vkTexture.FullName & ".ColorSpace", vkSpace
     End If
 
     Set vkMapping = VkFeeding(vkTexture, "Vector")
@@ -278,6 +301,8 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"BounceLight", L"Ray traced bounce light", true);
     whole(L"BounceRays", L"Rays per pixel", 8, 1, 64);
     real(L"BounceStrength", L"Strength", 1.0, 0.0, 4.0);
+    flag(L"SkyShadows", L"Shadows from the HDR", true);
+    whole(L"SkyShadowLights", L"Lights made of its bright parts", 32, 8, 64);
     flag(L"RayReflections", L"Ray traced reflections", true);
     whole(L"ReflectionRays", L"Rays per rough pixel", 4, 1, 32);
     flag(L"ScreenReflections", L"Screen space reflections", true);
@@ -300,13 +325,14 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"GroundShadow", L"GroundHeight"});
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength"});
+    group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
     group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     return CStatus::OK;
 }
 
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects"); }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"SkyShadows"); }
 
 // ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
 PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {

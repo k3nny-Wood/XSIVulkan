@@ -215,6 +215,9 @@ static void EnvironmentChecks(EnvironmentData& data) {
     PrepareEnvironment(flat, half);
     auto up = [&](float sign) { return half.diffuse[0][0] * 0.282095f + sign * half.diffuse[1][0] * 0.488603f; };
     Check(up(1.0f) > 0.4f && up(-1.0f) < 0.1f, "surfaces facing the bright sky get its light");
+    EnvironmentLevel values{1, 1, {0.02f, 0.5f, 2.0f}};
+    AsSrgbPicture(values);
+    Check(fabsf(values.rgb[0] - 0.001548f) < 1e-5f && fabsf(values.rgb[1] - 0.21404f) < 1e-4f && fabsf(values.rgb[2] - 4.9538f) < 1e-3f, "a sky read as sRGB, above 1 too");
 }
 
 // PBR materials, the environment and faked depth.
@@ -793,6 +796,85 @@ static void MatchChecks(unsigned fbo, BindFn bindF) {
         Check(at(0.0f, 0.0f).c[0] <= 1, "an area light lights one side only");
     }
     f.lightCount = 0;
+    // a sky with a small, very bright lamp in it, as in photographed surroundings: traced bounce light, with nothing in
+    // the way, has to give the surface as much as the plain environment lighting does, and that what the sky holds
+    {
+        EnvironmentLevel sky{1024, 512, std::vector<float>(size_t(1024) * 512 * 3, 0.1f)};
+        const double toLamp[3] = {0.5, 0.5, std::sqrt(0.5)};
+        double arriving = 0;   // irradiance on the surface, which faces +Z
+        for (int y = 0; y < sky.height; ++y)
+            for (int x = 0; x < sky.width; ++x) {
+                const double phi = ((x + 0.5) / sky.width - 0.5) * 2 * pi, theta = (y + 0.5) / sky.height * pi, s = std::sin(theta);
+                const double d[3] = {s * std::sin(phi), std::cos(theta), -s * std::cos(phi)};
+                float* texel = &sky.rgb[(size_t(y) * sky.width + x) * 3];
+                if (d[0] * toLamp[0] + d[1] * toLamp[1] + d[2] * toLamp[2] > std::cos(2.0 * pi / 180)) texel[0] = texel[1] = texel[2] = 5000.0f;
+                if (d[2] > 0) arriving += texel[0] * d[2] * s * (2 * pi / sky.width) * (pi / sky.height);
+            }
+        EnvironmentData lit;
+        PrepareEnvironment(sky, lit);
+        std::vector<EnvironmentImage> blurred;
+        for (const EnvironmentLevel& l : lit.specular) blurred.push_back({l.width, l.height, l.rgb.data()});
+        const EnvironmentImage seen{lit.background.width, lit.background.height, lit.background.rgb.data()};
+        Check(InteropSetEnvironment(blurred.data(), int(blurred.size()), &lit.diffuse[0][0], seen, err), "the sky with a lamp uploads");
+        f.post.toneMap = 2; f.exposure = -3.0f; f.showBackground = 0;
+        draw(floor_);
+        const int plain = at(0.0f, 0.0f).c[0];
+        const double want = screen(albedo * arriving / pi / 8);
+        printf("bright lamp in the sky: %d, the sky holds %.0f", plain, want);
+        Check(std::abs(plain - want) <= 12, "environment lighting gives what the sky holds");
+        if (InteropHasRayTracing()) {
+            f.bounceRays = 8; f.bounceStrength = 1.0f; draw(floor_);
+            const int traced = at(0.0f, 0.0f).c[0];
+            printf(", with traced bounce light %d", traced);
+            Check(std::abs(traced - plain) <= 4, "traced bounce light keeps the brightness of a sky with a bright lamp");
+            f.bounceRays = 0;
+            // the lamp as a light of its own, casting a shadow: a small square hangs between it and the middle of the surface
+            double fromLamps = 0;
+            for (size_t i = 0; i + 8 <= lit.lamps.size(); i += 8) fromLamps += lit.lamps[i + 6] > 0 ? lit.lamps[i + 4] * (std::max)(0.0f, lit.lamps[i + 2]) : 0;
+            Check(lit.lamps.size() >= 8 * 8 && lit.lamps.size() <= 32 * 8 && std::abs(fromLamps - arriving / pi) < 0.2 * arriving / pi, "the lamp becomes lights that hold its brightness");
+            InteropSetSkyLights(lit.lamps.data(), int(lit.lamps.size() / 8), &lit.rest[0][0], lit.lampThreshold);
+            const float over = 0.4f * 0.5f / std::sqrt(0.5f), half = 0.12f;   // where the line to the lamp passes at height 0.4
+            const float square[32] = {over - half, over - half, 0.4f, 0, 0, 1, 0, 0,  over + half, over - half, 0.4f, 0, 0, 1, 1, 0,
+                                      over + half, over + half, 0.4f, 0, 0, 1, 1, 1,  over - half, over + half, 0.4f, 0, 0, 1, 0, 1};
+            Check(InteropSetMesh(91, square, 4, two, 6, err), "the square uploads");
+            const DrawItem hanging = Item(91, 0, 0, 0);
+            auto both = [&] {
+                bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                Check(InteropRender(f, {floor_, hanging}, err), "sky shadow frame renders");
+            };
+            for (int rays = 0; rays <= 8; rays += 8) {
+                f.bounceRays = rays;
+                f.skyShadows = 0; both();
+                const int without = at(0.0f, 0.0f).c[0];
+                f.skyShadows = 32; both();
+                const int shaded = at(0.0f, 0.0f).c[0], open = at(-0.6f, -0.6f).c[0];
+                printf("\nsky shadows (bounce rays %d): in the open %d (want %.0f), under the square %d, without sky shadows %d", rays, open, want, shaded, without);
+                Check(std::abs(open - plain) <= 5, "sky shadows leave the brightness in the open as it was");
+                Check(shaded < plain / 3, "something in the lamp's way casts its shadow");
+            }
+            // the sky turned: the shadow goes where the lamp went
+            const float turn = 0.5f, cs = std::cos(turn), sn = std::sin(turn);
+            const float lamp[3] = {cs * 0.5f - sn * std::sqrt(0.5f), 0.5f, cs * std::sqrt(0.5f) + sn * 0.5f};
+            const float px = 0.4f * lamp[0] / lamp[2], py = 0.4f * lamp[1] / lamp[2];
+            const float moved[32] = {px - half, py - half, 0.4f, 0, 0, 1, 0, 0,  px + half, py - half, 0.4f, 0, 0, 1, 1, 0,
+                                     px + half, py + half, 0.4f, 0, 0, 1, 1, 1,  px - half, py + half, 0.4f, 0, 0, 1, 0, 1};
+            f.environmentRotation = turn; f.skyShadows = 32; f.bounceRays = 0;
+            Check(InteropSetMesh(91, moved, 4, nullptr, 0, err), "the square moves");
+            both();
+            const int followed = at(0.0f, 0.0f).c[0];
+            Check(InteropSetMesh(91, square, 4, nullptr, 0, err), "the square moves back");
+            both();
+            const int missed = at(0.0f, 0.0f).c[0];
+            printf(", turned sky: under the moved square %d, with the square left behind %d", followed, missed);
+            Check(followed < plain / 3 && missed > followed * 3, "a turned sky turns its shadows");
+            f.environmentRotation = 0.0f;
+            InteropRemoveMesh(91);
+            f.bounceRays = 0; f.skyShadows = 0;
+        }
+        printf("\n");
+        f.exposure = 0.0f; f.showBackground = 1;
+        Check(InteropSetEnvironment(levels.data(), int(levels.size()), &dark.diffuse[0][0], behind, err), "the black sky is back");
+    }
     // view transforms
     const std::wstring sycles = std::wstring(_wgetenv(L"USERPROFILE") ? _wgetenv(L"USERPROFILE") : L"") + L"\\Autodesk\\Softimage_2015_SP2\\Addons\\Sycles_v2\\";
     const std::wstring library = sycles + L"Application\\Plugins\\bin\\nt-x86-64\\OpenColorIO_2_3.dll", config = sycles + L"Data\\colormanagement\\config.ocio";

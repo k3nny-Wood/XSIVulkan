@@ -24,12 +24,15 @@ vec3 skyAlong(vec3 direction, float blur) {
     return textureLod(environmentMap, panoramaAt(turned(direction)), blur * scene.environment.w).rgb * scene.environment.y;
 }
 
+bool metSky;   // whether the last radianceAlong left the scene
+
 // linear light arriving from `direction`: what the ray hits, lit by the scene's lights (with shadow rays), or the sky
 vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     rayQueryEXT query;
     rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0x01, from, 0.0, direction, 1e30);   // (glass: mask 2, unseen here)
     while (rayQueryProceedEXT(query)) {}
-    if (rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT) return skyAlong(direction, skyBlur);
+    metSky = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    if (metSky) return skyAlong(direction, skyBlur);
     const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
     const uint first = s.range.x + 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
     const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
@@ -51,7 +54,20 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     const float t = rayQueryGetIntersectionTEXT(query, true);
     const vec3 p = from + direction * t + n * scene.sizes.x * 0.0015;
     const vec3 seen = (scene.view * vec4(p, 1.0)).xyz, viewNormal = normalize(mat3(scene.view) * n);
-    vec3 light = scene.environment.x > 0.5 ? irradiance(viewNormal) : vec3(kAmbient);
+    vec3 light = scene.environment.x > 0.5 ? restIrradiance(viewNormal) : vec3(kAmbient);
+    const int lamps = scene.environment.x > 0.5 ? int(scene.skyInfo.x) : 0;
+    if (lamps > 0) {   // the share of the sky's bright parts in sight, judged by a few of them
+        float all = 0.0, open = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            const int i = (k * lamps + lamps / 2) / 4;
+            const vec3 d = unturned(scene.skyLamps[2 * i].xyz);
+            const float w = max(dot(n, d), 0.0) * dot(scene.skyLamps[2 * i + 1].rgb, vec3(0.2126, 0.7152, 0.0722));
+            if (w <= 0.0) continue;
+            all += w;
+            if (!blocked(p, d, 1e30)) open += w;
+        }
+        light += lampLight(viewNormal) * (all > 0.0 ? open / all : 1.0);
+    }
     const int count = int(scene.info.z);
     for (int i = 0; i < count; ++i) {
         float reach;

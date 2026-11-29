@@ -20,6 +20,8 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     mat4 view;
     vec4 trace;         // bounce light on, ray traced reflections on, rays per pixel for each
     vec4 trace2;        // x: bounce light strength
+    vec4 skyInfo;       // x: lights made of the sky's bright parts (0: no sky shadows), y: where "bright" begins
+    vec4 skyLamps[128]; // pairs: direction in the panorama and angular radius; irradiance / pi
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
 layout(set = 1, binding = 2) uniform sampler2D panorama;         // full resolution
@@ -44,7 +46,13 @@ vec3 turned(vec3 d) {
     return vec3(c * d.x + s * d.z, d.y, c * d.z - s * d.x);
 }
 vec2 panoramaAt(vec3 d) { return vec2(atan(d.x, -d.z) / (2.0 * kPi) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / kPi); }
-vec3 irradiance(vec3 n) {   // diffuse light from the environment for this normal, divided by pi
+vec3 unturned(vec3 d) {   // from the panorama back to the world
+    const float c = cos(scene.environment.z), s = sin(scene.environment.z);
+    return vec3(c * d.x - s * d.z, d.y, c * d.z + s * d.x);
+}
+// diffuse light from the smooth sky for this normal, divided by pi: all of the environment, but for the bright parts
+// when those are lights of their own
+vec3 restIrradiance(vec3 n) {
     const vec3 d = turned(toWorld(n));
     const float x = d.x, y = d.y, z = d.z;
     float basis[9] = float[9](0.282095, 0.488603 * y, 0.488603 * z, 0.488603 * x, 1.092548 * x * y, 1.092548 * y * z,
@@ -53,6 +61,15 @@ vec3 irradiance(vec3 n) {   // diffuse light from the environment for this norma
     for (int i = 0; i < 9; ++i) sum += scene.harmonics[i].rgb * basis[i];
     return max(sum, vec3(0.0)) * scene.environment.y;
 }
+vec3 lampLight(vec3 n) {   // the same from the lights made of the bright parts, with nothing in their way
+    const int count = int(scene.skyInfo.x);
+    if (count == 0) return vec3(0.0);
+    const vec3 d = turned(toWorld(n));
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < count; ++i) sum += scene.skyLamps[2 * i + 1].rgb * max(dot(d, scene.skyLamps[2 * i].xyz), 0.0);
+    return sum * scene.environment.y;
+}
+vec3 irradiance(vec3 n) { return restIrradiance(n) + lampLight(n); }   // the whole environment
 vec3 reflected(vec3 r, float roughness) {
     return textureLod(environmentMap, panoramaAt(turned(toWorld(r))), roughness * scene.environment.w).rgb * scene.environment.y;
 }

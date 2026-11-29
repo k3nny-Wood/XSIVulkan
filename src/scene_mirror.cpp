@@ -1148,6 +1148,7 @@ struct CyclesSky {
     std::wstring path;
     float colour[3] = {0.8f, 0.8f, 0.8f};
     float strength = 1.0f, rotation = 0.0f;
+    bool srgb = true;             // the texture's Color Space is "color": its values are converted from sRGB
     std::string note;             // why a background object is not shown, or what of it is left out
 };
 
@@ -1179,6 +1180,8 @@ CyclesSky ReadCyclesSky(const X3DObject& object) {
     if (!clip.IsValid()) { sky.note = name + ": the environment texture has no image"; return sky; }
     sky.clip = clipRef;
     sky.path = clip.GetFileName().GetWideString();
+    const Parameter space(settings.GetItem(L"ColorSpace"));
+    if (space.IsValid()) sky.srgb = CString(space.GetValue()) != L"none";
     const Parameter projection(settings.GetItem(L"Projection"));
     if (projection.IsValid() && CString(projection.GetValue()) != L"equirectangular") sky.note = name + ": only the equirectangular projection is supported";
     const Shader mapping = SourceShader(Parameter(settings.GetItem(L"Vector")));
@@ -1195,13 +1198,13 @@ CyclesSky ReadCyclesSky(const X3DObject& object) {
 }
 
 // A panorama in a format other than .hdr, read through Softimage: 8 bits, so nothing brighter than white.
-bool LoadThroughClip(const CRef& ref, EnvironmentLevel& panorama, std::string& why) {
+bool LoadThroughClip(const CRef& ref, EnvironmentLevel& panorama, bool srgb, std::string& why) {
     ImageClip2 clip(ref);
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
     if (!clip.IsValid() || !ReadImage(clip, rgba, w, h, why)) return false;
     float linear[256];
-    for (int i = 0; i < 256; ++i) { const float c = i / 255.0f; linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+    for (int i = 0; i < 256; ++i) { const float c = i / 255.0f; linear[i] = !srgb ? c : c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
     panorama = EnvironmentLevel{w, h, std::vector<float>(size_t(w) * h * 3)};
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x)
@@ -1271,7 +1274,10 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
         file = sky.path;
         key = L"cycles|" + file;
         if (!sky.clip.IsValid()) for (float c : sky.colour) key += L"|" + std::to_wstring(c);
+        else key += sky.srgb ? L"|sRGB" : L"|as stored";
     }
+    const int lamps = frame.skyShadows > 0 ? frame.skyShadows : 32;
+    key += L"|" + std::to_wstring(lamps);
     if (key == g_environmentFile) return true;
     g_environmentFile = key;
     InteropClearEnvironment();
@@ -1285,18 +1291,22 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
         shown = "of one colour";
     } else {
         if (file.empty()) return true;
-        if (!LoadHdr(file, panorama, why)) {
+        if (LoadHdr(file, panorama, why)) {
+            if (sky.found && sky.srgb) { AsSrgbPicture(panorama); shown += " (Color Space \"color\": converted from sRGB, as Sycles renders it)"; }
+        } else {
             std::string other;
-            if (!sky.found || !LoadThroughClip(sky.clip, panorama, other)) { Report("environment " + shown + " NOT loaded: " + why + (other.empty() ? std::string() : "; " + other) + "\n", true); return true; }
+            if (!sky.found || !LoadThroughClip(sky.clip, panorama, sky.srgb, other)) { Report("environment " + shown + " NOT loaded: " + why + (other.empty() ? std::string() : "; " + other) + "\n", true); return true; }
             shown += " (not read as .hdr: loaded with 8 bits, nothing brighter than white)";
         }
-        PrepareEnvironment(panorama, data);
+        PrepareEnvironment(panorama, data, lamps);
     }
     if (sky.found) shown = "from the Cycles background: " + shown;
     std::vector<EnvironmentImage> levels;
     for (const EnvironmentLevel& l : data.specular) levels.push_back({l.width, l.height, l.rgb.data()});
     const EnvironmentImage behind{data.background.width, data.background.height, data.background.rgb.data()};
     if (!InteropSetEnvironment(levels.data(), int(levels.size()), &data.diffuse[0][0], behind, err)) return false;
+    InteropSetSkyLights(data.lamps.data(), int(data.lamps.size() / 8), &data.rest[0][0], data.lampThreshold);
+    if (!data.lamps.empty()) shown += ", " + std::to_string(data.lamps.size() / 8) + " shadow lights";
     char line[100];
     snprintf(line, sizeof line, " %dx%d, prepared in %.0f ms\n", panorama.width, panorama.height, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     Report("environment " + shown + line, true);
@@ -1375,6 +1385,7 @@ void MirrorEffects(ViewFrame& frame) {
     frame.reflectionRays = on(L"RayReflections", true) ? int(number(L"ReflectionRays", 4)) : 0;
     frame.bounceRays = on(L"BounceLight", true) ? int(number(L"BounceRays", 8)) : 0;
     frame.bounceStrength = float(number(L"BounceStrength", 1.0));
+    frame.skyShadows = on(L"SkyShadows", true) ? int(number(L"SkyShadowLights", 32)) : 0;
     frame.refraction = on(L"Refraction", true) ? 1 : 0;
     frame.refractionRays = on(L"RayRefraction", true) ? int(number(L"RefractionRays", 4)) : 0;
     MirrorPostEffects(frame.post);

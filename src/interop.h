@@ -56,6 +56,7 @@ struct ViewFrame {
     int groundShadow;      // a ground plane that shows only shadows
     int bounceRays;        // ray traced bounce light: rays per half-resolution pixel (replaces the ambient light)
     float bounceStrength;
+    int skyShadows;        // the environment's bright parts cast ray traced shadows: how many lights they become, 0 off
     int reflectionRays;    // ray traced reflections on PBR surfaces: rays per rough pixel (instead of the screen space ones)
     int refraction;        // 1: surfaces with `transmission` show what is behind them, bent (0: they are drawn opaque)
     int refractionRays;    // refraction by ray tracing: rays per rough pixel; 0: from the picture (screen space)
@@ -105,6 +106,10 @@ void InteropClearTextures();
 // The HDR environment (see environment.h): mip levels of 3 floats per pixel, and the diffuse harmonics.
 struct EnvironmentImage { int width, height; const float* rgb; };
 bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const float diffuse[27], const EnvironmentImage& background, std::string& err);
+// The environment's bright parts as lights that cast shadows (8 floats each: direction in the panorama, angular radius,
+// irradiance / pi, 0; at most 64), the diffuse harmonics of the rest of the sky, and the luminance where "bright"
+// begins. Belongs to the environment set last.
+void InteropSetSkyLights(const float* lights, int count, const float rest[27], float threshold);
 void InteropClearEnvironment();
 
 // The table tone map 3 looks colours up in: size^3 colours, red changing fastest (see color_lut.h).
