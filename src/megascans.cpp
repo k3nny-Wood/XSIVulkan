@@ -175,6 +175,23 @@ Function VkMeshes()
     Set VkMeshes = Application.ActiveProject.ActiveScene.Root.FindChildren("*", "polymsh", "", True)
 End Function
 
+' Bridge's meshes are in centimetres and the importers copy the numbers across; a Softimage unit is 10 cm.
+' Only what the import added at the top is scaled (position and size): everything under it follows.
+Sub VkToSoftimageUnits(vkBefore)
+    For Each vkObject In Application.ActiveProject.ActiveScene.Root.FindChildren("*", "", "", True)
+        If Not vkBefore.Exists(CStr(vkObject.ObjectID)) Then
+            If vkBefore.Exists(CStr(vkObject.Parent.ObjectID)) Or vkObject.Parent.FullName = Application.ActiveProject.ActiveScene.Root.FullName Then
+                For Each vkAxis In Array("x", "y", "z")
+                    Set vkScaleBy = vkObject.Kinematics.Local.Parameters("scl" & vkAxis)
+                    vkScaleBy.Value = vkScaleBy.Value * 0.1
+                    Set vkPlace = vkObject.Kinematics.Local.Parameters("pos" & vkAxis)
+                    vkPlace.Value = vkPlace.Value * 0.1
+                Next
+            End If
+        End If
+    Next
+End Sub
+
 Function VkSelectedMeshes()
     Set vkFound = CreateObject("Scripting.Dictionary")
     For Each vkItem In Application.Selection
@@ -236,8 +253,9 @@ Sub VkBuild()
     Else
         For Each vkEntry In vkMeshFiles
             Set vkBefore = CreateObject("Scripting.Dictionary")
-            For Each vkObject In VkMeshes()
-                vkBefore.Add CStr(vkObject.ObjectID), True
+            vkBefore(CStr(Application.ActiveProject.ActiveScene.Root.ObjectID)) = True   ' (assigned: the search can name one twice)
+            For Each vkObject In Application.ActiveProject.ActiveScene.Root.FindChildren("*", "", "", True)
+                vkBefore(CStr(vkObject.ObjectID)) = True
             Next
             vkKind = LCase(Right(vkEntry, 4))
             On Error Resume Next
@@ -250,6 +268,7 @@ Sub VkBuild()
             End If
             If Err.Number <> 0 Then VkLog "could not import " & vkEntry & ": " & Err.Description : Err.Clear
             On Error GoTo 0
+            VkToSoftimageUnits vkBefore
             For Each vkObject In VkMeshes()
                 If Not vkBefore.Exists(CStr(vkObject.ObjectID)) Then
                     VkDropMaterialClusters vkObject
@@ -263,8 +282,8 @@ Sub VkBuild()
         Set vkTargets = VkSelectedMeshes()
         If vkTargets.Count = 0 Then
             Set vkGrid = Application.CreatePrim("Grid", "MeshSurface", vkName)
-            Application.SetValue vkGrid.FullName & ".grid.ulength", 200
-            Application.SetValue vkGrid.FullName & ".grid.vlength", 200
+            Application.SetValue vkGrid.FullName & ".grid.ulength", 20
+            Application.SetValue vkGrid.FullName & ".grid.vlength", 20
             vkTargets.Add CStr(vkGrid.ObjectID), vkGrid
         End If
     End If
@@ -344,7 +363,10 @@ Sub VkBuild()
     If vkMaps.Exists("displacement") And Not vkHigh Then
         Set vkHeight = VkNode("Displacement", "cycDisplacement")
         Application.SetValue vkHeight.FullName & ".Midlevel", 0.5
-        Application.SetValue vkHeight.FullName & ".Scale", 1
+        ' 1 cm of relief: on an imported model the object's own 0.1 scale already applies to it
+        vkSize = 0.1
+        If vkModel Then vkSize = 1
+        Application.SetValue vkHeight.FullName & ".Scale", vkSize
         VkWire VkPicture("displacement", False).FullName & ".outColor", vkHeight.FullName & ".Height"
         VkWire vkHeight.FullName & ".outDisplacement", vkPath & ".displacement"
     End If

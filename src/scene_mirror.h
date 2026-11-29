@@ -35,5 +35,9 @@ bool MirrorBackgroundValues(std::wstring& file, double& strength, double& rotati
 // Shadows, occlusion, reflections and bounce light, from the scene root's XsiVkEffects property (defaults without it).
 void MirrorEffects(ViewFrame& frame);
 
+// Match Cycles (XsiVkEffects, on unless switched off; only when the scene renders with Cycles): called last, sets the
+// exposure and view transform of the render's colour management. MirrorLights and MirrorEnvironment follow it too.
+bool MirrorMatchCycles(ViewFrame& frame, std::string& err);
+
 // What XSI should still draw itself, as wireframe: selected objects and everything that is not a polygon mesh.
 XSI::CRefArray MirrorOverlayObjects();

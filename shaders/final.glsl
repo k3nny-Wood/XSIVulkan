@@ -284,7 +284,8 @@ void main() {
         }
     }
     if (cover > 0.5) {   // the HDR picture, darkened on the screen's scale by the ground shadow
-        if (dark > 0.0) leaveShown(toScreen(filmic(behind)) * (1.0 - dark), 1.0);
+        if (scene.shadowing.w > 0.5) leave(behind * (1.0 - dark), 1.0);   // the view transform comes after: darkened as light
+        else if (dark > 0.0) leaveShown(toScreen(filmic(behind)) * (1.0 - dark), 1.0);
         else leave(behind, 1.0);
     } else leaveShown(vec3(0.0), dark > 0.004 ? dark : 0.0);   // darkens the host's own background
 }

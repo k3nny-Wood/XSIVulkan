@@ -299,7 +299,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         std::string err;
         bool ok = MirrorSync(items, err, &work);
         synced = NowMs();
-        if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err); }
+        if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
         ok = ok && InteropRender(f, items, err);
         rendered = NowMs();
         if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }

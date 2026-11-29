@@ -8,17 +8,25 @@
 constexpr int kMaxLights = 16;
 
 struct SceneLight {        // world space
-    int type;              // 0 point, 1 infinite, 2 spot (XSI's numbering; anything else is treated as infinite)
+    int type;              // 0 point, 1 infinite, 2 spot (XSI's numbering), 3 area (physical only); else as infinite
     float color[3];
     float position[3];
     float direction[3];    // the way the light shines
     float cosHalfCone;     // spot only
+    // As a path tracer measures light (see match_cycles.h). All zero: the plain light above, as bright at any distance.
+    int physical;          // color is the light arriving (irradiance) / pi, for a point or spot at distance 1
+    float blend;           // spot: how much of the cone, from its rim inwards, the light fades in over (0..1)
+    float radius;          // point, spot: coming closer than this adds nothing
+    float axisU[3], axisV[3];   // area: half of each side; the light leaves along `direction`
+    float area;            // area: the size of the glowing surface in world units
+    float spreadTan, spreadScale;   // area lights sending light into less than the half space; scale 0: all of it
 };
 
 // Effects on the finished picture (after ISX's). All zero: none, and the picture is not touched.
 struct PostEffects {
     int antiAliasing;            // FXAA
-    int toneMap;                 // PBR light to the screen: 0 ACES (as without effects), 1 AgX, 2 standard (clipped)
+    int toneMap;                 // PBR light to the screen: 0 ACES (as without effects), 1 AgX, 2 standard (clipped),
+                                 // 3 the colour table (InteropSetColourTable), 4 raw (not encoded for the screen)
     float bloom, bloomThreshold, bloomRadius;     // strength (0: off); how bright before the tone map; 0 tight .. 1 wide
     float flare, flareStreak, flareThreshold;     // lens flare strength (0: off), anamorphic streak, threshold without bloom
     float depthOfField, focusDistance;            // strength (0: off); distance in focus (0: what is in the middle)
@@ -98,6 +106,9 @@ void InteropClearTextures();
 struct EnvironmentImage { int width, height; const float* rgb; };
 bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const float diffuse[27], const EnvironmentImage& background, std::string& err);
 void InteropClearEnvironment();
+
+// The table tone map 3 looks colours up in: size^3 colours, red changing fastest (see color_lut.h).
+bool InteropSetColourTable(const float* rgb, int size, std::string& err);
 
 // Renders the items and composites them into the bound GL framebuffer at the current viewport, with depth,
 // leaving the GL state as it found it. Pixels no mesh covers keep what the host drew.

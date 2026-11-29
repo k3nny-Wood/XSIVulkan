@@ -9,7 +9,7 @@ if not exist build\test mkdir build\test
 if not exist build\plugin mkdir build\plugin
 if not defined PLUGDIR set "PLUGDIR=workgroup\Addons\XsiVulkanViewport\Application\Plugins"
 if not exist "%PLUGDIR%" mkdir "%PLUGDIR%"
-set "COMMON=src\gl_api.cpp src\interop.cpp src\environment.cpp"
+set "COMMON=src\gl_api.cpp src\interop.cpp src\environment.cpp src\color_lut.cpp src\match_cycles.cpp"
 
 cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /wd4100 /I third_party\vulkan /I src /Fo:build\test\ src\interop_test.cpp %COMMON% /Fe:build\interop_test.exe /link opengl32.lib user32.lib gdi32.lib
 if errorlevel 1 goto fail

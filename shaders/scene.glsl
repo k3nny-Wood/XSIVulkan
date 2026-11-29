@@ -1,5 +1,8 @@
 // What every pass knows about the view (included by tools/mkshaders.py). Matches SceneBlock in interop.cpp.
-struct Light { vec4 positionType; vec4 directionCone; vec4 color; };   // view space; w: type, cosine of half the cone; color.w: first shadow layer, -1 none
+// view space; w: type, cosine of half the cone; color.w: first shadow layer, -1 none. shape: 1 for light measured as
+// a path tracer does, spot blend, tan of half the spread, spread scale (0: none). axisU, axisV: half sides of an area
+// light; their w: radius of a point light, area of an area light
+struct Light { vec4 positionType; vec4 directionCone; vec4 color; vec4 shape; vec4 axisU; vec4 axisV; };
 layout(std140, set = 1, binding = 0) uniform Scene {
     mat4 projection;
     mat4 inverseProjection;
@@ -58,15 +61,50 @@ vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)
 vec3 toScreen(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
 vec3 filmic(vec3 c) { return clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), 0.0, 1.0); }
 
-// direction to light i from p, and how much of it arrives (a spot's cone)
+// A glowing rectangle, one sided. Exact for light falling on a surface that sees all of it (Lambert's formula for a
+// polygon): the direction it effectively comes from, and `reach` such that color * reach * dot(n, l) is what arrives.
+vec3 towardsArea(Light light, vec3 p, out float reach) {
+    const vec3 centre = light.positionType.xyz, d = light.directionCone.xyz, u = light.axisU.xyz, v = light.axisV.xyz;
+    const vec3 to = centre - p;
+    reach = 0.0;
+    if (dot(-to, d) <= 0.0 || light.axisV.w <= 0.0) return -d;   // behind it
+    const vec3 corners[4] = vec3[4](normalize(to - u - v), normalize(to + u - v), normalize(to + u + v), normalize(to - u + v));
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < 4; ++k) {
+        const vec3 a = corners[k], b = corners[(k + 1) % 4], c = cross(a, b);
+        const float s = length(c);
+        if (s > 1e-7) sum += c * (atan(s, dot(a, b)) / s);
+    }
+    if (dot(sum, to) < 0.0) sum = -sum;
+    const float size = length(sum);
+    if (size <= 1e-9) return normalize(to);
+    reach = size / (2.0 * kPi * light.axisV.w);
+    if (light.shape.w > 0.0) {   // a narrower spread: the share that comes this way, averaged over the surface
+        float weights = 0.0, kept = 0.0;
+        for (int k = 0; k < 16; ++k) {
+            const vec3 from = centre + u * (float(k % 4) * 0.5 - 0.75) + v * (float(k / 4) * 0.5 - 0.75) - p;
+            const float far = dot(from, from), along = clamp(dot(-from, d) / sqrt(far), 0.0, 1.0), w = along / far;
+            weights += w;
+            kept += w * max((light.shape.z - sqrt(max(1.0 - along * along, 0.0)) / max(along, 1e-4)) * light.shape.w, 0.0);
+        }
+        reach *= weights > 0.0 ? kept / weights : 0.0;
+    }
+    return sum / size;
+}
+
+// direction to light i from p, and how much of it arrives (distance, a spot's cone)
 vec3 towardsLight(int i, vec3 p, out float reach) {
     const Light light = scene.lights[i];
     const int type = int(light.positionType.w + 0.5);
-    const vec3 l = type == 0 || type == 2 ? normalize(light.positionType.xyz - p) : -light.directionCone.xyz;
+    if (type == 3) return towardsArea(light, p, reach);
+    const bool placed = type == 0 || type == 2, physical = light.shape.x > 0.5;
+    const vec3 to = light.positionType.xyz - p;
+    const vec3 l = placed ? normalize(to) : -light.directionCone.xyz;
     reach = 1.0;
     if (type == 2) {   // a soft rim over the outer part of the cone, however narrow it is
         const float edge = light.directionCone.w;
-        reach = smoothstep(edge, edge + max((1.0 - edge) * 0.15, 1e-5), dot(-l, light.directionCone.xyz));
+        reach = smoothstep(edge, edge + max((1.0 - edge) * (physical ? light.shape.y : 0.15), 1e-5), dot(-l, light.directionCone.xyz));
     }
+    if (physical && placed) reach /= max(dot(to, to), max(light.axisU.w * light.axisU.w, 1e-8));   // inverse square
     return l;
 }

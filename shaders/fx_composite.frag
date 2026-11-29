@@ -1,7 +1,7 @@
 #version 450
 // Depth of field and bokeh, the tone map, the glow laid over, colour correction (after ISX's).
 // inputs: picture, half size picture, depth, depth of the see-through surfaces, glow
-// p0: size, tone map (0 ACES, 1 AgX, 2 standard), glow on; p1: depth of field strength, focus distance (0: the centre),
+// p0: size, tone map (0 ACES, 1 AgX, 2 standard, 3 the table in inputs[5], 4 raw), glow on; p1: depth of field strength, focus distance (0: the centre),
 // bokeh on, blades; p2: bokeh highlights, colour correction on, see-through on, hue (radians)
 // p3: brightness, contrast, gamma, saturation; p4: vibrance, temperature, tint; p5: channel gains
 #include "fx.glsl"
@@ -12,9 +12,24 @@ vec3 agx(vec3 v) {
     v = clamp(log2(into * max(v, vec3(1e-10))), -12.47393, 4.026069);
     return clamp(back * agxContrast((v + 12.47393) / 16.499999), 0.0, 1.0);   // already encoded for the screen
 }
+// a renderer's view transform from a table (color_lut.h): logarithmic axes, one slice per blue, side by side
+vec3 entry(ivec3 i) { return texelFetch(inputs[5], ivec2(i.b * 65 + i.r, i.g), 0).rgb; }
+vec3 looked(vec3 c) {
+    const float n = 65.0, floor_ = 1.0 / 1024.0, top = 256.0;
+    const vec3 at_ = clamp(log2((max(c, vec3(0.0)) + floor_) / floor_) / log2((top + floor_) / floor_), 0.0, 1.0) * (n - 1.0);
+    const ivec3 low = ivec3(min(floor(at_), vec3(n - 2.0)));
+    const vec3 f = at_ - vec3(low);
+    // between the four corners of the tetrahedron around the point, so that greys are made from greys alone
+    const ivec3 first = f.r >= f.g ? (f.r >= f.b ? ivec3(1, 0, 0) : ivec3(0, 0, 1)) : (f.g >= f.b ? ivec3(0, 1, 0) : ivec3(0, 0, 1));
+    const ivec3 last = f.r < f.g ? (f.r < f.b ? ivec3(1, 0, 0) : ivec3(0, 0, 1)) : (f.g < f.b ? ivec3(0, 1, 0) : ivec3(0, 0, 1));   // the axis of the smallest part
+    const float most = max(f.r, max(f.g, f.b)), least = min(f.r, min(f.g, f.b)), middle = f.r + f.g + f.b - most - least;
+    return (1.0 - most) * entry(low) + (most - middle) * entry(low + first) + (middle - least) * entry(low + ivec3(1) - last) + least * entry(low + ivec3(1));
+}
 vec3 toneMapped(vec3 c) {
     const int which = int(fx.p[0].z + 0.5);
     if (which == 1) return agx(c);
+    if (which == 3) return looked(c);
+    if (which == 4) return clamp(c, 0.0, 1.0);
     return toScreen(which == 0 ? filmic(c) : clamp(c, 0.0, 1.0));
 }
 vec3 corrected(vec3 c) {

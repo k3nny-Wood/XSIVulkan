@@ -3,6 +3,7 @@
 #include "gl_api.h"
 #include <vulkan/vulkan.h>
 #include "interop.h"
+#include "color_lut.h"
 #include "spirv.h"
 #include <cmath>
 #include <algorithm>
@@ -47,7 +48,7 @@ PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties_ =
 struct Push { float mvp[16]; float normal[3][4]; float color[4]; };   // 128 bytes: the size every device guarantees
 const VkFormat kFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT};   // colour, depth
 const GLenum kGlFormats[2] = {GL_RGBA8, GL_R32F};
-struct GpuLight { float positionType[4], directionCone[4], color[4]; };
+struct GpuLight { float positionType[4], directionCone[4], color[4], shape[4], axisU[4], axisV[4]; };
 constexpr int kShadowLayers = 8, kShadowSize = 2048;
 struct LightBlock {   // std140, as in scene.glsl
     float projection[16], inverseProjection[16], inverseView[16];
@@ -152,6 +153,8 @@ struct State {
     VkSampler sampler{}, environmentSampler{};
     std::map<std::array<uint32_t, kMaps>, VkDescriptorSet> materials;   // one set per combination of maps in use
     Texture environment, black, background;
+    Texture colourTable;   // a strip of slices, one for each blue
+    bool hasColourTable = false;
     int environmentLevels = 0;
     float harmonics[27] = {};
     VkDescriptorSetLayout setLayout{}, lightLayout{};
@@ -1197,6 +1200,12 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
         out.positionType[3] = float(in.type);
         out.directionCone[3] = in.cosHalfCone;
         out.color[3] = -1.0f;
+        out.shape[0] = in.physical ? 1.0f : 0.0f; out.shape[1] = in.blend; out.shape[2] = in.spreadTan; out.shape[3] = in.spreadScale;
+        for (int r = 0; r < 3; ++r) {
+            out.axisU[r] = v[r] * in.axisU[0] + v[4 + r] * in.axisU[1] + v[8 + r] * in.axisU[2];
+            out.axisV[r] = v[r] * in.axisV[0] + v[4 + r] * in.axisV[1] + v[8 + r] * in.axisV[2];
+        }
+        out.axisU[3] = in.radius; out.axisV[3] = in.area;
     }
     // what the effects need to know
     block.effects[0] = f.occlusion ? 1.0f : 0.0f; block.effects[1] = f.reflections ? 1.0f : 0.0f;
@@ -1227,9 +1236,9 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
                 const float fov = 92.0f * 3.14159265f / 180.0f;
                 LookAt(in.position, axes[face], ups[face], view); Perspective(fov, (std::max)(radius * 0.01f, 1e-4f), farZ, projection);
                 texel = 2.0f * std::tan(fov * 0.5f) / kShadowSize; grows = 1;
-            } else if (in.type == 2) {
+            } else if (in.type == 2 || in.type == 3) {   // an area light casts its shadows from its middle, over a wide cone
                 const float half = std::acos((std::max)(-1.0f, (std::min)(1.0f, in.cosHalfCone)));
-                const float fov = (std::max)(0.35f, (std::min)(2.6f, 2.0f * half + 0.1f));
+                const float fov = in.type == 3 ? 2.4f : (std::max)(0.35f, (std::min)(2.6f, 2.0f * half + 0.1f));
                 LookAt(in.position, direction, std::fabs(direction[1]) > 0.99f ? side : up, view); Perspective(fov, nearZ, farZ, projection);
                 texel = 2.0f * std::tan(fov * 0.5f) / kShadowSize; grows = 1;
             } else {
@@ -1306,12 +1315,13 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
         const FxValues half{{{float(bw), float(bh), 1.0f / w, 1.0f / h}}};
         pass(S.scatterPass, t.fbHalf, bw, bh, S.halfPipeline, t.halfSet, half);
     }
-    const FxValues composite{{{float(w), float(h), float(p.toneMap), glow ? 1.0f : 0.0f},
+    const FxValues composite{{{float(w), float(h), float(p.toneMap == 3 && !S.hasColourTable ? 2 : p.toneMap), glow ? 1.0f : 0.0f},
                               {depth ? p.depthOfField : 0.0f, p.focusDistance, p.bokeh ? 1.0f : 0.0f, p.bokeh ? std::floor(p.bokehBlades + 0.5f) : 0.0f},
                               {p.bokehHighlights, p.colourCorrect ? 1.0f : 0.0f, glass ? 1.0f : 0.0f, p.hue * 3.14159265f / 180.0f},
                               {p.brightness, p.contrast, p.gamma, p.saturation},
                               {p.vibrance, p.temperature, p.tint, 0},
                               {p.gain[0], p.gain[1], p.gain[2], 0}}};
+    SetInput(t.compositeSet, 5, S.linearClamp, S.hasColourTable ? S.colourTable.view : S.textures[0].view);
     pass(S.ldrPass, t.fbLdr, w, h, S.compositePipeline, t.compositeSet, composite);
     const FxValues present{{{float(w), float(h), p.antiAliasing ? 1.0f : 0.0f, p.chromaticAberration * 0.02f}, {p.vignette, (std::min)(p.vignetteSize, 0.95f), 0, 0}}};
     pass(S.presentPass, t.fbPresent, w, h, S.presentPipeline, t.presentSet, present);
@@ -1583,6 +1593,19 @@ bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const floa
 
 void InteropClearEnvironment() { S.environmentLevels = 0; }
 
+bool InteropSetColourTable(const float* rgb, int size, std::string& err) {
+    if (!rgb || size != kColourTableSize) { err = "the colour table has the wrong size"; return false; }
+    if (!InitVulkan(err)) return false;
+    std::vector<float> strip(size_t(size) * size * size * 3);   // slices side by side: x = blue * size + red, y = green
+    for (int b = 0; b < size; ++b)
+        for (int g = 0; g < size; ++g)
+            std::memcpy(&strip[(size_t(g) * size * size + size_t(b) * size) * 3], rgb + (size_t(b) * size + g) * size * 3, size_t(size) * 3 * sizeof(float));
+    const EnvironmentImage image{size * size, size, strip.data()};
+    if (!BuildEnvironment(S.colourTable, &image, 1, err)) return false;
+    S.hasColourTable = true;
+    return true;
+}
+
 bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::string& err) {
     if (f.width < 1 || f.height < 1) return true;
     if (!InitVulkan(err)) return false;
@@ -1636,6 +1659,7 @@ void InteropShutdown() {
         for (auto& t : S.textures) DestroyTexture(t.second);
         S.textures.clear();
         DestroyTexture(S.environment);
+        DestroyTexture(S.colourTable);
         DestroyTexture(S.black);
         DestroyTexture(S.background);
         for (VkPipeline p : {S.depthPipeline, S.shadowPipeline, S.occlusionPipeline, S.blurPipeline, S.finalPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);

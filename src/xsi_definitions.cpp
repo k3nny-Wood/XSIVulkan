@@ -264,6 +264,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     auto flag = [&](const wchar_t* name, const wchar_t* label, bool value) { property.AddParameter(name, CValue::siBool, saved, label, L"", value, p); };
     auto real = [&](const wchar_t* name, const wchar_t* label, double value, double low, double high) { property.AddParameter(name, CValue::siDouble, saved, label, L"", value, low, high, low, high, p); };
     auto whole = [&](const wchar_t* name, const wchar_t* label, LONG value, LONG low, LONG high) { property.AddParameter(name, CValue::siInt4, saved, label, L"", value, low, high, low, high, p); };
+    flag(L"MatchCycles", L"Match Cycles render", true);
     flag(L"Shadows", L"Shadows", true);
     whole(L"ShadowLights", L"Lights casting shadows", 3, 0, 8);
     real(L"ShadowSoftness", L"Softness", 2.0, 0.0, 16.0);
@@ -295,6 +296,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
         for (const wchar_t* name : names) layout.AddItem(name);
         layout.EndGroup();
     };
+    group(L"Cycles renderer: its lights, world, exposure and view transform", {L"MatchCycles"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"GroundShadow", L"GroundHeight"});
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength"});

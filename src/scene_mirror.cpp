@@ -23,6 +23,11 @@
 #include <xsi_matrix4.h>
 #include <xsi_model.h>
 #include <xsi_parameter.h>
+#include <xsi_pass.h>
+#include <xsi_passcontainer.h>
+#include <xsi_plugin.h>
+#include <xsi_project.h>
+#include <xsi_scene.h>
 #include <xsi_polygonmesh.h>
 #include <xsi_primitive.h>
 #include <xsi_property.h>
@@ -32,6 +37,8 @@
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
 #include "environment.h"
+#include "color_lut.h"
+#include "match_cycles.h"
 #include "scene_timing.h"
 #include <chrono>
 #include <cstdint>
@@ -58,6 +65,7 @@ struct Entry {
     std::vector<int> nodeUvSet;         // which of the mesh's UV properties each node uses, by its polygon's material
     bool visible = false, uploaded = false;
     unsigned long long positionsHash = 0;   // of the points last read
+    unsigned long long uvHash = 0;
     long subdivision = 0;   // the viewport's subdivision level, as XSI draws the wireframe
 };
 
@@ -521,6 +529,11 @@ unsigned long long Hash(const CDoubleArray& values) {
     return h;
 }
 
+const unsigned long long kUvSeed = 1469598103934665603ull;
+void Mix(unsigned long long& h, const CFloatArray& values) {
+    for (LONG i = 0; i < values.GetCount(); ++i) { const float v = values[i]; uint32_t bits; std::memcpy(&bits, &v, 4); h = (h ^ bits) * 1099511628211ull; }
+}
+
 // The level the viewports show (Geometry Approximation, which may be inherited; numpad + and - change it).
 long SubdivisionOf(const X3DObject& o) {
     CRef found;
@@ -545,8 +558,9 @@ bool WakeUserNormals(const CGeometryAccessor& acc) {
 }
 
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
-// otherwise only positions and normals are. With `onlyIfMoved` nothing more is done when no point has moved.
-bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false) {
+// otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
+// nor, with `watchUvs`, any UV.
+bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false, bool watchUvs = false) {
     const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
     if (!mesh.IsValid()) return true;
     if (topology || !e.uploaded) e.subdivision = SubdivisionOf(e.object);   // a change of the level arrives as a value change
@@ -558,10 +572,21 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
     CDoubleArray positions;
     acc.GetVertexPositions(positions);
     const unsigned long long hash = Hash(positions);
-    if (onlyIfMoved && !topology && hash == e.positionsHash) return true;
+    CRefArray uvSets = acc.GetUVs();
+    if (onlyIfMoved && !topology && hash == e.positionsHash) {
+        if (!watchUvs) return true;
+        unsigned long long uvs = kUvSeed;
+        for (LONG k = 0; k < uvSets.GetCount(); ++k) {
+            if (std::find(e.nodeUvSet.begin(), e.nodeUvSet.end(), int(k)) == e.nodeUvSet.end()) continue;
+            CFloatArray values;
+            CBitArray set;
+            ClusterProperty(uvSets[k]).GetValues(values, set);
+            Mix(uvs, values);
+        }
+        if (uvs == e.uvHash) return true;
+    }
 
     std::vector<uint32_t> indices;
-    CRefArray uvSets = acc.GetUVs();
     if (topology) {
         CLongArray triVertices, triNodes, triPolygons, polygonMaterials;
         acc.GetTriangleVertexIndices(triVertices);
@@ -625,12 +650,14 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         for (int k = 0; k < 3; ++k) { d[k] = float(positions[LONG(v * 3 + k)]); d[3 + k] = normals[LONG(n * 3 + k)]; }
     }
     // UVs: a cluster property's values come in node order, several numbers (u, v, w) each
+    unsigned long long uvHash = kUvSeed;
     for (LONG k = 0; k < uvSets.GetCount(); ++k) {
         if (std::find(e.nodeUvSet.begin(), e.nodeUvSet.end(), int(k)) == e.nodeUvSet.end()) continue;
         const ClusterProperty uv(uvSets[k]);
         CFloatArray values;
         CBitArray set;
         uv.GetValues(values, set);
+        Mix(uvHash, values);
         const LONG width = uv.GetValueSize();
         if (width < 2 || values.GetCount() < nodes * width) {
             static int told = 0;
@@ -651,7 +678,7 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         ++levels;
         Report(std::string("mesh ") + e.object.GetName().GetAsciiString() + " at subdivision level " + std::to_string(e.subdivision) + ": " + std::to_string(vertices) + " vertices, " + std::to_string(triangles) + " triangles\n", true);
     }
-    e.vertexCount = vertices; e.triangleCount = triangles; e.nodeCount = nodes; e.positionsHash = hash; e.uploaded = true;
+    e.vertexCount = vertices; e.triangleCount = triangles; e.nodeCount = nodes; e.positionsHash = hash; e.uvHash = uvHash; e.uploaded = true;
     return true;
 }
 
@@ -727,10 +754,8 @@ bool Rescan(std::string& err) {
             Other other{o, VisibilityOf(o), false};
             other.visible = IsVisible(other.visibility);
             other.background = o.GetType() == L"cyclesBackground";
-            if (other.background) {
-                const Property vis(o.GetProperties().GetItem(L"Visibility"));
-                if (vis.IsValid()) other.renderVisibility = Parameter(vis.GetParameters().GetItem(L"rendvis"));
-            }
+            const Property vis(o.GetProperties().GetItem(L"Visibility"));
+            if (vis.IsValid()) other.renderVisibility = Parameter(vis.GetParameters().GetItem(L"rendvis"));
             g_others.push_back(other);
             continue;
         }
@@ -768,7 +793,8 @@ bool Update(int what, std::string& err) {
 }
 
 // A redraw without any event while a mouse button is held: tools change things during a drag without telling anyone.
-// The selection says where to look; meshes whose points moved are updated.
+// The selection says where to look; meshes whose points moved are updated, and selected ones whose UVs did (the
+// texture editor moves those).
 bool UpdateDragged(std::string& err) {
     const std::set<uint32_t> selected = SelectedObjects(nullptr);
     bool otherSelected = false;   // a bone, control, lattice, curve...: it may be deforming any mesh
@@ -776,7 +802,7 @@ bool UpdateDragged(std::string& err) {
     for (auto& m : g_meshes) {
         Entry& e = m.second;
         if (!(selected.count(m.first) || otherSelected) || !e.visible || !e.object.IsValid()) continue;
-        if (!Upload(m.first, e, false, err, true)) return false;
+        if (!Upload(m.first, e, false, err, true, selected.count(m.first) != 0)) return false;
     }
     return true;
 }
@@ -858,10 +884,234 @@ void MirrorTraceToggle() {
     Report(g_trace ? "trace ON\n" : "trace OFF\n", true);
 }
 
+namespace {
+
+// ---- Match Cycles: when the Sycles add-on's renderer is the scene's renderer, the view uses its lights, world,
+// exposure and view transform ----
+struct MatchSettings {
+    bool on = false;
+    bool transparent = false;     // the render leaves the background empty
+    bool applyToPictures = true;  // the colour management is applied to pictures that are not linear
+    double filmExposure = 1.0, exposure = 0.0, gamma = 1.0;
+    int mode = 0, display = 0, view = 0, look = 0;   // mode 0: plain sRGB, 1: the OpenColorIO configuration
+    std::string why;              // what switched it on, or why it is off
+};
+
+// A property of the render settings: the current pass's own, else the one all passes share.
+Property RenderProperty(const wchar_t* name) {
+    const Scene scene = Application().GetActiveProject().GetActiveScene();
+    const Pass pass = scene.GetActivePass();
+    if (pass.IsValid()) {
+        const Property own(pass.GetProperties().GetItem(name));
+        if (own.IsValid()) return own;
+    }
+    return Property(scene.GetPassContainer().GetProperties().GetItem(name));
+}
+
+std::wstring TextOf(const wchar_t* parameter) {
+    CRef found;
+    if (found.Set(parameter) != CStatus::OK) return std::wstring();
+    const CValue v = Parameter(found).GetValue();
+    return v.IsEmpty() ? std::wstring() : std::wstring(CString(v).GetWideString());
+}
+
+// Where Cycles has been chosen as the renderer, "" if nowhere: a view's Render Region has a renderer of its own, as
+// has the pass; left empty, both follow the render options of the scene.
+std::string CyclesChosenBy() {
+    const wchar_t* const cycles = L"Cycles Renderer";
+    for (const wchar_t view : {L'A', L'B', L'C', L'D'})
+        if (TextOf((std::wstring(L"Views.View") + view + L".RenderRegion.Renderer").c_str()) == cycles) return "a Render Region renders with Cycles";
+    const Pass pass = Application().GetActiveProject().GetActiveScene().GetActivePass();
+    if (pass.IsValid()) {
+        const CValue own = pass.GetParameterValue(L"Renderer");
+        if (!own.IsEmpty() && !CString(own).IsEmpty()) return CString(own) == cycles ? "the pass renders with Cycles" : "";
+    }
+    const Property general = RenderProperty(L"Scene Render Options");
+    return general.IsValid() && CString(general.GetParameterValue(L"Renderer")) == cycles ? "the scene renders with Cycles" : "";
+}
+
+MatchSettings ReadMatch() {
+    MatchSettings m;
+    const Property effects(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
+    if (effects.IsValid()) {
+        const CValue wanted = effects.GetParameterValue(L"MatchCycles");
+        if (!wanted.IsEmpty() && !bool(wanted)) { m.why = "switched off"; return m; }
+    }
+    const std::string chosen = CyclesChosenBy();
+    if (chosen.empty()) { m.why = "Cycles is not the renderer of the scene, the pass or a Render Region"; return m; }
+    const Property options = RenderProperty(L"Cycles Renderer Options");
+    if (!options.IsValid()) { m.why = "the scene has no Cycles Renderer Options"; return m; }
+    m.why = chosen;
+    auto number = [&](const wchar_t* name, double fallback) {
+        const CValue v = options.GetParameterValue(name);
+        return v.IsEmpty() ? fallback : double(v);
+    };
+    m.on = true;
+    m.transparent = number(L"film_transparent", 0) != 0;
+    m.applyToPictures = number(L"cm_apply_to_ldr", 1) != 0;
+    m.filmExposure = number(L"film_exposure", 1.0);
+    m.mode = int(number(L"cm_mode", 0));
+    m.display = int(number(L"cm_display_index", 0));
+    m.view = int(number(L"cm_view_index", 0));
+    m.look = int(number(L"cm_look_index", 0));
+    m.exposure = number(L"cm_exposure", 0.0);
+    m.gamma = number(L"cm_gamma", 1.0);
+    return m;
+}
+
+void ColourOf(const Parameter& colour, float out[3]) {
+    const wchar_t* parts[3] = {L"red", L"green", L"blue"};
+    for (int k = 0; k < 3 && colour.IsValid(); ++k) {
+        const Parameter part = colour.GetParameter(parts[k]);
+        if (part.IsValid()) out[k] = float(double(part.GetValue()));
+    }
+}
+
+double Number(const Primitive& primitive, const wchar_t* name, double fallback) {
+    const CValue v = primitive.GetParameterValue(name);
+    return v.IsEmpty() ? fallback : double(v);
+}
+
+// A Sycles light: its shape from the object, its colour from the cycEmission shader (without one it gives no light).
+bool CyclesLight(const Other& o, const CString& type, RenderLight& light, std::string& note) {
+    if (type == L"cyclesPoint") light.kind = kRenderPoint;
+    else if (type == L"cyclesSun") light.kind = kRenderSun;
+    else if (type == L"cyclesSpot") light.kind = kRenderSpot;
+    else if (type == L"cyclesArea") light.kind = kRenderArea;
+    else return false;
+    const Shader emission = SurfaceShader(o.object.GetMaterial());
+    if (!IsProgram(emission, "CyclesEmission")) { note = "no cycEmission on its Surface: dark, as in the render"; return false; }
+    const CParameterRefArray& inputs = emission.GetParameters();
+    light.colour[0] = light.colour[1] = light.colour[2] = 1.0f;
+    ColourOf(Parameter(inputs.GetItem(L"Color")), light.colour);
+    const Parameter strength(inputs.GetItem(L"Strength"));
+    const double amount = strength.IsValid() ? double(strength.GetValue()) : 1.0;
+    for (float& c : light.colour) c *= float(amount);
+    const Primitive shape = o.object.GetActivePrimitive();
+    light.power = float(Number(shape, L"power", 0.0));
+    light.radius = float(Number(shape, L"size", 0.0));
+    light.spotDegrees = float(Number(shape, L"spot_angle", 45.0));
+    light.spotBlend = float(Number(shape, L"spot_smooth", 0.15));
+    light.width = float(Number(shape, L"sizeU", 1.0));
+    light.height = float(Number(shape, L"sizeV", 1.0));
+    light.ellipse = int(Number(shape, L"shape", 0.0)) == 1 ? 1 : 0;
+    light.spreadDegrees = float(Number(shape, L"spread", 180.0));
+    return true;
+}
+
+// One of Softimage's own lights, converted as Sycles converts it: intensity I and colour make 250 I watts (an
+// infinite light: I watts per square metre); a spot fades in over its shader's `factor` share of the cone; a light
+// with Area switched on is an area light of the area's size.
+void SoftimageLight(const Light& source, const OGLLight& ogl, const X3DObject& object, RenderLight& light) {
+    const Primitive shape = object.GetActivePrimitive();
+    const int type = int(Number(shape, L"Type", double(ogl.GetType())));
+    light.kind = type == 0 ? kRenderPoint : type == 2 ? kRenderSpot : kRenderSun;
+    const CColor c = ogl.GetColor();
+    light.colour[0] = float(c.r); light.colour[1] = float(c.g); light.colour[2] = float(c.b);
+    double intensity = 1.0;
+    light.spotBlend = 0.15f;
+    const CRefArray shaders = source.GetShaders();
+    for (LONG i = 0; i < shaders.GetCount(); ++i) {
+        const Shader shader(shaders[i]);
+        if (!shader.IsValid()) continue;
+        const CParameterRefArray& inputs = shader.GetParameters();
+        const Parameter strength(inputs.GetItem(L"intensity"));
+        if (!strength.IsValid()) continue;
+        intensity = double(strength.GetValue());
+        ColourOf(Parameter(inputs.GetItem(L"color")), light.colour);
+        const Parameter factor(inputs.GetItem(L"factor"));
+        if (factor.IsValid()) light.spotBlend = float(double(factor.GetValue()));
+        break;
+    }
+    light.power = float(light.kind == kRenderSun ? intensity : 250.0 * intensity);
+    light.spotDegrees = float(Number(shape, L"LightCone", ogl.GetConeAngle()));
+    light.radius = 0.01f;
+    const int geometry = int(Number(shape, L"LightAreaGeom", 1.0));
+    if (light.kind != kRenderSun && Number(shape, L"LightArea", 0.0) != 0 && (geometry == 1 || geometry == 2)) {
+        light.kind = kRenderArea;
+        light.width = float(Number(shape, L"LightAreaXformSX", 1.0));
+        light.height = float(Number(shape, L"LightAreaXformSY", 1.0));
+        light.ellipse = geometry == 2 ? 1 : 0;
+        light.spreadDegrees = 180.0f;
+    }
+}
+
+void RenderLights(ViewFrame& frame) {
+    static std::string reported;
+    std::string text;
+    for (const Other& o : g_others) {
+        if (frame.lightCount >= kMaxLights || !o.object.IsValid() || !IsVisible(o.renderVisibility)) continue;
+        RenderLight light{};
+        std::string note;
+        const CString type = o.object.GetType();
+        if (!CyclesLight(o, type, light, note)) {
+            if (!note.empty()) { text += std::string("light ") + o.object.GetName().GetAsciiString() + ": " + note + "\n"; continue; }
+            const Light source(o.object.GetRef());
+            if (!source.IsValid()) continue;
+            const OGLLight ogl = source.GetOGLLight();
+            if (!ogl.IsValid()) continue;
+            SoftimageLight(source, ogl, o.object, light);
+        }
+        GlobalMatrix(o.object, light.matrix);
+        frame.lights[frame.lightCount++] = ToViewportLight(light);
+        char line[260];
+        snprintf(line, sizeof line, "light %s (as rendered): kind %d, colour %.3f %.3f %.3f, power %.2f\n", o.object.GetName().GetAsciiString(), int(light.kind),
+                 light.colour[0], light.colour[1], light.colour[2], light.power);
+        text += line;
+    }
+    static int reports = 0;
+    if (text != reported && reports < 12) { ++reports; reported = text; Report(text.empty() ? std::string("no lights\n") : text, true); }
+}
+
+// Where the Sycles add-on is installed (the folder its plug-in files are in), "" without it.
+std::wstring SyclesFolder() {
+    const CRefArray plugins = Application().GetPlugins();
+    for (LONG i = 0; i < plugins.GetCount(); ++i) {
+        const Plugin plugin(plugins[i]);
+        if (plugin.GetName() == L"CyclesShadersPlugin") return plugin.GetOriginPath().GetWideString();
+    }
+    return std::wstring();
+}
+
+std::wstring g_colourKey;      // of the colour table in the renderer (or the one that could not be made)
+bool g_colourMade = false;
+
+}  // namespace
+
+// Exposure and view transform as the render's colour management settings have them.
+bool MirrorMatchCycles(ViewFrame& frame, std::string& err) {
+    const MatchSettings m = ReadMatch();
+    static std::string was;
+    static int told = 0;
+    if (m.why != was && told < 40) { ++told; was = m.why; Report(std::string("match Cycles: ") + (m.on ? "on (" : "off (") + m.why + ")\n", true); }
+    if (!m.on) return true;
+    frame.exposure = float(std::log2((std::max)(m.filmExposure, 1e-6)) + (m.mode == 1 ? m.exposure : 0.0));
+    if (!m.applyToPictures) { frame.post.toneMap = 4; return true; }
+    frame.post.toneMap = 2;   // plain sRGB
+    if (m.mode != 1) return true;
+    const std::wstring key = std::to_wstring(m.display) + L"|" + std::to_wstring(m.view) + L"|" + std::to_wstring(m.look) + L"|" + std::to_wstring(m.gamma);
+    if (key != g_colourKey) {
+        g_colourKey = key;
+        g_colourMade = false;
+        const std::wstring folder = SyclesFolder();
+        std::vector<float> table;
+        std::string names, why = "the Sycles add-on was not found";
+        const ColourView view{m.display, m.view, m.look, float(m.gamma)};
+        if (!folder.empty() && BakeColourTable(folder + L"bin\\nt-x86-64\\OpenColorIO_2_3.dll", folder + L"..\\..\\Data\\colormanagement\\config.ocio", view, table, names, why)) {
+            if (!InteropSetColourTable(table.data(), kColourTableSize, err)) return false;
+            g_colourMade = true;
+            Report("view transform: " + names + "\n", true);
+        } else Report("view transform NOT made (shown as plain sRGB): " + why + "\n", true);
+    }
+    if (g_colourMade) frame.post.toneMap = 3;
+    return true;
+}
+
 void MirrorLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
     frame.lightCount = 0;
+    if (ReadMatch().on) { RenderLights(frame); return; }
     for (const Other& o : g_others) {
         if (frame.lightCount >= kMaxLights || !o.object.IsValid()) continue;
         const Light light(o.object.GetRef());
@@ -1000,7 +1250,18 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
         if (!blur.IsEmpty()) frame.backgroundBlur = float(double(blur));
     }
     // A Cycles background takes the place of the file, strength and rotation above, so the viewport matches the render.
-    const CyclesSky sky = FindCyclesSky();
+    CyclesSky sky = FindCyclesSky();
+    const MatchSettings match = ReadMatch();
+    if (match.on && !sky.found && sky.note.empty()) {   // the world of a scene without one is its ambient colour
+        sky.found = true;
+        sky.colour[0] = sky.colour[1] = sky.colour[2] = 0.0f;
+        const CRefArray properties = Application().GetActiveSceneRoot().GetProperties();
+        for (LONG i = 0; i < properties.GetCount(); ++i) {
+            const Property p(properties[i]);
+            if (p.IsValid() && p.GetType() == L"AmbientLighting") ColourOf(Parameter(p.GetParameters().GetItem(L"ambience")), sky.colour);
+        }
+        if (match.transparent) frame.showBackground = 0;
+    }
     static std::string noted;
     if (sky.note != noted) { noted = sky.note; if (!noted.empty()) Report(noted + "\n", true); }
     std::wstring key = file;

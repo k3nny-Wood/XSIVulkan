@@ -60,12 +60,13 @@ float highlight(vec3 n, vec3 l, vec3 v, float exponent) {
 }
 
 // metallic-roughness: the GGX highlight, returned, and Lambert's diffuse light without the surface colour in `diffuse`
-vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 radiance, vec3 f0, float roughness, float metallic, inout vec3 diffuse) {
+// The highlight is that of light from `s`, with the surface's roughness widened by `wider` (both for area lights).
+vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec3 f0, float roughness, float metallic, inout vec3 diffuse) {
     const float nl = dot(n, l);
     if (nl <= 0.0) return vec3(0.0);
-    const vec3 h = normalize(l + v);
+    const vec3 h = normalize(s + v);
     const float nv = max(dot(n, v), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
-    const float a = roughness * roughness, a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0, k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    const float a = clamp(roughness * roughness + wider, 0.0, 1.0), a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0, k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
     const vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
     const float distribution = a2 / (kPi * d * d), shadowing = 1.0 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k)) * 0.25;
     diffuse += (1.0 - f) * (1.0 - metallic) / kPi * radiance * nl;
@@ -89,7 +90,18 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const vec3 l = towardsLight(i, p, reach);
         if (dot(n, l) <= 0.0 || reach <= 0.0) continue;
         const float open = shadowOf(i, p, n) * direct;
-        colour += reflectance(n, v, l, scene.lights[i].color.rgb * (kPi * reach * open), f0, roughness, metallic, diffuse);
+        vec3 s = l;
+        float wider = 0.0;
+        if (int(scene.lights[i].positionType.w + 0.5) == 3) {
+            const Light light = scene.lights[i];
+            const vec3 centre = light.positionType.xyz, across = light.axisU.xyz, down = light.axisV.xyz, r = reflect(-v, n);
+            const float along = dot(r, light.directionCone.xyz), t = abs(along) > 1e-5 ? dot(centre - p, light.directionCone.xyz) / along : -1.0;
+            const vec3 hit = t > 0.0 ? p + r * t - centre : vec3(0.0);
+            const vec3 to = centre + across * clamp(dot(hit, across) / dot(across, across), -1.0, 1.0) + down * clamp(dot(hit, down) / dot(down, down), -1.0, 1.0) - p;
+            s = normalize(to);
+            wider = sqrt(light.axisV.w / kPi) / (2.0 * length(to));
+        }
+        colour += reflectance(n, v, l, s, wider, scene.lights[i].color.rgb * (kPi * reach * open), f0, roughness, metallic, diffuse);
     }
     if (scene.environment.x > 0.5) {
         const float nv = max(dot(n, v), 0.0);
@@ -102,7 +114,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         diffuse += around * (1.0 - metallic) * (1.0 - f) * ao;
         weight = f * (ao * occlusion);
     } else {
-        if (count == 0) colour += reflectance(n, v, v, vec3(0.75 * kPi * direct), f0, roughness, metallic, diffuse);   // headlight
+        if (count == 0) colour += reflectance(n, v, v, v, 0.0, vec3(0.75 * kPi * direct), f0, roughness, metallic, diffuse);   // headlight
         const vec3 around = scene.trace.x > 0.5 && !seeThrough ? bounced() : vec3(kAmbient * occlusion);
         diffuse += around * (1.0 - metallic) * ao;
         weight = f0 * (ao * occlusion);
@@ -237,14 +249,17 @@ void main() {
         shine = vec3(highlight(n, toEye, toEye, exponent));
     } else {
         light = !bouncing ? ambient * occlusion : scene.environment.x > 0.5 ? toScreen(clamp(bounced(), 0.0, 1.0)) : bounced();
+        vec3 measured = vec3(0.0);   // physical lights are linear light: added up first, then made a screen colour
         for (int i = 0; i < count; ++i) {
             float reach;
             const vec3 l = towardsLight(i, p, reach);
             if (reach <= 0.0) continue;
             const float shadow = dot(n, l) > 0.0 ? shadowOf(i, p, n) : 1.0;
-            light += scene.lights[i].color.rgb * (max(dot(n, l), 0.0) * reach * shadow * direct);
-            shine += scene.lights[i].color.rgb * (highlight(n, l, toEye, exponent) * reach * shadow);
+            const vec3 arriving = scene.lights[i].color.rgb * (max(dot(n, l), 0.0) * reach * shadow * direct);
+            if (scene.lights[i].shape.x > 0.5) measured += arriving; else light += arriving;
+            shine += scene.lights[i].color.rgb * (highlight(n, l, toEye, exponent) * min(reach, 1.0) * shadow);
         }
+        light += toScreen(clamp(measured, 0.0, 1.0));
     }
     oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);
 }

@@ -13,6 +13,7 @@ Current stage: Phase 0 spikes done; **first mesh renderer** built (Phases 1-3 in
 | `src/gl_api.*` | OpenGL entry points and the context report |
 | `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
 | `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
+| `src/match_cycles.*`, `src/color_lut.*` | Match Cycles: the render's light units and view transform |
 | `src/xsi_definitions.cpp` | The "Vulkan PBR" Render Tree node and the environment settings property |
 | `src/raytrace.inc` | Acceleration structures for the ray traced effects |
 | `src/environment.*` | Reads .hdr panoramas and prepares diffuse and specular environment light |
@@ -67,6 +68,32 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
 
+## Match Cycles
+
+When **Cycles Renderer** is chosen for a view's Render Region, for the current pass or in the scene's render options,
+the view is lit, exposed and colour managed as a Sycles render is.
+On by default; the switch is **Match Cycles render** in **Application.XsiVkEffectsSettings()**. With another renderer
+it has no effect.
+
+- **Colour management** (Cycles render options): film exposure; "Simple sRGB", or in OpenColorIO mode the display,
+  view (Standard, Khronos PBR Neutral, AgX, Filmic, ...), look, exposure and gamma, made with the OpenColorIO library
+  and configuration installed with Sycles. This replaces the tone map of the post effects and the environment page's
+  exposure.
+- **Cycles lights:** point, sun, spot and area lights with their power, the cycEmission colour and strength, spot angle
+  and blend, area size, shape and spread. A light without a cycEmission shader is dark, as in the render.
+- **Softimage lights**, as Sycles converts them: intensity times colour; point and spot lights are 250 watts per unit
+  of intensity, with inverse-square falloff whatever their attenuation settings; an infinite light gives its intensity
+  in watts per square metre; a spot's soft edge is its shader's `factor`; a light with Area on is an area light.
+- Lights follow their **render** visibility.
+- Without a Cycles background the world is the scene's **ambient colour** (shown behind the scene unless the render's
+  film is transparent).
+
+Measured with Sycles 2.4.1 renders: the standalone test compares lights with the formulas the renders follow, and view
+transforms with rendered pixels, each within 3 levels of 255. Not matched: shadows, bounce light, reflections and
+subsurface scattering are approximations (area light shadows come from the middle of the light, and its lighting
+ignores the part of a light below a surface's horizon); textures on light shaders, IES and light groups are not read;
+Softimage light area shapes other than rectangle and disc are shown as point lights; only the rectangle was compared.
+
 ## Megascans (Quixel Bridge)
 
 Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; needs the Sycles add-on).
@@ -77,10 +104,12 @@ Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; ne
   tools using the port.
 - Binary FBX files of version 7500 and newer (what Bridge writes) cannot be read by Softimage 2015, so a copy
   rewritten as 7400 is made in the temporary folder and imported.
+- Bridge's meshes are in centimetres and a Softimage unit is 10 cm, so what is imported is scaled by 0.1 (on the
+  top object, normally the imported model): a 4 m wall comes in 40 units long.
 - The meshes are imported and get a **cycPrincipledBSDF** made from the maps: albedo (times ambient occlusion),
   roughness or inverted gloss, metalness, specular, emission, opacity, translucency / transmission, normal, bump and
-  displacement (scale 1, so check it against your scene's units). Surfaces without a mesh go on the selected meshes or a
-  200 unit grid, tiled through a cycMapping node.
+  displacement (1 cm of relief). Surfaces without a mesh go on the selected meshes or a
+  20 unit (2 m) grid, tiled through a cycMapping node.
 
 ## Post effects
 

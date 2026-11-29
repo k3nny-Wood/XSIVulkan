@@ -59,7 +59,7 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
         const float facing = dot(viewNormal, l);
         if (facing <= 0.0 || reach <= 0.0) continue;
         const int type = int(scene.lights[i].positionType.w + 0.5);
-        const float distance_ = type == 0 || type == 2 ? length(scene.lights[i].positionType.xyz - seen) : 1e30;
+        const float distance_ = type == 0 || type == 2 || type == 3 ? length(scene.lights[i].positionType.xyz - seen) : 1e30;
         if (!blocked(p, toWorld(l), distance_)) light += scene.lights[i].color.rgb * (facing * reach);
     }
     if (count == 0 && scene.environment.x < 0.5) light += vec3(0.5 * max(dot(n, -direction), 0.0));

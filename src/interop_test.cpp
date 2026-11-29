@@ -3,6 +3,8 @@
 //   interop_test.exe [--frames N]
 #include "gl_api.h"
 #include "interop.h"
+#include "color_lut.h"
+#include "match_cycles.h"
 #include "environment.h"
 #include <chrono>
 #include <cmath>
@@ -698,6 +700,139 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     printf("stress checks done\n");
 }
 
+// Match Cycles: the lights against the formulas the renders were measured to follow, and the view transforms against
+// pixels of renders made with the Sycles add-on (a surface giving off a known light).
+static void MatchChecks(unsigned fbo, BindFn bindF) {
+    const int w = 640, h = 360;
+    std::string err;
+    auto at = [&](float x, float y) { return Read(int((x * 0.5f + 0.5f) * w), int((y * 0.5f + 0.5f) * h)); };
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h; f.environmentIntensity = 1.0f;
+    f.projection[10] = -0.1f; f.post.toneMap = 2;
+    EnvironmentData dark;
+    const float black[3] = {0, 0, 0};
+    ConstantEnvironment(black, dark);
+    std::vector<EnvironmentImage> levels;
+    for (const EnvironmentLevel& l : dark.specular) levels.push_back({l.width, l.height, l.rgb.data()});
+    const EnvironmentImage behind{dark.background.width, dark.background.height, dark.background.rgb.data()};
+    Check(InteropSetEnvironment(levels.data(), int(levels.size()), &dark.diffuse[0][0], behind, err), "a black sky uploads");
+    const float quad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    Check(InteropSetMesh(90, quad, 4, two, 6, err), "match quad uploads");
+    DrawItem floor_ = Item(90, 188, 188, 188); floor_.pbr = 1; floor_.roughness = 1.0f; floor_.specularBias = -1.0f;   // albedo 0.503
+    const double albedo = std::pow((188.0 / 255.0 + 0.055) / 1.055, 2.4), pi = 3.14159265358979;
+    auto screen = [](double c) { c = c < 0 ? 0 : c > 1 ? 1 : c; return (c <= 0.0031308 ? 12.92 * c : 1.055 * std::pow(c, 1 / 2.4) - 0.055) * 255.0; };
+    auto draw = [&](const DrawItem& item) {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {item}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "match frame renders");
+    };
+    RenderLight base{};
+    base.colour[0] = base.colour[1] = base.colour[2] = 1.0f;
+    base.matrix[0] = base.matrix[5] = base.matrix[10] = base.matrix[15] = 1.0f;
+    base.matrix[14] = 1.0f;   // one unit above the surface, shining down on it
+    base.spreadDegrees = 180.0f; base.radius = 0.05f;
+    const float points[4][2] = {{0.0f, 0.0f}, {0.469f, 0.0f}, {0.8f, 0.0f}, {0.5f, 0.6f}};
+    // irradiance at (x, y) on the surface
+    auto light = [&](const char* name, const RenderLight& l, auto expected) {
+        f.lightCount = 1; f.lights[0] = ToViewportLight(l);
+        draw(floor_);
+        for (const auto& p : points) {
+            const double x = (int((p[0] * 0.5f + 0.5f) * w) + 0.5) / w * 2 - 1, y = (int((p[1] * 0.5f + 0.5f) * h) + 0.5) / h * 2 - 1;
+            const double want = screen(albedo * expected(x, y) / pi);
+            const int got = at(p[0], p[1]).c[0];
+            char what[200];
+            snprintf(what, sizeof what, "%s at %.2f %.2f: %d, expected %.0f", name, p[0], p[1], got, want);
+            Check(std::abs(got - want) <= 3.0, what);
+        }
+    };
+    {
+        RenderLight l = base; l.kind = kRenderSun; l.power = 2.5f;
+        light("sun", l, [&](double, double) { return 2.5; });
+        l = base; l.kind = kRenderPoint; l.power = 30.0f;
+        light("point light", l, [&](double x, double y) { return 30.0 / (4 * pi) * std::pow(1.0 + x * x + y * y, -1.5); });
+        l.kind = kRenderSpot; l.spotDegrees = 60.0f; l.spotBlend = 0.5f;
+        light("spot", l, [&](double x, double y) {
+            const double along = 1.0 / std::sqrt(1.0 + x * x + y * y), edge = std::cos(pi / 6);
+            double t = (along - edge) / ((1 - edge) * 0.5); t = t < 0 ? 0 : t > 1 ? 1 : t;
+            return 30.0 / (4 * pi) * along * along * along * t * t * (3 - 2 * t);
+        });
+    }
+    // area lights: added up over the glowing surface, each part giving off P / (pi A) as a matt surface does
+    auto area = [&](double power, double sx, double sy, bool ellipse, double spread) {
+        return [=](double x, double y) {
+            const int n = 300;
+            const double size = ellipse ? pi * sx * sy / 4 : sx * sy, half = spread * pi / 360, tanHalf = std::tan(half);
+            double sum = 0;
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < n; ++j) {
+                    const double u = (i + 0.5) / n - 0.5, v = (j + 0.5) / n - 0.5;
+                    if (ellipse && u * u + v * v > 0.25) continue;
+                    const double dx = u * sx - x, dy = v * sy - y, apart = dx * dx + dy * dy + 1.0, cosine = 1.0 / std::sqrt(apart);
+                    double narrow = 1.0;
+                    if (spread < 180) narrow = (std::max)((tanHalf - std::sqrt(1 - cosine * cosine) / cosine) / (tanHalf - half), 0.0);
+                    sum += cosine * cosine / apart * narrow;
+                }
+            return power / (pi * size) * sum * sx * sy / (double(n) * n);
+        };
+    };
+    {
+        RenderLight l = base; l.kind = kRenderArea; l.power = 10.0f; l.width = 1.0f; l.height = 1.0f;
+        light("square area light", l, area(10, 1, 1, false, 180));
+        l.width = 1.6f; l.height = 0.3f;
+        light("long area light", l, area(10, 1.6, 0.3, false, 180));
+        l.width = l.height = 1.0f; l.ellipse = 1;
+        light("disc area light", l, area(10, 1, 1, true, 180));
+        l.ellipse = 0; l.width = l.height = 0.25f; l.spreadDegrees = 120.0f; l.power = 5.0f;
+        light("area light with a narrower spread", l, area(5, 0.25, 0.25, false, 120));
+        l.matrix[10] = -1.0f; l.matrix[0] = -1.0f;   // turned away
+        f.lights[0] = ToViewportLight(l);
+        draw(floor_);
+        Check(at(0.0f, 0.0f).c[0] <= 1, "an area light lights one side only");
+    }
+    f.lightCount = 0;
+    // view transforms
+    const std::wstring sycles = std::wstring(_wgetenv(L"USERPROFILE") ? _wgetenv(L"USERPROFILE") : L"") + L"\\Autodesk\\Softimage_2015_SP2\\Addons\\Sycles_v2\\";
+    const std::wstring library = sycles + L"Application\\Plugins\\bin\\nt-x86-64\\OpenColorIO_2_3.dll", config = sycles + L"Data\\colormanagement\\config.ocio";
+    if (GetFileAttributesW(config.c_str()) == INVALID_FILE_ATTRIBUTES) printf("Sycles is not installed: view transforms not checked\n");
+    else {
+        struct Sample { int view, look; float gamma, stops, light[3]; int rendered[3]; };
+        const Sample samples[] = {
+            {2, 0, 1, 0, {0.18f, 0.18f, 0.18f}, {118, 118, 118}}, {2, 0, 1, 0, {1, 1, 1}, {197, 197, 197}}, {2, 0, 1, 0, {2, 0.5f, 0.1f}, {230, 168, 133}}, {2, 0, 1, 0, {0.02f, 0.2f, 4}, {141, 171, 246}},
+            {3, 0, 1, 0, {0.18f, 0.18f, 0.18f}, {128, 128, 128}}, {3, 0, 1, 0, {1, 1, 1}, {206, 206, 206}}, {3, 0, 1, 0, {2, 0.5f, 0.1f}, {228, 177, 99}}, {3, 0, 1, 0, {0.02f, 0.2f, 4}, {40, 133, 243}},
+            {1, 0, 1, 0, {0.18f, 0.18f, 0.18f}, {105, 105, 105}}, {1, 0, 1, 0, {1, 1, 1}, {239, 239, 239}}, {1, 0, 1, 0, {2, 0.5f, 0.1f}, {251, 154, 109}}, {1, 0, 1, 0, {0.02f, 0.2f, 4}, {150, 157, 254}},
+            {0, 0, 1, 0, {2, 0.5f, 0.1f}, {255, 188, 89}},
+            {2, 0, 1, 2, {0.18f, 0.3f, 0.05f}, {185, 201, 147}}, {2, 1, 1, 2, {0.18f, 0.3f, 0.05f}, {205, 221, 169}}, {0, 0, 1.5f, 2, {0.18f, 0.3f, 0.05f}, {232, 255, 157}}};
+        DrawItem lamp = Item(90, 0, 0, 0); lamp.pbr = 1; lamp.roughness = 1.0f; lamp.specularBias = -1.0f;
+        std::vector<float> table;
+        int made[3] = {-1, -1, -1};
+        for (const Sample& s : samples) {
+            std::string names;
+            if (s.view != made[0] || s.look != made[1] || int(s.gamma * 10) != made[2]) {
+                const bool ok = BakeColourTable(library, config, ColourView{0, s.view, s.look, s.gamma}, table, names, err) && InteropSetColourTable(table.data(), kColourTableSize, err);
+                if (!ok) { printf("FAIL: colour table: %s\n", err.c_str()); Check(false, "the colour table is made"); break; }
+                printf("colour table: %s\n", names.c_str());
+                made[0] = s.view; made[1] = s.look; made[2] = int(s.gamma * 10);
+            }
+            f.post.toneMap = 3; f.exposure = s.stops;
+            for (int k = 0; k < 3; ++k) lamp.emission[k] = s.light[k];
+            draw(lamp);
+            const Px p = at(0.0f, 0.0f);
+            char what[220];
+            snprintf(what, sizeof what, "view %d look %d, light %.2f %.2f %.2f: %d %d %d, the render has %d %d %d", s.view, s.look, s.light[0], s.light[1], s.light[2], p.c[0], p.c[1], p.c[2], s.rendered[0], s.rendered[1], s.rendered[2]);
+            bool close = true;
+            for (int k = 0; k < 3; ++k) close = close && std::abs(int(p.c[k]) - s.rendered[k]) <= 3;
+            Check(close, what);
+        }
+    }
+    f.post.toneMap = 0; f.exposure = 0.0f;
+    InteropClearEnvironment();
+    InteropClearMeshes();
+    printf("match checks done\n");
+}
+
 int main(int argc, char** argv) {
     int frames = 300;
     for (int i = 1; i + 1 < argc; ++i) if (!strcmp(argv[i], "--frames")) frames = atoi(argv[i + 1]);
@@ -778,6 +913,7 @@ int main(int argc, char** argv) {
     EnvironmentChecks(sky);
     PbrChecks(fbo[0], bindF, sky);
     EffectChecks(fbo[0], bindF);
+    MatchChecks(fbo[0], bindF);
     StressChecks(fbo[0], bindF);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
