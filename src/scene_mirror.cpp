@@ -997,7 +997,7 @@ std::string MirrorStaleReport() {
 
 void MirrorReset() { g_reset = true; g_pending |= kListChanged; g_summaries = 0; }
 
-bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work) {
+bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating) {
     const auto t0 = std::chrono::steady_clock::now();
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
@@ -1018,7 +1018,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     } else if (what) {
         *work = (what & kValueChanged) ? "value" : "time";
         if (!Update(what, err)) return false;
-    } else if ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) {
+    } else if (!navigating && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
         *work = "drag";
         if (!UpdateDragged(err)) return false;
     } else {

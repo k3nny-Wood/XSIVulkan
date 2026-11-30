@@ -20,7 +20,9 @@ void MirrorReset();          // another scene: forget every mesh
 
 // Called inside the view pass (GL context current). Fills the meshes to draw.
 // `work` names what this redraw had to do: "rescan", "value", "time", "drag" or "idle".
-bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work);
+// `navigating`: this view's camera has moved since its last redraw, so a held mouse button is moving the camera and
+// not editing the scene.
+bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating = false);
 
 // Diagnostic: every mesh the view would draw, one line each: "mesh" or "shown" (by an instance), who draws it, the mesh,
 // and the 16 numbers of its place.

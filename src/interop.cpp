@@ -620,7 +620,9 @@ void Idle() {
     if (S.inFlight) { vkQueueWaitIdle(S.queue); S.inFlight = false; }
 }
 
-// Copies data into a host-visible buffer, growing it when needed.
+// Copies data into a host-visible buffer, growing it when needed. Mesh geometry is read many times in every frame, so
+// it goes into the graphics card's own memory where the processor can write there (with Resizable BAR that is all of
+// it, without it a small window); otherwise, or when that is full, into system memory.
 bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
     if (size > b.capacity) {
         DestroyBuffer(b);
@@ -635,9 +637,17 @@ bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize si
         addressed.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ai.pNext = &addressed;
-        ai.allocationSize = req.size; ai.memoryTypeIndex = MemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (ai.memoryTypeIndex == UINT32_MAX) { err = "no host-visible memory type"; return false; }
-        VKCHECK(vkAllocateMemory(S.device, &ai, nullptr, &b.memory));
+        ai.allocationSize = req.size;
+        const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) {
+            ai.memoryTypeIndex = MemoryType(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (ai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(S.device, &ai, nullptr, &b.memory) != VK_SUCCESS) b.memory = VK_NULL_HANDLE;
+        }
+        if (!b.memory) {
+            ai.memoryTypeIndex = MemoryType(req.memoryTypeBits, visible);
+            if (ai.memoryTypeIndex == UINT32_MAX) { err = "no host-visible memory type"; return false; }
+            VKCHECK(vkAllocateMemory(S.device, &ai, nullptr, &b.memory));
+        }
         VKCHECK(vkBindBufferMemory(S.device, b.buffer, b.memory, 0));
         VKCHECK(vkMapMemory(S.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
         b.capacity = size;

@@ -21,6 +21,7 @@
 #include "scene_mirror.h"
 #include "scene_timing.h"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <chrono>
@@ -320,7 +321,15 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         // no clear here: whatever XSI has drawn into the frame before this pass (grid, background) stays
         std::vector<DrawItem> items;
         std::string err;
-        bool ok = MirrorSync(items, err, &work);
+        // each view has its own camera: compare with what this one showed last
+        static std::map<HDC, std::array<float, 32>> cameras;
+        std::array<float, 32> camera;
+        std::memcpy(camera.data(), mv, sizeof mv);
+        std::memcpy(camera.data() + 16, pr, sizeof pr);
+        const auto shown = cameras.find(wglGetCurrentDC());
+        const bool navigating = shown != cameras.end() && shown->second != camera;
+        cameras[wglGetCurrentDC()] = camera;
+        bool ok = MirrorSync(items, err, &work, navigating);
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
         ok = ok && InteropRender(f, items, err);

@@ -227,7 +227,7 @@ Test (calls the installed render core): add Softimage's `Application\bin` to `PA
 - A parameter that changes a mesh's shading without moving its points, set on another object, is not followed
   (`Application.XsiVkRefresh()` reads everything again).
 - Deforming a dense mesh is limited by Softimage's own evaluation of it.
-- Drags are followed only while a mouse button is held.
+- Drags are followed only while a mouse button is held (and not while it is moving the view's camera).
 - While a non-mesh object (bone, control, lattice, curve) is selected, every visible mesh is checked at each redraw so
   that drags show live. A mesh that deforms another mesh updates it only when XSI sends a change event.
 
