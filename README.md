@@ -1,51 +1,84 @@
 # XSI Vulkan Viewport
 
-A Softimage 2015 SP2 add-on that renders a viewport with Vulkan and composites it into XSI's own OpenGL
-viewport, so XSI keeps drawing its selection, manipulators and overlays. Separate from ISX.
+A modern viewport for **Autodesk Softimage 2015 SP2**. The add-on adds an **XsiVulkan** display mode that draws the
+scene with Vulkan (PBR materials, HDR lighting, shadows, ray tracing, post effects) inside Softimage's own view, so
+the grid, selection, manipulators and overlays keep working as usual.
 
-Current stage: Phase 0 spikes done; **first mesh renderer** built (Phases 1-3 in a basic form). The plan and the changes to it are in [docs/PLAN.md](docs/PLAN.md).
+## Features
 
-## Layout
+- **Live scene:** polygon meshes follow modelling, component edits, deforming characters, subdivision levels and
+  [model instances](#model-instances).
+- **Materials:** Softimage materials with textures, normal maps and Phong highlights; a
+  [Vulkan PBR](#pbr-materials-and-hdr-lighting) Render Tree node; [Cycles materials](#cycles-materials-sycles-add-on-subsurface-scattering-and-refraction)
+  with subsurface scattering and refraction.
+- **Lighting:** scene lights, [HDR environments](#pbr-materials-and-hdr-lighting) with [shadows from the HDR](#shadows-from-the-hdr),
+  [shadows, ambient occlusion, reflections and bounce light](#shadows-occlusion-reflections-and-bounce-light).
+- **[Match Cycles](#match-cycles):** the view uses the light units and colour management of a Sycles render.
+- **[Post effects](#post-effects):** bloom, lens flare, depth of field, vignette, anti-aliasing, tone mapping and colour
+  correction.
+- **[Megascans](#megascans-quixel-bridge):** import straight from Quixel Bridge.
+- **[Freeze workaround](#softimage-freeze-during-imports)** for a render core hang in Softimage 2015.
 
-| Path | Contents |
-|---|---|
-| `src/interop.*` | Vulkan device matched to the GL context, shared colour and depth images, semaphores, composite quad |
-| `src/gl_api.*` | OpenGL entry points and the context report |
-| `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
-| `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
-| `src/match_cycles.*`, `src/color_lut.*` | Match Cycles: the render's light units and view transform |
-| `src/xsi_definitions.cpp` | The "Vulkan PBR" Render Tree node and the environment settings property |
-| `src/raytrace.inc` | Acceleration structures for the ray traced effects |
-| `src/environment.*` | Reads .hdr panoramas and prepares diffuse and specular environment light |
-| `src/scene_timing.*` | Spike 5: timing of geometry reads and counting of scene events |
-| `src/interop_test.cpp` | Standalone pixel-checked test, no Softimage needed |
-| `shaders/`, `tools/mkshaders.py` | GLSL and the SPIR-V generator (`src/spirv.h`) |
-| `third_party/vulkan` | Khronos headers (Apache-2.0); `vulkan-1.dll` is loaded at run time |
-| `workgroup/` | Build output, laid out as a Softimage workgroup |
+## Requirements
 
-No Autodesk SDK files are copied into this folder. The build reads the installed SDK.
+- Autodesk Softimage 2015 SP2, 64 bit, on Windows.
+- A GPU and driver with Vulkan and the OpenGL external memory and semaphore extensions. Ray traced effects also need
+  Vulkan ray queries. **Only tested on an NVIDIA RTX 4070**; AMD and Intel are untested.
+- Optional: the Sycles add-on, for Cycles materials, Match Cycles and the Megascans materials.
+- To build: Visual Studio 2022 and the Softimage 2015 SP2 SDK.
 
-## Build and test
+## Install
 
-Needs Visual Studio 2022 and the Softimage 2015 SP2 SDK (`XSISDK_ROOT` overrides the default location).
+1. Get this repository and [build it](#build-and-test).
+2. Connect its `workgroup` folder, then restart Softimage. If the Plug-in Manager's **Connect** dialog fails, use the
+   Script Editor (Python), with your own path:
+   `Application.AddWorkgroup(r"C:\path\to\XSIVulkan\workgroup")`
+3. In the Plug-in Manager, check that **XsiVulkanViewport** is listed as loaded.
+4. In a viewport's display mode menu choose **Realtime Shaders > XsiVulkan**.
 
-    .\build.bat
-    build\interop_test.exe
+Meshes are drawn by the add-on; Softimage still draws its grid, wireframe highlight, manipulators, nulls, curves, bones
+and cameras. If nothing shows, see the context report in `%TEMP%\XSI_Temp_<process id>\xsivk_report.txt` (also logged
+in the Script Editor).
 
-After editing a shader: `python tools/mkshaders.py`.
+Close Softimage (or unload the add-on) before rebuilding, because it keeps the DLL open.
 
-## Try it in Softimage
+## Menu, hotkey and commands
 
-1. Connect this project's `workgroup` folder, then restart Softimage. The Plug-in Manager's **Connect** dialog
-   fails on this install, so use the Script Editor (Python):
-   `Application.AddWorkgroup(r"E:\CLAUDE PROJECTS\XSI_VulkanViewport\workgroup")`
-2. In the Plug-in Manager, check that **XsiVulkanViewport** is listed as loaded.
-3. Look at any 3D view. The first redraw writes the context report to `%TEMP%\XSI_Temp_<process id>\xsivk_report.txt` (also logged
-   in the script editor).
-4. In a viewport's display mode menu choose **Realtime Shaders > XsiVulkan**. Create a cube and orbit the camera.
+**Menu:** a viewport's display mode menu has **Vulkan View Options**: the effects and environment settings, flipping
+normal maps and re-reading the scene.
 
-Expected in step 4: polygon meshes drawn grey and lit from the camera, on top of XSI's grid; selected objects with
-XSI's wireframe highlight; manipulators, nulls, curves, bones and cameras drawn by XSI.
+**Hotkey:** bind the command `XsiVkSetView` in Softimage's keyboard mapping; it puts the view under the mouse in the
+XsiVulkan mode.
+
+`Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
+`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes.
+`Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
+`Application.XsiVkInstances()` returns what the view would draw for model instances, one line per mesh.
+`Application.XsiVkStale()` tells how many meshes in view differ from what Softimage has now (0 when up to date).
+
+## PBR materials and HDR lighting
+
+- **Node:** in the Render Tree, create **XsiVulkan > Vulkan PBR** and connect its output to the material's **Surface**.
+  Connect Image nodes to Albedo, Roughness, Metallic, Normal map, Ambient occlusion and Displacement; a value is used
+  where nothing is connected. Data maps are read from the red channel.
+- **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
+- **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
+  intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of
+  the others. Perspective views show it as the background (switch and blur in the same panel); the grid stays on top.
+- **The page drives Cycles:** with Sycles installed, changing the file, intensity or rotation on the environment page
+  creates or updates a Cycles Background with that setup, so renders match; opening the page reads the background back.
+  Exposure, the background switch and blur change the viewport only. Clearing the file leaves the background as it is.
+- **Cycles background (Sycles add-on):** a **Cycles Background** object whose Surface is a **cycBackground** lights
+  the viewport and shows behind it, with no viewport setting needed. Connect an image to a **cycEnvironmentTexture** and
+  that to Color, or just pick a colour. Strength and, through a **cycMapping** on Vector, the Y rotation follow it. It
+  takes the place of the file, intensity and rotation above; exposure, background switch and blur still apply.
+  Render visibility switches it off. `.hdr` files keep their full range; other formats are read with 8 bits.
+  The texture's **Color Space** is followed. Its default, `color`, makes Sycles read even an `.hdr` as sRGB, which
+  lights far brighter than the file holds (bright parts most of all); choose `none` for the file's own light. The page
+  without a Cycles background always uses the file's own light, and when it puts an `.hdr` or `.exr` file on a texture
+  it chooses `none` (`color` for other pictures). Not read:
+  other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
+- Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
 
 ## Cycles materials (Sycles add-on), subsurface scattering and refraction
 
@@ -67,6 +100,20 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   it, the picture behind is read at a bent position. Rough glass is blurred (rays: several per pixel, with noise).
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
+
+## Shadows, occlusion, reflections and bounce light
+
+`Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the
+ground shadow.
+
+- **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
+  ground shadow that darkens the background or HDR picture below the scene.
+- **Ambient occlusion:** screen space.
+- **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
+  includes occlusion and the colour reflected by nearby surfaces.
+- **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
+- Hit surfaces in reflections and bounce light are simplified: base texture and colour, diffuse lighting with traced
+  shadows. Noise shows with few rays; the picture does not accumulate over frames.
 
 ## Shadows from the HDR
 
@@ -104,6 +151,29 @@ subsurface scattering are approximations (area light shadows come from the middl
 ignores the part of a light below a surface's horizon); textures on light shaders, IES and light groups are not read;
 Softimage light area shapes other than rectangle and disc are shown as point lights; only the rectangle was compared.
 
+## Post effects
+
+**Application.XsiVkPostSettings()** (also in the **Vulkan View Options** menu) adds and opens them on the scene root,
+after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**, **vignette**, **chromatic aberration**,
+**anti-aliasing** (FXAA, the only one on by default), the **tone map** (ACES, AgX, standard) and **color correction**.
+
+- Depth of field focuses on what is in the middle of the view, or at the distance you set; perspective views only.
+- The effects work on this viewport's picture. Softimage's grid, wireframe and manipulators are not affected, and
+  the effects do not change renders.
+- Bloom and lens flare come from what is brighter than the threshold: emission, highlights, the HDR background. The
+  tone map applies to PBR materials and the HDR background; Phong and constant colours keep theirs.
+
+## Model instances
+
+Instances are drawn shaded, lit and shadowed like any mesh, reusing the model's geometry, so many of them cost little
+memory. Their places follow Softimage's own rules, nested and unevenly scaled instances included (compared pixel for
+pixel with Softimage's renderer). As in Softimage, an instance shows what is visible in its model: hiding an object hides
+it in the instances too, while **Instance Master Hidden** hides only the model's own object. A selected instance shows
+its wireframe. Materials are the model's.
+
+Not covered: lights belonging to a model do not light from its instances, visibility overrides set on an instance apart
+from hiding the whole instance, the view menu's Instances switch, and geometry other than polygon meshes.
+
 ## Megascans (Quixel Bridge)
 
 Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; needs the Sycles add-on).
@@ -134,67 +204,7 @@ memory (no file is changed). On a build whose code differs from 2015 SP2's it st
 Test (calls the installed render core): add Softimage's `Application\bin` to `PATH`, then
 `build\render_stall_test.exe "C:\Program Files\Autodesk\Softimage 2015 SP2\Application\bin"`.
 
-## Post effects
-
-**Application.XsiVkPostSettings()** (also in the **Vulkan View Options** menu) adds and opens them on the scene root,
-after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**, **vignette**, **chromatic aberration**,
-**anti-aliasing** (FXAA, the only one on by default), the **tone map** (ACES, AgX, standard) and **color correction**.
-
-- Depth of field focuses on what is in the middle of the view, or at the distance you set; perspective views only.
-- The effects work on this viewport's picture. Softimage's grid, wireframe and manipulators are not affected, and
-  the effects do not change renders.
-- Bloom and lens flare come from what is brighter than the threshold: emission, highlights, the HDR background. The
-  tone map applies to PBR materials and the HDR background; Phong and constant colours keep theirs.
-
-## Shadows, occlusion, reflections and bounce light
-
-`Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the
-ground shadow.
-
-- **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
-  ground shadow that darkens the background or HDR picture below the scene.
-- **Ambient occlusion:** screen space.
-- **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
-  includes occlusion and the colour reflected by nearby surfaces.
-- **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
-- Hit surfaces in reflections and bounce light are simplified: base texture and colour, diffuse lighting with traced
-  shadows. Noise shows with few rays; the picture does not accumulate over frames.
-
-## PBR materials and HDR lighting
-
-- **Node:** in the Render Tree, create **XsiVulkan > Vulkan PBR** and connect its output to the material's **Surface**.
-  Connect Image nodes to Albedo, Roughness, Metallic, Normal map, Ambient occlusion and Displacement; a value is used
-  where nothing is connected. Data maps are read from the red channel.
-- **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
-- **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
-  intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of
-  the others. Perspective views show it as the background (switch and blur in the same panel); the grid stays on top.
-- **The page drives Cycles:** with Sycles installed, changing the file, intensity or rotation on the environment page
-  creates or updates a Cycles Background with that setup, so renders match; opening the page reads the background back.
-  Exposure, the background switch and blur change the viewport only. Clearing the file leaves the background as it is.
-- **Cycles background (Sycles add-on):** a **Cycles Background** object whose Surface is a **cycBackground** lights
-  the viewport and shows behind it, with no viewport setting needed. Connect an image to a **cycEnvironmentTexture** and
-  that to Color, or just pick a colour. Strength and, through a **cycMapping** on Vector, the Y rotation follow it. It
-  takes the place of the file, intensity and rotation above; exposure, background switch and blur still apply.
-  Render visibility switches it off. `.hdr` files keep their full range; other formats are read with 8 bits.
-  The texture's **Color Space** is followed. Its default, `color`, makes Sycles read even an `.hdr` as sRGB, which
-  lights far brighter than the file holds (bright parts most of all); choose `none` for the file's own light. The page
-  without a Cycles background always uses the file's own light, and when it puts an `.hdr` or `.exr` file on a texture
-  it chooses `none` (`color` for other pictures). Not read:
-  other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
-- Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
-
-**Menu:** a viewport's display mode menu has **Vulkan View Options**: the effects and environment settings, flipping
-normal maps and re-reading the scene.
-
-**Hotkey:** bind the command `XsiVkSetView` in Softimage's keyboard mapping; it puts the view under the mouse in the
-XsiVulkan mode.
-
-`Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
-`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes.
-`Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
-
-## Mesh renderer: current limits
+## Current limits
 
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
   current image, per polygon cluster, with that material's current UVs. No
@@ -210,34 +220,50 @@ XsiVulkan mode.
   headlight when the scene has none.
 - Without bounce light the environment reaches surfaces even where they are hidden from the sky.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
-- A frame change reads the visible meshes and updates those whose points moved; a parameter change re-reads every
-  visible mesh; the object list is rebuilt only when objects are added or removed. Triangles are read again only when
-  element counts change (or a selected mesh is edited).
+- A frame change, a transform or a visibility change looks at every visible mesh's points and updates those that moved.
+  A parameter of a mesh (or of something under it) also reads that mesh again in full, and a shader parameter reads the
+  materials again. Only changes to the scene root and to geometry approximation read everything. The object list is
+  rebuilt only when objects are added or removed.
+- A parameter that changes a mesh's shading without moving its points, set on another object, is not followed
+  (`Application.XsiVkRefresh()` reads everything again).
+- Deforming a dense mesh is limited by Softimage's own evaluation of it.
 - Drags are followed only while a mouse button is held.
 - While a non-mesh object (bone, control, lattice, curve) is selected, every visible mesh is checked at each redraw so
   that drags show live. A mesh that deforms another mesh updates it only when XSI sends a change event.
 
-If something fails, the report file says why. Close Softimage (or unload the add-on) before rebuilding,
-because it keeps the DLL open.
+## Build and test
 
-## Measure scene reading (spike 5)
+`XSISDK_ROOT` overrides the default location of the Softimage SDK.
 
-In the Script Editor (Python). Results go to the report file and the log.
+    .\build.bat
+    build\interop_test.exe
 
-    Application.XsiVkSceneTiming()   # reads the selected meshes (all when none) at every frame of the play range
-    Application.XsiVkLiveTiming()    # start; play the timeline with a view in XsiVulkan; run again to stop
+After editing a shader: `python tools/mkshaders.py`.
 
-## Status
+## Layout
 
-| Spike | State |
+| Path | Contents |
 |---|---|
-| 1. Toolchain | **Passed**: built with VS 2022, loads in XSI 2015 SP2 and its callback fires |
-| 2. GL context audit | **Passed** in XSI on an RTX 4070: GL 4.6, all four interop extensions, 24-bit depth, no multisampling |
-| 3. Vulkan to GL interop | **Passed** standalone and in XSI (2000x1125 view) |
-| 4. View mode and depth | In XSI: camera matches, grid and wireframe occlude correctly against the shared depth, selection and manipulators draw. Coplanar lines z-fight, as expected. Four views (including the orthographic front view), resizing and an animated character work. Not yet reported: switching back, picking |
-| 5. Scene data extraction cost | Measured during playback: 4,747-vertex character 8.0 ms (3.8 triangles, 2.1 evaluate, 1.9 normals); 74 small rig meshes about 4.3 ms. Playback rate and edit events not yet examined |
+| `src/interop.*` | Vulkan device matched to the GL context, shared colour and depth images, semaphores, composite quad |
+| `src/gl_api.*` | OpenGL entry points and the context report |
+| `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
+| `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
+| `src/instance_place.*` | Where model instances put their meshes |
+| `src/megascans.*` | The Quixel Bridge importer |
+| `src/render_stall.*` | The render core freeze workaround |
+| `src/match_cycles.*`, `src/color_lut.*` | Match Cycles: the render's light units and view transform |
+| `src/xsi_definitions.cpp` | The "Vulkan PBR" Render Tree node and the environment settings property |
+| `src/raytrace.inc` | Acceleration structures for the ray traced effects |
+| `src/environment.*` | Reads .hdr panoramas and prepares diffuse and specular environment light |
+| `src/scene_timing.*` | Spike 5: timing of geometry reads and counting of scene events |
+| `src/interop_test.cpp` | Standalone pixel-checked test, no Softimage needed |
+| `shaders/`, `tools/mkshaders.py` | GLSL and the SPIR-V generator (`src/spirv.h`) |
+| `third_party/vulkan` | Khronos headers (Apache-2.0); `vulkan-1.dll` is loaded at run time |
+| `workgroup/` | Build output, laid out as a Softimage workgroup |
 
-Only tested on one NVIDIA GPU. AMD and Intel are untested.
+No Autodesk SDK files are copied into this folder. The build reads the installed SDK.
+
+The plan the project started from is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Notes
 

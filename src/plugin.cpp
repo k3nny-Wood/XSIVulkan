@@ -149,6 +149,8 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     if (XSI::Application().IsInteractive()) MegascansStartLink();
     reg.RegisterMenu(XSI::siMenuVMDisplayID, L"XsiVkViewMenu", true, false);   // in a viewport's display mode menu
     reg.RegisterCommand(L"XsiVkTrace", L"XsiVkTrace");
+    reg.RegisterCommand(L"XsiVkInstances", L"XsiVkInstances");
+    reg.RegisterCommand(L"XsiVkStale", L"XsiVkStale");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
     reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
     reg.RegisterShader(L"XsiVkPBR", 1, 0);                  // defined in xsi_definitions.cpp
@@ -349,13 +351,44 @@ PLUGIN_EXPORT void XsiVulkan_TermInstance(XSI::CRef, LPVOID*) {}
 // ---- spike 5: reading the scene ----
 PLUGIN_EXPORT XSI::CStatus XsiVkSceneTiming_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkSceneTiming_Execute(XSI::CRef&) { SceneTiming(); return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkInstances_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Command command = context.GetSource();
+    command.EnableReturnValue(true);
+    return XSI::CStatus::OK;
+}
+PLUGIN_EXPORT XSI::CStatus XsiVkInstances_Execute(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    context.PutAttribute(L"ReturnValue", XSI::CValue(XSI::CString(MirrorInstanceReport().c_str())));
+    return XSI::CStatus::OK;
+}
+PLUGIN_EXPORT XSI::CStatus XsiVkStale_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Command command = context.GetSource();
+    command.EnableReturnValue(true);
+    return XSI::CStatus::OK;
+}
+PLUGIN_EXPORT XSI::CStatus XsiVkStale_Execute(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    context.PutAttribute(L"ReturnValue", XSI::CValue(XSI::CString(MirrorStaleReport().c_str())));
+    return XSI::CStatus::OK;
+}
 PLUGIN_EXPORT XSI::CStatus XsiVkLiveTiming_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkLiveTiming_Execute(XSI::CRef&) { LiveTimingToggle(); return XSI::CStatus::OK; }
 
 // Command and event callbacks take CRef& (the host's own object). Declared by value, x64 makes the callee destroy it
 // and XSI crashes afterwards. Display callbacks above really do take CRef by value, as in the SDK sample.
 // Events mark the mirrored scene as changed (and are counted for the timing report); False lets the event carry on.
-PLUGIN_EXPORT XSI::CStatus XsiVkValue_OnEvent(XSI::CRef& ctx) { CountEvent("value", ctx); if (!OnlyViewChange(ctx)) MirrorSceneChanged(kValueChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkValue_OnEvent(XSI::CRef& ctx) {
+    CountEvent("value", ctx);
+    if (!OnlyViewChange(ctx)) {
+        XSI::Context context(ctx);
+        const XSI::CRef object = context.GetAttribute(L"Object");
+        const bool valid = object.IsValid();
+        MirrorValueChanged(valid ? object.GetAsText().GetAsciiString() : "", valid && object.IsA(XSI::siShaderParameterID));
+    }
+    return XSI::CStatus::False;
+}
 PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time", ctx); MirrorSceneChanged(kTimeChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }

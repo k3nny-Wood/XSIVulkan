@@ -36,6 +36,7 @@
 #include <xsi_transformation.h>
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
+#include "instance_place.h"
 #include "environment.h"
 #include "color_lut.h"
 #include "match_cycles.h"
@@ -54,7 +55,7 @@ using namespace XSI;
 
 namespace {
 
-struct Part { uint32_t first = 0, count = 0, material = 0; };   // the triangles of one material
+struct Part { uint32_t first = 0, count = 0, material = 0; CRef source; std::wstring uvName; };   // the triangles of one material
 
 struct Entry {
     X3DObject object;
@@ -66,7 +67,13 @@ struct Entry {
     bool visible = false, uploaded = false;
     unsigned long long positionsHash = 0;   // of the points last read
     unsigned long long uvHash = 0;
+    unsigned long long normalsHash = 0;
+    std::wstring name;                  // the object's full name and a dot: what its own parameters start with
+    bool changed = false;               // one of its own parameters changed: read it all again
     long subdivision = 0;   // the viewport's subdivision level, as XSI draws the wireframe
+    Parameter hideMaster;   // "instance master hidden"
+    bool instanced = false;   // some instance in view shows it
+    bool viewVisible = true;   // its view visibility, which instances inherit
 };
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
@@ -74,7 +81,16 @@ std::wstring g_environmentFile;       // the panorama that is loaded (or failed 
 std::set<uint32_t> g_unknown;         // selected objects that already asked for a new list and were not in it
 struct Other { X3DObject object; Parameter visibility; bool visible = false; bool background = false; Parameter renderVisibility; };
 std::vector<Other> g_others;          // objects that are not polygon meshes
+// Model instances. What an instance shows are the objects of its model, placed where the instance stands.
+struct Scaling { Parameter parameter; bool softimage = true; };   // an object's "Softimage scaling"
+struct Model_ { X3DObject object; std::vector<uint32_t> meshes; std::vector<std::pair<uint32_t, X3DObject>> instances; std::map<uint32_t, Scaling> scaling; };
+struct Instance { X3DObject object; Parameter visibility; uint32_t model = 0; bool visible = true; };
+std::map<uint32_t, Model_> g_models;        // the models that have instances, by object id
+std::map<uint32_t, Instance> g_instances;
+std::set<uint32_t> g_inModels;              // every object belonging to one of those models
 int g_pending = kListChanged;
+std::set<std::string> g_changedNames;   // parameters that changed since the last redraw
+bool g_materialsChanged = false;        // shader parameters changed
 bool g_reset = false;
 int g_summaries = 0;
 bool g_trace = false;
@@ -467,6 +483,90 @@ bool IsVisible(const Parameter& p) {
     return v.IsEmpty() || bool(v);
 }
 
+Parameter HideMasterOf(const X3DObject& o) {
+    const Property vis(o.GetProperties().GetItem(L"Visibility"));
+    return vis.IsValid() ? Parameter(vis.GetParameters().GetItem(L"hidemaster")) : Parameter();
+}
+
+// Whether the object itself is drawn: its view visibility, and not hidden as part of a model that is instanced.
+bool SelfVisible(uint32_t id, const Entry& e) {
+    if (!IsVisible(e.visibility)) return false;
+    return !(g_inModels.count(id) && e.hideMaster.IsValid() && bool(e.hideMaster.GetValue()));
+}
+
+// Goes through everything an instance shows. An object is shown when it is visible itself and the instance is.
+// `place` is null when only the list of meshes is wanted.
+template <class Visit> void WalkInstance(const Instance& instance, const Placed* place, int depth, const Visit& visit) {
+    const auto found = g_models.find(instance.model);
+    if (depth > 8 || found == g_models.end() || !found->second.object.IsValid()) return;
+    const Model_& model = found->second;
+    MATH::CTransformation origin;
+    if (place) origin = model.object.GetKinematics().GetGlobal().GetTransform();
+    auto within = [&](const X3DObject& object, uint32_t id) {
+        const auto setting = model.scaling.find(id);
+        const bool softimage = setting == model.scaling.end() || setting->second.softimage;
+        return PlacedWithin(object.GetKinematics().GetGlobal().GetTransform(), softimage, origin, *place);
+    };
+    for (uint32_t id : model.meshes) {
+        const auto entry = g_meshes.find(id);
+        if (entry == g_meshes.end() || !entry->second.object.IsValid() || !entry->second.viewVisible) continue;
+        if (place) { const Placed at = within(entry->second.object, id); visit(id, &at); }
+        else visit(id, nullptr);
+    }
+    for (const auto& member : model.instances) {
+        const auto inner = g_instances.find(member.first);
+        if (inner == g_instances.end() || !member.second.IsValid() || !inner->second.visible) continue;
+        if (place) { const Placed at = within(member.second, member.first); WalkInstance(inner->second, &at, depth + 1, visit); }
+        else WalkInstance(inner->second, nullptr, depth + 1, visit);
+    }
+}
+
+// Which meshes are to be kept current although they may not be drawn themselves.
+void MarkInstanced() {
+    for (auto& m : g_meshes) { m.second.instanced = false; m.second.viewVisible = IsVisible(m.second.visibility); }
+    for (auto& i : g_instances) i.second.visible = IsVisible(i.second.visibility);
+    for (auto& m : g_models)
+        for (auto& s : m.second.scaling) s.second.softimage = !s.second.parameter.IsValid() || bool(s.second.parameter.GetValue());
+    for (const auto& i : g_instances) {
+        if (!i.second.object.IsValid() || !i.second.visible) continue;
+        WalkInstance(i.second, nullptr, 0, [](uint32_t id, const Placed*) { g_meshes[id].instanced = true; });
+    }
+}
+
+// The instances among the scene's objects, and what their models hold.
+void ListInstances(const CRefArray& all) {
+    g_models.clear(); g_instances.clear(); g_inModels.clear();
+    for (LONG i = 0; i < all.GetCount(); ++i) {
+        const X3DObject o(all[i]);
+        if (!o.IsValid() || o.GetType() != L"#model") continue;
+        const Model model(o.GetRef());
+        if (model.GetModelKind() != siModelKind_Instance) continue;
+        const Model master = model.GetInstanceMaster();
+        if (!master.IsValid()) continue;
+        Instance instance;
+        instance.object = o;
+        instance.visibility = VisibilityOf(o);
+        instance.model = uint32_t(master.GetObjectID());
+        g_instances[uint32_t(o.GetObjectID())] = instance;
+        g_models[instance.model].object = X3DObject(master.GetRef());
+    }
+    for (auto& m : g_models) {
+        const CRefArray members = m.second.object.FindChildren2(L"", L"", CStringArray(), true);
+        g_inModels.insert(m.first);
+        for (LONG i = 0; i < members.GetCount(); ++i) {
+            const X3DObject o(members[i]);
+            if (!o.IsValid()) continue;
+            const uint32_t id = uint32_t(o.GetObjectID());
+            g_inModels.insert(id);
+            const bool mesh = o.GetType() == siPolyMeshType, instance = g_instances.count(id) != 0;
+            if (!mesh && !instance) continue;
+            m.second.scaling[id].parameter = Parameter(o.GetKinematics().GetLocal().GetParameters().GetItem(L"siscaling"));
+            if (mesh) m.second.meshes.push_back(id);
+            else m.second.instances.push_back({id, o});
+        }
+    }
+}
+
 std::set<uint32_t> g_lastObjects;   // the objects last selected as whole objects: component tools work on these
 
 // A selected point, edge or polygon comes as a plain reference named like "model.cube.pnt[6]", with no parent to
@@ -532,6 +632,12 @@ unsigned long long Hash(const CDoubleArray& values) {
 const unsigned long long kUvSeed = 1469598103934665603ull;
 void Mix(unsigned long long& h, const CFloatArray& values) {
     for (LONG i = 0; i < values.GetCount(); ++i) { const float v = values[i]; uint32_t bits; std::memcpy(&bits, &v, 4); h = (h ^ bits) * 1099511628211ull; }
+}
+
+unsigned long long HashFloats(const CFloatArray& values) {
+    unsigned long long h = kUvSeed;
+    Mix(h, values);
+    return h;
 }
 
 // The level the viewports show (Geometry Approximation, which may be inherited; numpad + and - change it).
@@ -622,6 +728,8 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
                     if (material.IsValid()) {
                         const MaterialInfo& info = MaterialOf(material);
                         part.material = uint32_t(material.GetObjectID());
+                        part.source = material.GetRef();
+                        part.uvName = info.uvName;
                         for (LONG k = 0; k < uvSets.GetCount(); ++k)
                             if (info.uvName == ClusterProperty(uvSets[k]).GetName().GetWideString()) uvSet = int(k);
                     }
@@ -679,14 +787,15 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         Report(std::string("mesh ") + e.object.GetName().GetAsciiString() + " at subdivision level " + std::to_string(e.subdivision) + ": " + std::to_string(vertices) + " vertices, " + std::to_string(triangles) + " triangles\n", true);
     }
     e.vertexCount = vertices; e.triangleCount = triangles; e.nodeCount = nodes; e.positionsHash = hash; e.uvHash = uvHash; e.uploaded = true;
+    e.normalsHash = HashFloats(normals);
     return true;
 }
 
 // XSI matrices use row vectors; its rows laid out one after another are the column-major matrix for column vectors.
-void GlobalMatrix(const X3DObject& o, float m[16]) {
-    const MATH::CMatrix4 x = o.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+void Columns(const MATH::CMatrix4& x, float m[16]) {
     for (short r = 0; r < 4; ++r) for (short c = 0; c < 4; ++c) m[r * 4 + c] = float(x.GetValue(r, c));
 }
+void GlobalMatrix(const X3DObject& o, float m[16]) { Columns(o.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), m); }
 
 // What is selected, what it resolves to, and whether any mesh has moved since the last redraw.
 void Trace(bool full) {
@@ -764,30 +873,52 @@ bool Rescan(std::string& err) {
         Entry& e = g_meshes[id];
         e.object = o;
         e.visibility = VisibilityOf(o);
-        e.visible = IsVisible(e.visibility);
-        if (e.visible && !Upload(id, e, true, err)) return false;
+        e.hideMaster = HideMasterOf(o);
+        e.name = std::wstring(o.GetFullName().GetWideString()) + L".";
     }
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
         if (present.count(it->first)) { ++it; continue; }
         InteropRemoveMesh(it->first);
         it = g_meshes.erase(it);
     }
+    ListInstances(all);
+    MarkInstanced();
+    for (auto& m : g_meshes) {
+        Entry& e = m.second;
+        e.visible = SelfVisible(m.first, e);
+        if ((e.visible || e.instanced) && !Upload(m.first, e, true, err)) return false;
+    }
     return true;
 }
 
-// After a frame or parameter change: the known objects' visibility, then the visible meshes. On a frame change alone
-// a mesh whose points stayed put is left as it is; after a parameter change its normals are read again too.
+// Shader parameters changed: the materials are read again; a mesh whose material now uses other UVs is read again.
+void RefreshMaterials() {
+    g_materials.clear();
+    for (auto& m : g_meshes)
+        for (const Part& part : m.second.parts) {
+            if (!part.source.IsValid()) continue;
+            const Material material(part.source);
+            if (material.IsValid() && MaterialOf(material).uvName != part.uvName) m.second.changed = true;
+        }
+}
+
+// After a frame or parameter change: the known objects' visibility, then the visible meshes. A mesh is read in full
+// when one of its own parameters changed (or after a change that may concern any of them); otherwise only if its points
+// moved.
 bool Update(int what, std::string& err) {
     for (Other& o : g_others) if (o.object.IsValid()) o.visible = IsVisible(o.visibility);
     const bool value = (what & kValueChanged) != 0;
     if (value) g_materials.clear();
+    MarkInstanced();
     for (auto& m : g_meshes) {
         Entry& e = m.second;
         if (!e.object.IsValid()) continue;
-        e.visible = IsVisible(e.visibility);
-        if (!e.visible) continue;
+        e.visible = SelfVisible(m.first, e);
+        if (!e.visible && !e.instanced) continue;
         // a parameter change may have rewired triangles, UVs or materials; a frame change only moves points
-        if (!Upload(m.first, e, value, err, !value)) return false;
+        const bool everything = value || e.changed;
+        e.changed = false;
+        if (!Upload(m.first, e, everything, err, !everything)) return false;
     }
     return true;
 }
@@ -798,10 +929,10 @@ bool Update(int what, std::string& err) {
 bool UpdateDragged(std::string& err) {
     const std::set<uint32_t> selected = SelectedObjects(nullptr);
     bool otherSelected = false;   // a bone, control, lattice, curve...: it may be deforming any mesh
-    for (uint32_t id : selected) otherSelected = otherSelected || !g_meshes.count(id);
+    for (uint32_t id : selected) otherSelected = otherSelected || (!g_meshes.count(id) && !g_instances.count(id));
     for (auto& m : g_meshes) {
         Entry& e = m.second;
-        if (!(selected.count(m.first) || otherSelected) || !e.visible || !e.object.IsValid()) continue;
+        if (!(selected.count(m.first) || otherSelected) || !(e.visible || e.instanced) || !e.object.IsValid()) continue;
         if (!Upload(m.first, e, false, err, true, selected.count(m.first) != 0)) return false;
     }
     return true;
@@ -811,19 +942,75 @@ bool UpdateDragged(std::string& err) {
 
 void MirrorSceneChanged(MirrorChange what) { g_pending |= what; }
 
+void MirrorValueChanged(const std::string& name, bool shaderParameter) {
+    // the frame has its own event
+    if (name.compare(0, 12, "PlayControl.") == 0) return;
+    if (shaderParameter) { g_materialsChanged = true; g_pending |= kTimeChanged; return; }
+    // the viewport's own settings are read at every redraw
+    if (name.compare(0, 16, "Scene_Root.XsiVk") == 0) { g_pending |= kTimeChanged; return; }
+    // what is inherited from the scene root can concern every mesh; so can a change that cannot be told
+    if (name.empty() || name.compare(0, 11, "Scene_Root.") == 0 || (name.find(".geomapprox") != std::string::npos)) { g_pending |= kValueChanged; return; }
+    g_changedNames.insert(name);
+    g_pending |= kTimeChanged;
+}
+
+namespace {
+
+// Marks the meshes the changed parameters belong to. A mesh that is only moved or hidden keeps its shape: its points
+// are still looked at, as for every mesh (a moved bone, curve or null may be deforming any of them).
+void MarkChanged() {
+    for (const std::string& changed : g_changedNames) {
+        const std::wstring name(CString(changed.c_str()).GetWideString());
+        for (auto& m : g_meshes) {
+            const std::wstring& own = m.second.name;
+            if (own.empty() || name.compare(0, own.size(), own) != 0) continue;
+            const std::wstring rest = name.substr(own.size());
+            if (rest == L"kine" || rest.compare(0, 5, L"kine.") == 0 || rest.compare(0, 11, L"visibility.") == 0) continue;
+            m.second.changed = true;
+        }
+    }
+    g_changedNames.clear();
+}
+
+}  // namespace
+
+std::string MirrorStaleReport() {
+    int checked = 0, stale = 0;
+    std::string names;
+    for (auto& m : g_meshes) {
+        Entry& e = m.second;
+        if (!(e.visible || e.instanced) || !e.object.IsValid()) continue;
+        const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
+        if (!mesh.IsValid()) continue;
+        ++checked;
+        const long level = SubdivisionOf(e.object);
+        const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(level));
+        CDoubleArray positions;
+        acc.GetVertexPositions(positions);
+        CFloatArray normals;
+        acc.GetNodeNormals(normals);
+        if (e.uploaded && level == e.subdivision && Hash(positions) == e.positionsHash && HashFloats(normals) == e.normalsHash && acc.GetTriangleCount() == e.triangleCount) continue;
+        if (++stale <= 5) names += std::string(" ") + e.object.GetFullName().GetAsciiString();
+    }
+    return std::to_string(stale) + " of " + std::to_string(checked) + " meshes out of date" + names;
+}
+
 void MirrorReset() { g_reset = true; g_pending |= kListChanged; g_summaries = 0; }
 
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work) {
     const auto t0 = std::chrono::steady_clock::now();
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
-        g_meshes.clear(); g_others.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
+        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
     }
     if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
     const int what = g_pending;
     g_pending = 0;
+    if (g_materialsChanged && !(what & (kListChanged | kValueChanged))) RefreshMaterials();
+    g_materialsChanged = false;
+    MarkChanged();
     const bool full = (what & kListChanged) != 0;
     if (full) {
         *work = "rescan";
@@ -841,16 +1028,15 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     items.clear();
     long vertices = 0, triangles = 0;
     size_t meshes = 0;
-    for (auto& m : g_meshes) {
-        const Entry& e = m.second;
-        if (!e.visible || !e.uploaded || !e.object.IsValid()) continue;
+    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix) {
         DrawItem d{};
-        d.mesh = m.first;
-        GlobalMatrix(e.object, d.model);
+        d.mesh = id;
+        Columns(matrix, d.model);
         for (const Part& part : e.parts) {
             if (!part.count) continue;
             const auto found = g_materials.find(part.material);
-            const MaterialInfo info = found != g_materials.end() ? found->second : MaterialInfo();
+            static const MaterialInfo plain;
+            const MaterialInfo& info = found != g_materials.end() ? found->second : plain;
             std::memcpy(d.color, info.color, sizeof d.color);
             d.texture = info.texture; d.normalMap = info.normalMap; d.specularMap = info.specularMap; d.shininess = info.shininess;
             std::memcpy(d.specular, info.specular, sizeof d.specular);
@@ -867,6 +1053,19 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         }
         ++meshes;
         vertices += e.vertexCount; triangles += e.triangleCount;
+    };
+    for (auto& m : g_meshes) {
+        const Entry& e = m.second;
+        if (e.visible && e.uploaded && e.object.IsValid()) add(m.first, e, e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4());
+    }
+    // what the instances show: the same meshes, each at the place its instance gives it
+    for (const auto& i : g_instances) {
+        if (!i.second.object.IsValid() || !i.second.visible) continue;
+        const Placed place = PlacedAt(i.second.object.GetKinematics().GetGlobal().GetTransform());
+        WalkInstance(i.second, &place, 0, [&](uint32_t id, const Placed* at) {
+            const Entry& e = g_meshes[id];
+            if (e.uploaded) add(id, e, at->matrix);
+        });
     }
     if (full && !items.empty() && g_summaries < 5) {
         ++g_summaries;
@@ -876,6 +1075,34 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         Report(line, true);
     }
     return true;
+}
+
+std::string MirrorInstanceReport() {
+    const CRefArray all = Application().GetActiveSceneRoot().FindChildren2(L"", L"", CStringArray(), true);
+    g_meshes.clear();
+    for (LONG i = 0; i < all.GetCount(); ++i) {
+        const X3DObject o(all[i]);
+        if (!o.IsValid() || o.GetType() != siPolyMeshType) continue;
+        Entry& e = g_meshes[uint32_t(o.GetObjectID())];
+        e.object = o; e.visibility = VisibilityOf(o); e.hideMaster = HideMasterOf(o);
+    }
+    ListInstances(all);
+    MarkInstanced();
+    std::string out;
+    auto line = [&](const char* kind, const X3DObject& shownBy, uint32_t id, const MATH::CMatrix4& m) {
+        out += std::string(kind) + "|" + shownBy.GetFullName().GetAsciiString() + "|" + g_meshes[id].object.GetFullName().GetAsciiString() + "|";
+        for (short r = 0; r < 4; ++r) for (short c = 0; c < 4; ++c) { char n[32]; snprintf(n, sizeof n, "%.9g ", m.GetValue(r, c)); out += n; }
+        out += "\n";
+    };
+    for (const auto& m : g_meshes)
+        if (SelfVisible(m.first, m.second)) line("mesh", m.second.object, m.first, m.second.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4());
+    for (const auto& i : g_instances) {
+        if (!i.second.visible) continue;
+        const Placed place = PlacedAt(i.second.object.GetKinematics().GetGlobal().GetTransform());
+        WalkInstance(i.second, &place, 0, [&](uint32_t id, const Placed* at) { line("shown", i.second.object, id, at->matrix); });
+    }
+    MirrorReset();   // the live view lists everything again
+    return out;
 }
 
 void MirrorTraceToggle() {
@@ -1395,6 +1622,6 @@ CRefArray MirrorOverlayObjects() {
     CRefArray out;
     const std::set<uint32_t> selected = SelectedObjects(&out);
     for (const Other& o : g_others)
-        if (o.visible && o.object.IsValid() && !selected.count(uint32_t(o.object.GetObjectID()))) out.Add(o.object.GetRef());
+        if (o.visible && o.object.IsValid() && !selected.count(uint32_t(o.object.GetObjectID())) && !g_instances.count(uint32_t(o.object.GetObjectID()))) out.Add(o.object.GetRef());
     return out;
 }

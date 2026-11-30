@@ -12,11 +12,19 @@ enum MirrorChange {
     kListChanged = 4,    // objects added or removed: the list of objects too
 };
 void MirrorSceneChanged(MirrorChange what);
+// A parameter changed: its full name says what has to be read again. `shaderParameter`: it belongs to a shader.
+void MirrorValueChanged(const std::string& name, bool shaderParameter);
+// Diagnostic: how many visible meshes differ from what Softimage has now (0 when the view is up to date).
+std::string MirrorStaleReport();
 void MirrorReset();          // another scene: forget every mesh
 
 // Called inside the view pass (GL context current). Fills the meshes to draw.
 // `work` names what this redraw had to do: "rescan", "value", "time", "drag" or "idle".
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work);
+
+// Diagnostic: every mesh the view would draw, one line each: "mesh" or "shown" (by an instance), who draws it, the mesh,
+// and the 16 numbers of its place.
+std::string MirrorInstanceReport();
 
 // Diagnostic: while on, each redraw whose selection or mesh state differs from the one before is written to the report.
 void MirrorTraceToggle();
