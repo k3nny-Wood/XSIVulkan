@@ -1,9 +1,12 @@
 // Keeps the renderer's copy of the scene's polygon meshes current.
 #pragma once
 #include <xsi_ref.h>
+#include <functional>
+#include <set>
 #include <string>
 #include <vector>
 #include "interop.h"
+#include "isolation.h"
 
 // What changed decides how much is re-read at the next redraw.
 enum MirrorChange {
@@ -22,7 +25,9 @@ void MirrorReset();          // another scene: forget every mesh
 // `work` names what this redraw had to do: "rescan", "value", "time", "drag" or "idle".
 // `navigating`: this view's camera has moved since its last redraw, so a held mouse button is moving the camera and
 // not editing the scene.
-bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating = false);
+// `leftOut` is asked, once the scene has been read, which of the objects that would show are not to (Isolate Selection).
+using MirrorFilter = std::function<std::set<uint32_t>(const IsolationCandidates&)>;
+bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating = false, const MirrorFilter& leftOut = {});
 
 // Diagnostic: every mesh the view would draw, one line each: "mesh" or "shown" (by an instance), who draws it, the mesh,
 // and the 16 numbers of its place.

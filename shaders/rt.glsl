@@ -24,15 +24,29 @@ vec3 skyAlong(vec3 direction, float blur) {
     return textureLod(environmentMap, panoramaAt(turned(direction)), blur * scene.environment.w).rgb * scene.environment.y;
 }
 
-bool metSky;   // whether the last radianceAlong left the scene
+bool metSky;   // whether the last radianceAlong left the scene without meeting anything
+float showLamps = 0.0;   // reflections: how much of the area lights a ray shows (lampShare)
+// of the last radianceAlong, when it ended on a lit surface: where and from which direction, how much of its light
+// comes back through the mirrors on the way, and what the lamps gave
+bool metSurface;
+vec3 metPoint, metDirection, metKept, metLamps;
 
-// linear light arriving from `direction`: what the ray hits, lit by the scene's lights (with shadow rays), or the sky
+// linear light arriving from `direction`: what the ray hits, lit by the scene's lights (with shadow rays), or the sky.
+// Smooth metal sends the ray on, a few times, as a mirror does.
 vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
+    vec3 lamps_ = vec3(0.0), kept = vec3(1.0);
+    metSurface = false;
+    for (int bounce = 0; ; ++bounce) {
     rayQueryEXT query;
     rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0x01, from, 0.0, direction, 1e30);   // (glass: mask 2, unseen here)
     while (rayQueryProceedEXT(query)) {}
-    metSky = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT;
-    if (metSky) return skyAlong(direction, skyBlur);
+    const bool missed = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+    metSky = missed && bounce == 0;
+    if (showLamps > 0.0) {
+        const float farthest = missed ? 1e30 : rayQueryGetIntersectionTEXT(query, true);
+        lamps_ += kept * lampsAlong((scene.view * vec4(from, 1.0)).xyz, normalize(mat3(scene.view) * direction), farthest) * showLamps;
+    }
+    if (missed) return lamps_ + kept * min(skyAlong(direction, skyBlur), vec3(16.0));
     const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, true)];
     const uint first = s.range.x + 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
     const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, true);
@@ -49,9 +63,20 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     vec3 n = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
     if (dot(n, direction) > 0.0) n = -n;
     const vec3 colour = clamp(textureLod(maps[nonuniformEXT(s.range.y)], uv, 2.0).rgb * s.color.rgb, 0.0, 1.0);
-    if (s.color.w < 0.5) return toLinear(colour) / scene.exposure.x;   // constant materials give off their colour
+    if (s.color.w < 0.5) return lamps_ + kept * (toLinear(colour) / scene.exposure.x);   // constant materials give off their colour
+    if (s.color.w > 1.5 && s.values.y > 0.5 && s.values.x < 0.15 && bounce < 3) {   // a mirror
+        kept *= toLinear(colour);
+        from += direction * rayQueryGetIntersectionTEXT(query, true) + n * scene.sizes.x * 0.0015;
+        direction = reflect(direction, n);
+        continue;
+    }
     const vec3 albedo = toLinear(colour) * (1.0 - 0.5 * s.values.y);
     const float t = rayQueryGetIntersectionTEXT(query, true);
+    metSurface = true;
+    metPoint = from + direction * t;
+    metDirection = direction;
+    metKept = kept;
+    metLamps = lamps_;
     const vec3 p = from + direction * t + n * scene.sizes.x * 0.0015;
     const vec3 seen = (scene.view * vec4(p, 1.0)).xyz, viewNormal = normalize(mat3(scene.view) * n);
     vec3 light = scene.environment.x > 0.5 ? restIrradiance(viewNormal) : vec3(kAmbient);
@@ -79,7 +104,8 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
         if (!blocked(p, toWorld(l), distance_)) light += scene.lights[i].color.rgb * (facing * reach);
     }
     if (count == 0 && scene.environment.x < 0.5) light += vec3(0.5 * max(dot(n, -direction), 0.0));
-    return albedo * light;
+    return lamps_ + kept * min(albedo * light, vec3(16.0));
+    }
 }
 
 // the i-th of `count` directions spread over a hemisphere around n, more of them near n (cosine weighted)

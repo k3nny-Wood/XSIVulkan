@@ -78,6 +78,19 @@ vec4 screenTrace(vec3 p, vec3 n, vec3 r, float roughness) {
 }
 
 #ifdef RAY_TRACED
+// what a reflected ray shows: a surface that is also on the screen is taken from there, with all its shading (what
+// scatters under it included); others are shaded at the ray's end, more simply
+vec3 reflectedAlong(vec3 from, vec3 direction, float roughness) {
+    const vec3 traced = radianceAlong(from, direction, roughness);
+    if (!metSurface) return traced;
+    const vec3 seen = (scene.view * vec4(metPoint, 1.0)).xyz;
+    if (scene.info.w < 0.5 && seen.z > -1e-5) return traced;   // behind the eye
+    const vec2 uv = screenOf(seen);
+    if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0 || textureLod(litMap, uv, 0.0).a < 1.5) return traced;
+    if (abs(at(uv).z - seen.z) > scene.sizes.x * 0.004) return traced;   // hidden there
+    return metLamps + metKept * min(radianceAt(uv, normalize(mat3(scene.view) * metDirection)), vec3(16.0));
+}
+
 // traced reflections: one mirrored ray, or several spread by the roughness (a GGX lobe)
 vec3 tracedReflection(vec3 p, vec3 n, vec3 v, float roughness) {
     const vec3 wn = toWorld(n), wv = toWorld(v), from = (scene.inverseView * vec4(p, 1.0)).xyz + wn * scene.sizes.x * 0.002;
@@ -94,7 +107,9 @@ vec3 tracedReflection(vec3 p, vec3 n, vec3 v, float roughness) {
         }
         vec3 r = reflect(-wv, h);
         if (dot(r, wn) <= 0.0) r = reflect(-wv, wn);
-        sum += min(radianceAlong(from, r, roughness), vec3(16.0));
+        showLamps = lampShare(roughness);
+        sum += reflectedAlong(from, r, roughness);
+        showLamps = 0.0;
     }
     return sum / float(rays);
 }
@@ -117,11 +132,14 @@ vec3 mirrored(vec3 p, vec3 n, vec3 v, float roughness) {
         return seen;
     }
 #endif
+    float hidden = 0.0;
     if (scene.effects.y > 0.5 && sharp > 0.0 && (scene.info.w > 0.5 || r.z < 0.9)) {
         const vec4 hit = screenTrace(p, n, r, roughness);
         seen = mix(seen, hit.rgb, hit.a * sharp);
+        hidden = hit.a;
     }
-    return seen;
+    const float lamps = lampShare(roughness) * (1.0 - hidden);
+    return lamps > 0.0 ? seen + lampsAlong(p, r, 1e30) * lamps : seen;
 }
 
 // ---- refraction (after ISX's): what comes through a see-through surface. rgb: the light, a: how much of it is something

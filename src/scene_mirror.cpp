@@ -12,6 +12,8 @@
 #include <xsi_decl.h>
 #include <xsi_floatarray.h>
 #include <xsi_doublearray.h>
+#include <xsi_fcurve.h>
+#include <xsi_fcurvekey.h>
 #include <xsi_filter.h>
 #include <xsi_longarray.h>
 #include <xsi_geometryaccessor.h>
@@ -33,11 +35,14 @@
 #include <xsi_property.h>
 #include <xsi_selection.h>
 #include <xsi_siobject.h>
+#include <xsi_source.h>
 #include <xsi_transformation.h>
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
 #include "instance_place.h"
 #include "environment.h"
+#include "image_file.h"
+#include "color_mix.h"
 #include "color_lut.h"
 #include "match_cycles.h"
 #include "scene_timing.h"
@@ -48,7 +53,11 @@
 #include <cstring>
 #include <cwctype>
 #include <algorithm>
+#include <deque>
+#include <future>
 #include <map>
+#include <memory>
+#include <thread>
 #include <set>
 
 using namespace XSI;
@@ -117,14 +126,13 @@ std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whe
 std::map<std::wstring, uint32_t> g_textures;        // by clip and file: loaded once (0 = could not be read)
 uint32_t g_nextTexture = 1;
 std::set<uint32_t> g_reportedMaterials;
+std::set<uint32_t> g_leftOut;   // what the view of the latest redraw has not isolated
 
 // The clip's picture as RGBA bytes, bottom row first.
 bool ReadImage(ImageClip2& clip, std::vector<uint8_t>& rgba, int& width, int& height, std::string& note) {
     Image image = clip.GetImage();
     if (!image.IsValid()) { note = "no image data"; return false; }
     LONG w = image.GetResX(), h = image.GetResY();
-    const LONG largest = (std::max)(w, h);
-    if (largest > 4096) { image = clip.GetScaledDownImage((largest + 4095) / 4096); if (!image.IsValid()) { note = "could not be scaled down"; return false; } w = image.GetResX(); h = image.GetResY(); }
     const LONG channels = image.GetNumChannels(), size = image.GetChannelSize();
     const uint8_t* data = static_cast<const uint8_t*>(image.GetPixelArray());
     if (w < 1 || h < 1 || !data || channels < 1 || channels > 4 || (size != 1 && size != 2 && size != 4) || double(image.GetPixelArraySize()) < double(w) * h * channels * size) {
@@ -171,31 +179,95 @@ bool ReadImage(ImageClip2& clip, std::vector<uint8_t>& rgba, int& width, int& he
     return true;
 }
 
-// Loads a clip's picture once. A normal map with its x kept in alpha (the compressed "DXT5nm" layout) is unpacked.
+// A normal map with its x kept in alpha (the compressed "DXT5nm" layout) is unpacked.
+bool UnpackNormals(std::vector<uint8_t>& rgba) {
+    uint8_t low[4] = {255, 255, 255, 255}, high[4] = {0, 0, 0, 0};
+    for (size_t i = 0; i < rgba.size(); ++i) { low[i & 3] = (std::min)(low[i & 3], rgba[i]); high[i & 3] = (std::max)(high[i & 3], rgba[i]); }
+    if (!(high[0] - low[0] <= 8 && high[3] - low[3] > 32)) return false;
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        const float x = rgba[i + 3] / 127.5f - 1.0f, y = rgba[i + 1] / 127.5f - 1.0f, z = std::sqrt((std::max)(0.0f, 1.0f - x * x - y * y));
+        rgba[i] = rgba[i + 3]; rgba[i + 2] = uint8_t((z + 1.0f) * 127.5f + 0.5f);
+    }
+    return true;
+}
+
+// Whether the clip shows its file as it is: nothing in the clip crops, flips or recolours it, and it is a single still.
+bool ShowsItsFile(ImageClip2& clip) {
+    const std::pair<const wchar_t*, double> plain[] = {{L"Radius", 0}, {L"Hue", 0}, {L"Saturation", 100}, {L"Gain", 100}, {L"Brightness", 0}, {L"Xmin", 0}, {L"Xmax", 1},
+        {L"Ymin", 0}, {L"Ymax", 1}, {L"GrayScale", 0}, {L"SixteenBitsPerChannel", 0}, {L"FlipX", 0}, {L"FlipY", 0}, {L"Exposure", 0}, {L"FieldType", 0}};
+    for (const auto& p : plain) {
+        const Parameter value = clip.GetParameter(p.first);
+        if (!value.IsValid() || std::fabs(double(value.GetValue()) - p.second) > 1e-6) return false;
+    }
+    const Source source(clip.GetSource());
+    if (!source.IsValid()) return false;
+    const Parameter frames = source.GetParameter(L"NumberOfFrames");
+    return frames.IsValid() && double(frames.GetValue()) <= 1.0;
+}
+
+// Most of the time a scene takes to appear goes into its pictures, and Softimage decodes them one at a time. Plain
+// picture files are therefore decoded here, several at once: a clip gets its id straight away and the pixels follow
+// before the view is drawn.
+struct Decoded { bool ok = false; int width = 0, height = 0; std::vector<uint8_t> rgba; };
+struct Decoding { uint32_t id; CRef clip; std::wstring key; bool normals; std::string name; size_t pixels; std::future<Decoded> job; };
+std::deque<Decoding> g_decoding;
+
+// The picture as Softimage reads it.
+bool LoadThroughSoftimage(ImageClip2& clip, uint32_t id, bool normals, int& w, int& h, std::string& note) {
+    std::vector<uint8_t> rgba;
+    if (!ReadImage(clip, rgba, w, h, note)) return false;
+    if (normals && UnpackNormals(rgba)) note += ", x taken from alpha";
+    std::string err;
+    if (InteropSetTexture(id, rgba.data(), w, h, err)) return true;
+    note = err;
+    return false;
+}
+
+void FinishOldestPicture() {
+    Decoding d = std::move(g_decoding.front());
+    g_decoding.pop_front();
+    const Decoded picture = d.job.get();
+    std::string err;
+    if (picture.ok && InteropSetTexture(d.id, picture.rgba.data(), picture.width, picture.height, err)) return;
+    // a file that opened but could not be read to its end, or no room for it: Softimage's reading is tried
+    ImageClip2 clip(d.clip);
+    int w = 0, h = 0;
+    std::string note;
+    if (clip.IsValid() && LoadThroughSoftimage(clip, d.id, d.normals, w, h, note)) return;
+    g_textures[d.key] = 0;
+    Report("image " + d.name + " NOT loaded: " + (err.empty() ? note : err) + "\n", true);
+}
+
+void FinishPictures() { while (!g_decoding.empty()) FinishOldestPicture(); }
+
+// Loads a clip's picture once.
 uint32_t LoadClip(ImageClip2& clip, bool normals, std::string& text) {
-    const std::wstring key = std::wstring(clip.GetFullName().GetWideString()) + L"|" + clip.GetFileName().GetWideString() + (normals ? L"|n" : L"");
+    const std::wstring path = clip.GetFileName().GetWideString();
+    const std::wstring key = std::wstring(clip.GetFullName().GetWideString()) + L"|" + path + (normals ? L"|n" : L"");
     const std::string file = clip.GetFileName().GetAsciiString();
     const auto known = g_textures.find(key);
     if (known != g_textures.end()) { text = "image " + file; return known->second; }
-    std::vector<uint8_t> rgba;
     int w = 0, h = 0;
-    std::string note, err;
-    uint32_t id = 0;
-    if (ReadImage(clip, rgba, w, h, note)) {
-        if (normals) {
-            uint8_t low[4] = {255, 255, 255, 255}, high[4] = {0, 0, 0, 0};
-            for (size_t i = 0; i < rgba.size(); ++i) { low[i & 3] = (std::min)(low[i & 3], rgba[i]); high[i & 3] = (std::max)(high[i & 3], rgba[i]); }
-            if (high[0] - low[0] <= 8 && high[3] - low[3] > 32) {
-                for (size_t i = 0; i < rgba.size(); i += 4) {
-                    const float x = rgba[i + 3] / 127.5f - 1.0f, y = rgba[i + 1] / 127.5f - 1.0f, z = std::sqrt((std::max)(0.0f, 1.0f - x * x - y * y));
-                    rgba[i] = rgba[i + 3]; rgba[i + 2] = uint8_t((z + 1.0f) * 127.5f + 0.5f);
-                }
-                note += ", x taken from alpha";
-            }
-        }
-        if (InteropSetTexture(g_nextTexture, rgba.data(), w, h, err)) id = g_nextTexture++;
-        else note = err;
+    if (ShowsItsFile(clip) && ImageFileSize(path, w, h)) {
+        // no more at once than the processor can work on, and not too many large ones: each is held whole in memory
+        static const size_t atOnce = (std::min)((std::max)(std::thread::hardware_concurrency(), 2u), 8u);
+        const size_t pixels = size_t(w) * h, most = size_t(4) * 8192 * 8192;
+        auto held = [] { size_t sum = 0; for (const Decoding& d : g_decoding) sum += d.pixels; return sum; };
+        while (!g_decoding.empty() && (g_decoding.size() >= atOnce || held() + pixels > most)) FinishOldestPicture();
+        const uint32_t id = g_nextTexture++;
+        std::future<Decoded> job = std::async(std::launch::async, [path, normals] {
+            Decoded d;
+            d.ok = ImageFileRead(path, d.rgba, d.width, d.height);
+            if (d.ok && normals) UnpackNormals(d.rgba);
+            return d;
+        });
+        g_decoding.push_back({id, clip.GetRef(), key, normals, file, pixels, std::move(job)});
+        g_textures[key] = id;
+        text = "image " + file + " " + std::to_string(w) + "x" + std::to_string(h) + " (read from the file)";
+        return id;
     }
+    std::string note;
+    const uint32_t id = LoadThroughSoftimage(clip, g_nextTexture, normals, w, h, note) ? g_nextTexture++ : 0;
     g_textures[key] = id;
     text = "image " + file + (id ? " " + std::to_string(w) + "x" + std::to_string(h) + " (" + note + ")" : " NOT loaded: " + note);
     return id;
@@ -301,8 +373,213 @@ Shader SourceShader(const Parameter& p) {
     return shader.IsValid() ? shader : Shader(SIObject(source).GetParent());
 }
 
+float Screen(float linear) { return linear <= 0.0031308f ? (std::max)(linear, 0.0f) * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f; }
+
 bool IsProgram(const Shader& shader, const char* part) {
     return shader.IsValid() && std::string(shader.GetProgID().GetAsciiString()).find(part) != std::string::npos;
+}
+
+// ---- mix nodes: worked out into one picture (color_mix.h) ----
+std::map<std::wstring, std::shared_ptr<const MixPicture>> g_pictures;   // what feeds mix nodes, kept for the next change
+struct Baked { uint32_t id = 0; std::string made; };
+std::map<std::wstring, Baked> g_baked;   // by the input that a mix feeds
+
+// A node that is worked out here.
+bool IsMix(const Shader& shader) {
+    for (const char* name : {"CyclesMixRGB", "CyclesMixColor", "CyclesMixFloat", "CyclesBrightContrast", "CyclesInvert", "CyclesColorCurves", "CyclesRGBCurves"})
+        if (IsProgram(shader, name)) return true;
+    return false;
+}
+
+// The curves of a cycColorCurves node (one curve for all three channels) or of a cycRGBCurves node (one each), sampled
+// as the Sycles add-on samples them: 256 steps from the earliest first key to the latest last one. Returns a number that
+// changes with the curves.
+unsigned long long ReadCurves(const Shader& shader, MixNode& node) {
+    const bool each = IsProgram(shader, "CyclesRGBCurves");
+    const wchar_t* names[3] = {each ? L"rCurve" : L"Curve", each ? L"gCurve" : L"Curve", each ? L"bCurve" : L"Curve"};
+    FCurve curves[3];
+    double first = 0, last = 0;
+    for (int c = 0; c < 3; ++c) {
+        const Parameter p = shader.GetParameter(names[c]);
+        if (!p.IsValid()) return 0;
+        const CRef value = p.GetValue();
+        curves[c] = FCurve(value);
+        if (!curves[c].IsValid() || curves[c].GetNumKeys() < 2) return 0;
+        const double begins = CTime(curves[c].GetKeyAtIndex(0).GetTime()).GetTime(), ends = CTime(curves[c].GetKeyAtIndex(curves[c].GetNumKeys() - 1).GetTime()).GetTime();
+        first = c ? (std::min)(first, begins) : begins;
+        last = c ? (std::max)(last, ends) : ends;
+    }
+    node.first = float(first); node.last = float(last);
+    unsigned long long hash = 1469598103934665603ull;
+    for (double end : {first, last}) {
+        uint64_t bits;
+        std::memcpy(&bits, &end, 8);
+        hash = (hash ^ bits) * 1099511628211ull;
+    }
+    for (int c = 0; c < 3; ++c) {
+        if (c && !each) { node.curve[c] = node.curve[0]; continue; }
+        node.curve[c].resize(256);
+        for (int i = 0; i < 256; ++i) {
+            node.curve[c][i] = float(double(curves[c].Eval(CTime(first + (last - first) * i / 255.0))));
+            uint32_t bits;
+            std::memcpy(&bits, &node.curve[c][i], 4);
+            hash = (hash ^ bits) * 1099511628211ull;
+        }
+    }
+    return hash;
+}
+
+// Softimage sends no event when a curve is edited: the curves in use are looked at again at every redraw.
+std::map<std::wstring, std::pair<Shader, unsigned long long>> g_curves;
+
+bool CurvesChanged() {
+    bool changed = false;
+    for (auto it = g_curves.begin(); it != g_curves.end();) {
+        if (!it->second.first.IsValid()) { it = g_curves.erase(it); continue; }
+        MixNode node;
+        const unsigned long long now = ReadCurves(it->second.first, node);
+        changed = changed || now != it->second.second;
+        it->second.second = now;
+        ++it;
+    }
+    return changed;
+}
+
+std::shared_ptr<const MixPicture> PictureOf(ImageClip2& clip, std::wstring& key) {
+    const std::wstring path = clip.GetFileName().GetWideString();
+    key = std::wstring(clip.GetFullName().GetWideString()) + L"|" + path;
+    const auto known = g_pictures.find(key);
+    if (known != g_pictures.end()) return known->second;
+    auto picture = std::make_shared<MixPicture>();
+    int w = 0, h = 0;
+    std::string note;
+    const bool read = ShowsItsFile(clip) && ImageFileSize(path, w, h) && ImageFileRead(path, picture->rgba, picture->width, picture->height);
+    if (!read && !ReadImage(clip, picture->rgba, picture->width, picture->height, note)) picture.reset();
+    g_pictures[key] = picture;
+    return picture;
+}
+
+// Softimage's converters (Color to Scalar and the like) are passed through, as the Sycles add-on passes through them:
+// the parameter that is really fed, `p` itself or the input of the last converter before it.
+Parameter Through(Parameter p, bool* converted = nullptr) {
+    for (int i = 0; i < 8 && p.IsValid(); ++i) {
+        const Shader shader = SourceShader(p);
+        if (!IsProgram(shader, "sib_color_to_scalar.") && !IsProgram(shader, "sib_scalar_to_color.") && !IsProgram(shader, "sib_color_to_vector.") && !IsProgram(shader, "sib_vector_to_color.")) break;
+        const Parameter input = shader.GetParameter(L"input");
+        if (!input.IsValid()) break;
+        p = input;
+        if (converted) *converted = true;
+    }
+    return p;
+}
+
+// Whether what feeds a parameter has to be worked out here: a node of the list above, or a converter's own value.
+bool NeedsNodes(const Parameter& p) {
+    bool converted = false;
+    const Parameter fed = Through(p, &converted);
+    return IsMix(SourceShader(fed)) || (converted && !SourceOf(fed).IsValid());
+}
+
+// What feeds a parameter, as a tree of values, pictures and mixes. `made` collects what the result depends on.
+MixInput MixInputOf(const Parameter& wired, int depth, std::string& made, std::string& text) {
+    MixInput in;
+    if (!wired.IsValid()) return in;
+    const Parameter p = Through(wired);
+    const CRef source = SourceOf(p);
+    if (source.IsValid() && depth < 8) {
+        const Shader shader = SourceShader(p);
+        if (IsMix(shader)) {
+            auto node = std::make_shared<MixNode>();
+            const bool numbers = IsProgram(shader, "CyclesMixFloat"), old = IsProgram(shader, "CyclesMixRGB");
+            auto input = [&](const wchar_t* name) { return shader.GetParameter(name); };
+            auto on = [&](const wchar_t* name, bool without) { const Parameter q = input(name); return q.IsValid() ? bool(q.GetValue()) : without; };
+            if (IsProgram(shader, "CyclesBrightContrast") || IsProgram(shader, "CyclesInvert") || IsProgram(shader, "CyclesColorCurves") || IsProgram(shader, "CyclesRGBCurves")) {
+                const bool bright = IsProgram(shader, "CyclesBrightContrast"), curves = IsProgram(shader, "CyclesColorCurves") || IsProgram(shader, "CyclesRGBCurves");
+                node->kind = bright ? MixKind::BrightContrast : curves ? MixKind::Curves : MixKind::Invert;
+                made += "node " + std::to_string(int(node->kind)) + " (";
+                if (curves) {
+                    node->extrapolate = on(L"extrapolate", false);
+                    if (node->extrapolate) made += "on ";
+                    const unsigned long long hash = ReadCurves(shader, *node);
+                    g_curves[shader.GetFullName().GetWideString()] = {shader, hash};
+                    made += "curve " + std::to_string(hash) + " ";
+                }
+                node->factor = MixInputOf(input(bright ? L"Bright" : L"Fac"), depth + 1, made, text);
+                node->a = MixInputOf(input(L"Color"), depth + 1, made, text);
+                if (bright) node->b = MixInputOf(input(L"Contrast"), depth + 1, made, text);
+                made += ")";
+                in.node = node;
+                return in;
+            }
+            if (!numbers) {
+                const char* names[] = {"Mix", "Add", "Multiply", "Screen", "Overlay", "Subtract", "Divide", "Difference", "Darken", "Lighten", "Dodge", "Burn", "Hue", "Saturation", "Value", "Color", "Soft Light", "Linear Light", "Exclusion"};
+                const Parameter type = input(L"Type");
+                const std::string chosen = type.IsValid() ? CString(type.GetValue()).GetAsciiString() : "Mix";
+                for (int i = 0; i < 19; ++i) if (chosen == names[i]) node->type = MixType(i);
+            }
+            // the older cycMixRGB always keeps its factor in range; its clamp switch is for the result
+            node->clampFactor = old || on(L"UseClamp", true);
+            node->clampResult = old ? on(L"UseClamp", false) : on(L"UseClampResult", false);
+            made += "mix " + std::to_string(int(node->type)) + (node->clampFactor ? " f" : "") + (node->clampResult ? " r" : "") + " (";
+            node->factor = MixInputOf(input(old ? L"Fac" : L"Factor"), depth + 1, made, text);
+            node->a = MixInputOf(input(old ? L"Color1" : L"A"), depth + 1, made, text);
+            node->b = MixInputOf(input(old ? L"Color2" : L"B"), depth + 1, made, text);
+            made += ")";
+            in.node = node;
+            return in;
+        }
+        CRef clipRef;
+        if (FindNormalClip(source, true, 0, clipRef)) {
+            ImageClip2 clip(clipRef);
+            std::wstring key;
+            in.picture = PictureOf(clip, key);
+            if (in.picture) {
+                const Parameter space = IsProgram(shader, "CyclesImageTexture") ? shader.GetParameter(L"ColorSpace") : Parameter();
+                in.srgb = !space.IsValid() || CString(space.GetValue()) == L"color";
+                const Parameter port(source);
+                in.alpha = port.IsValid() && std::wcsstr(port.GetScriptName().GetWideString(), L"Alpha") != nullptr;   // "Alpha" or "outAlpha"
+                made += "picture " + std::string(CString(key.c_str()).GetAsciiString()) + (in.srgb ? " s" : "") + (in.alpha ? " a" : "") + ";";
+                return in;
+            }
+        }
+        text += std::string("; what feeds ") + p.GetName().GetAsciiString() + " is not read";
+    }
+    const Parameter red = p.GetParameter(L"red");
+    if (red.IsValid()) {
+        const wchar_t* parts[3] = {L"red", L"green", L"blue"};
+        for (int k = 0; k < 3; ++k) in.value[k] = float(double(p.GetParameter(parts[k]).GetValue()));
+    } else in.value[0] = in.value[1] = in.value[2] = float(double(p.GetValue()));
+    char numbers[80];
+    snprintf(numbers, sizeof numbers, "%.6g %.6g %.6g;", in.value[0], in.value[1], in.value[2]);
+    made += numbers;
+    return in;
+}
+
+// A mix wired to `p`: its picture (`map`), or with no picture feeding it the value it comes to (`value`, linear).
+// `colour`: the picture holds screen colours.
+void MixOf(const Shader& shader, const Parameter& p, bool colour, uint32_t& map, float value[3], std::string& text) {
+    std::string made = colour ? "screen " : "numbers ", notes;
+    const MixInput in = MixInputOf(p, 0, made, notes);
+    const std::string name = p.GetScriptName().GetAsciiString();
+    int w = 0, h = 0;
+    if (!MixSize(in, w, h)) {
+        MixEvaluate(in, 0.5f, 0.5f, value);
+        if (!colour) value[0] = value[1] = value[2] = MixNumber(value);
+        text += "; " + name + " from colour nodes" + notes;
+        return;
+    }
+    Baked& baked = g_baked[std::wstring(shader.GetFullName().GetWideString()) + L"." + p.GetScriptName().GetWideString()];
+    if (!baked.id || baked.made != made) {
+        std::vector<uint8_t> rgba;
+        MixBake(in, colour, w, h, rgba);
+        const uint32_t id = baked.id ? baked.id : g_nextTexture;
+        std::string err;
+        if (!InteropSetTexture(id, rgba.data(), w, h, err)) { text += "; mix not made: " + err; return; }
+        if (!baked.id) ++g_nextTexture;
+        baked.id = id; baked.made = made;
+    }
+    map = baked.id;
+    text += "; " + name + " from colour nodes " + std::to_string(w) + "x" + std::to_string(h) + notes;
 }
 
 // The inputs of a Vulkan PBR node: an image wired to an input replaces its value.
@@ -317,12 +594,17 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
         if (name == "out") continue;
         uint32_t map = 0;
         CRef clipRef;
-        if (p.GetSource().IsValid()) {
+        float mixed[3] = {0, 0, 0};
+        const bool mix = name != "normal_map" && p.GetSource().IsValid() && NeedsNodes(p);
+        if (mix) MixOf(shader, p, name == "albedo", map, mixed, text);
+        else if (p.GetSource().IsValid()) {
             std::string loaded;
             if (FindNormalClip(p.GetSource(), true, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, name == "normal_map", loaded); }
             text += "; " + name + (map ? " " + loaded : " is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")"));
         }
-        if (name == "albedo") {
+        if (name == "albedo" && mix && !map) {
+            for (int k = 0; k < 3; ++k) info.color[k] = Screen(mixed[k]);
+        } else if (name == "albedo") {
             info.texture = map;
             const wchar_t* parts[3] = {L"red", L"green", L"blue"};
             for (int k = 0; k < 3; ++k) {
@@ -330,8 +612,8 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
                 if (map) info.color[k] = 1.0f;
                 else if (c.IsValid()) info.color[k] = float(double(c.GetValue()));
             }
-        } else if (name == "roughness") { info.roughnessMap = map; info.roughness = map ? 1.0f : float(double(p.GetValue())); }
-        else if (name == "metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : float(double(p.GetValue())); }
+        } else if (name == "roughness") { info.roughnessMap = map; info.roughness = map ? 1.0f : mix ? mixed[0] : float(double(p.GetValue())); }
+        else if (name == "metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : mix ? mixed[0] : float(double(p.GetValue())); }
         else if (name == "normal_map") info.normalMap = map;
         else if (name == "flip_green") info.flipGreen = bool(p.GetValue());
         else if (name == "ao_map") info.aoMap = map;
@@ -370,7 +652,10 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         const bool normal = name == "Normal";
         const bool tinted = name == "BaseColor" || (!principled && name == "Color");
         uint32_t map = 0;
-        if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal)) {
+        float mixed[3] = {0, 0, 0};
+        const bool mix = wired && (tinted || name == "Roughness" || name == "Metallic") && NeedsNodes(p);
+        if (mix) MixOf(shader, p, tinted, map, mixed, text);
+        else if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal)) {
             CRef clipRef;
             std::string loaded;
             // for the normal input only an image behind a normal map node counts (a bump node's height map does not)
@@ -382,9 +667,9 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             for (int k = 0; k < 3; ++k) { const Parameter c = p.GetParameter(parts[k]); if (c.IsValid()) out[k] = float(double(c.GetValue())); }
         };
         auto value = [&]() { return float(double(p.GetValue())); };
-        if (tinted) { info.texture = map; colour(base); }
-        else if (name == "Roughness") { if (kind != CyclesSubsurface) { info.roughnessMap = map; info.roughness = map ? 1.0f : value(); } }
-        else if (name == "Metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : value(); }
+        if (tinted) { info.texture = map; if (mix && !map) std::memcpy(base, mixed, sizeof base); else colour(base); }
+        else if (name == "Roughness") { if (kind != CyclesSubsurface) { info.roughnessMap = map; info.roughness = map ? 1.0f : mix ? mixed[0] : value(); } }
+        else if (name == "Metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : mix ? mixed[0] : value(); }
         else if (normal) info.normalMap = map;
         else if (name == "IOR") info.ior = value();
         else if (name == "Specular" || name == "SpecularIORLevel") level = value();
@@ -406,7 +691,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
     if (kind == CyclesRefraction) info.specularBias = -1.0f;
     for (int k = 0; k < 3; ++k) {
         const float linear = (std::max)(base[k], 0.0f);   // the renderer takes the tint as a screen colour
-        info.color[k] = info.texture ? 1.0f : linear <= 0.0031308f ? linear * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f;
+        info.color[k] = info.texture ? 1.0f : Screen(linear);
         info.subsurfaceRadius[k] = radius[k] * scale;
         info.emission[k] = emitted[k] * strength;
         info.specularShade[k] = 1.0f - tint[k];
@@ -997,17 +1282,20 @@ std::string MirrorStaleReport() {
 
 void MirrorReset() { g_reset = true; g_pending |= kListChanged; g_summaries = 0; }
 
-bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating) {
+bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
     const auto t0 = std::chrono::steady_clock::now();
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
-        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_reportedMaterials.clear();
+        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
     }
     if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
     const int what = g_pending;
     g_pending = 0;
+    // whatever way this ends, the pictures asked for here are in place before anything is drawn or cleared
+    struct Pictures { ~Pictures() { FinishPictures(); } } pictures;
+    if (CurvesChanged()) g_materialsChanged = true;
     if (g_materialsChanged && !(what & (kListChanged | kValueChanged))) RefreshMaterials();
     g_materialsChanged = false;
     MarkChanged();
@@ -1024,7 +1312,20 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     } else {
         *work = "idle";
     }
+    FinishPictures();
     if (g_trace) Trace(what != 0);
+    g_leftOut.clear();
+    if (leftOut) {
+        IsolationCandidates candidates;
+        for (const auto& m : g_meshes) if (m.second.visible && m.second.object.IsValid()) candidates.push_back({m.first, m.second.object.GetRef()});
+        for (const auto& i : g_instances) if (i.second.visible && i.second.object.IsValid()) candidates.push_back({i.first, i.second.object.GetRef()});
+        for (const Other& o : g_others) {
+            if (!o.visible || !o.object.IsValid()) continue;
+            const uint32_t id = uint32_t(o.object.GetObjectID());
+            if (!g_instances.count(id)) candidates.push_back({id, o.object.GetRef()});
+        }
+        g_leftOut = leftOut(candidates);
+    }
     items.clear();
     long vertices = 0, triangles = 0;
     size_t meshes = 0;
@@ -1056,11 +1357,11 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     };
     for (auto& m : g_meshes) {
         const Entry& e = m.second;
-        if (e.visible && e.uploaded && e.object.IsValid()) add(m.first, e, e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4());
+        if (e.visible && e.uploaded && e.object.IsValid() && !g_leftOut.count(m.first)) add(m.first, e, e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4());
     }
     // what the instances show: the same meshes, each at the place its instance gives it
     for (const auto& i : g_instances) {
-        if (!i.second.object.IsValid() || !i.second.visible) continue;
+        if (!i.second.object.IsValid() || !i.second.visible || g_leftOut.count(i.first)) continue;
         const Placed place = PlacedAt(i.second.object.GetKinematics().GetGlobal().GetTransform());
         WalkInstance(i.second, &place, 0, [&](uint32_t id, const Placed* at) {
             const Entry& e = g_meshes[id];
@@ -1623,5 +1924,11 @@ CRefArray MirrorOverlayObjects() {
     const std::set<uint32_t> selected = SelectedObjects(&out);
     for (const Other& o : g_others)
         if (o.visible && o.object.IsValid() && !selected.count(uint32_t(o.object.GetObjectID())) && !g_instances.count(uint32_t(o.object.GetObjectID()))) out.Add(o.object.GetRef());
-    return out;
+    if (g_leftOut.empty()) return out;
+    CRefArray shown;   // XSI draws a list whether or not the view has isolated it
+    for (LONG i = 0; i < out.GetCount(); ++i) {
+        const X3DObject o(out[i]);
+        if (!o.IsValid() || !g_leftOut.count(uint32_t(o.GetObjectID()))) shown.Add(out[i]);
+    }
+    return shown;
 }

@@ -18,7 +18,7 @@ if not exist "%XSISDK_ROOT%\include\xsi_application.h" (
   echo Softimage SDK not found at "%XSISDK_ROOT%": the add-on was not built.
   goto fail
 )
-cl /nologo /W3 /EHsc /std:c++17 /O2 /MD /LD /D_WINDOWS /DWIN64 /I third_party\vulkan /I src /I "%XSISDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_definitions.cpp src\scene_mirror.cpp src\instance_place.cpp src\scene_timing.cpp src\megascans.cpp src\render_stall.cpp %COMMON% /Fe:"%PLUGDIR%\XsiVulkanViewport.64.dll" /link /IMPLIB:build\plugin\XsiVulkanViewport.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib opengl32.lib user32.lib gdi32.lib
+cl /nologo /W3 /EHsc /std:c++17 /O2 /MD /LD /D_WINDOWS /DWIN64 /I third_party\vulkan /I src /I "%XSISDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_definitions.cpp src\scene_mirror.cpp src\instance_place.cpp src\scene_timing.cpp src\megascans.cpp src\render_stall.cpp src\image_file.cpp src\isolation.cpp src\color_mix.cpp %COMMON% /Fe:"%PLUGDIR%\XsiVulkanViewport.64.dll" /link /IMPLIB:build\plugin\XsiVulkanViewport.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib opengl32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib
 if errorlevel 1 goto fail
 rem (calls the installed render core: see "Softimage freeze during imports" in README.md)
 cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /I src /Fo:build\test\ src\render_stall_test.cpp src\render_stall.cpp /Fe:build\render_stall_test.exe

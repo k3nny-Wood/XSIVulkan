@@ -109,6 +109,35 @@ vec3 towardsArea(Light light, vec3 p, out float reach) {
     return sum / size;
 }
 
+// A smooth surface shows an area light as it is, a sharp rectangle where the mirrored ray meets it, as a path tracer
+// does; the highlight formula, good for rough surfaces, spreads it into a wide glow there. The share shown that way:
+float lampShare(float roughness) {
+    return scene.trace.y > 0.5 ? 1.0 - smoothstep(0.08, 0.2, roughness) : 1.0 - smoothstep(0.05, 0.09, roughness);
+}
+// the light of the area lights (as rendered) met along a ray in view space, no farther than `farthest`; lights do not
+// block each other or anything else
+vec3 lampsAlong(vec3 p, vec3 r, float farthest) {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < int(scene.info.z); ++i) {
+        const Light light = scene.lights[i];
+        if (int(light.positionType.w + 0.5) != 3 || light.shape.x < 0.5 || light.axisV.w <= 0.0) continue;
+        const vec3 centre = light.positionType.xyz, d = light.directionCone.xyz, u = light.axisU.xyz, v = light.axisV.xyz;
+        const float facing = dot(r, d);
+        if (facing > -1e-5) continue;   // from behind or along it
+        const float t = dot(centre - p, d) / facing;
+        if (t <= 0.0 || t >= farthest) continue;
+        const vec3 met = p + r * t - centre;
+        if (abs(dot(met, u)) > dot(u, u) || abs(dot(met, v)) > dot(v, v)) continue;
+        float spreadKept = 1.0;
+        if (light.shape.w > 0.0) {
+            const float along = clamp(-facing, 0.0, 1.0);
+            spreadKept = max((light.shape.z - sqrt(max(1.0 - along * along, 0.0)) / max(along, 1e-4)) * light.shape.w, 0.0);
+        }
+        sum += light.color.rgb * (spreadKept / light.axisV.w);
+    }
+    return sum;
+}
+
 // direction to light i from p, and how much of it arrives (distance, a spot's cone)
 vec3 towardsLight(int i, vec3 p, out float reach) {
     const Light light = scene.lights[i];

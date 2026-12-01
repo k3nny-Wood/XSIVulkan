@@ -16,6 +16,7 @@
 #include <xsi_status.h>
 #include "gl_api.h"
 #include "interop.h"
+#include "isolation.h"
 #include "megascans.h"
 #include "render_stall.h"
 #include "scene_mirror.h"
@@ -135,6 +136,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkLiveTiming", L"XsiVkLiveTiming");
     reg.RegisterEvent(L"XsiVkValue", XSI::siOnValueChange);
     reg.RegisterEvent(L"XsiVkTime", XSI::siOnTimeChange);
+    reg.RegisterEvent(L"XsiVkCommand", XSI::siOnEndCommand);   // for Isolate Selection
     reg.RegisterEvent(L"XsiVkAdded", XSI::siOnObjectAdded);
     reg.RegisterEvent(L"XsiVkRemoved", XSI::siOnObjectRemoved);
     reg.RegisterEvent(L"XsiVkNested", XSI::siOnNestedObjectsChange);   // something gained or lost a child (also by undo)
@@ -329,7 +331,9 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         const auto shown = cameras.find(wglGetCurrentDC());
         const bool navigating = shown != cameras.end() && shown->second != camera;
         cameras[wglGetCurrentDC()] = camera;
-        bool ok = MirrorSync(items, err, &work, navigating);
+        // what the view has isolated; asked while XSI's matrices are those it will draw with
+        const bool moved = navigating || shown == cameras.end();
+        bool ok = MirrorSync(items, err, &work, navigating, [&](const IsolationCandidates& candidates) { return IsolationHidden(seq, candidates, moved); });
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
         ok = ok && InteropRender(f, items, err);
@@ -402,8 +406,15 @@ PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time"
 PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkNested_OnEvent(XSI::CRef& ctx) { CountEvent("nested", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkSceneOpened_OnEvent(XSI::CRef&) { MirrorReset(); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkNewScene_OnEvent(XSI::CRef&) { MirrorReset(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkSceneOpened_OnEvent(XSI::CRef&) { MirrorReset(); IsolationReset(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkNewScene_OnEvent(XSI::CRef&) { MirrorReset(); IsolationReset(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkCommand_OnEvent(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    const XSI::Command command(context.GetAttribute(L"Command"));
+    // IsolateSelected, IsolateAll, IsolateToggleSelected, IsolateAddSelected, IsolateRemoveSelected
+    if (command.IsValid() && std::wcsncmp(command.GetScriptingName().GetWideString(), L"Isolate", 7) == 0) IsolationChanged();
+    return XSI::CStatus::False;
+}
 
 PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Execute(XSI::CRef&) { g_failed = false; MirrorReset(); return XSI::CStatus::OK; }

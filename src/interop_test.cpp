@@ -469,7 +469,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         scatter(front); scatter(thin); scatter(thick);
         draw({front, thin});
         const Px through = at(0.0f, 0.0f);
-        Check(through.c[0] > dark.c[0] + 60 && through.c[0] > through.c[1] + 40, "light comes through a thin scattering part, red farthest");
+        Check(through.c[0] > dark.c[0] + 60 && through.c[0] > through.c[1] + 10 && through.c[1] > through.c[2] + 10, "light comes through a thin scattering part, red farthest");
         draw({front, thick});
         Check(at(0.0f, 0.0f).c[0] < dark.c[0] + 15, "a thick part lets none through");
         front.subsurface = thin.subsurface = 0.5f; draw({front, thin});

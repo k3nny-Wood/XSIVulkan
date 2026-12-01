@@ -85,6 +85,9 @@ vec3 fromAround(vec3 n, float occlusion, bool through) {
 }
 bool seeThrough = false;   // glass: the screen space images belong to what is behind it
 
+// Traced reflections find what is in the way themselves: occlusion from the screen is not taken off them again.
+float mirrorSees(float roughness) { return scene.trace.y > 0.5 ? 1.0 - smoothstep(0.35, 0.65, roughness) : 0.0; }
+
 // Direct and surrounding light: the highlights are returned, the diffuse light (still without the surface colour) goes
 // to `diffuse`, and what the surroundings mirror is left to the last pass as `weight`.
 vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float ao, float occlusion, out vec3 diffuse, out vec3 weight) {
@@ -99,7 +102,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         if (dot(n, l) <= 0.0 || reach <= 0.0) continue;
         const float open = shadowOf(i, p, n) * direct;
         vec3 s = l;
-        float wider = 0.0;
+        float wider = 0.0, shown = 1.0;   // how much of the highlight is worked out here
         if (int(scene.lights[i].positionType.w + 0.5) == 3) {
             const Light light = scene.lights[i];
             const vec3 centre = light.positionType.xyz, across = light.axisU.xyz, down = light.axisV.xyz, r = reflect(-v, n);
@@ -108,8 +111,9 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
             const vec3 to = centre + across * clamp(dot(hit, across) / dot(across, across), -1.0, 1.0) + down * clamp(dot(hit, down) / dot(down, down), -1.0, 1.0) - p;
             s = normalize(to);
             wider = sqrt(light.axisV.w / kPi) / (2.0 * length(to));
+            if (light.shape.x > 0.5) shown = 1.0 - lampShare(roughness);   // the rest is what the surface mirrors
         }
-        colour += reflectance(n, v, l, s, wider, scene.lights[i].color.rgb * (kPi * reach * open), f0, roughness, metallic, diffuse);
+        colour += shown * reflectance(n, v, l, s, wider, scene.lights[i].color.rgb * (kPi * reach * open), f0, roughness, metallic, diffuse);
     }
     if (scene.environment.x > 0.5) {
         const float nv = max(dot(n, v), 0.0);
@@ -120,19 +124,21 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const vec3 f = f0 * ab.x + ab.y;
         const vec3 around = fromAround(n, occlusion, seeThrough);
         diffuse += around * (1.0 - metallic) * (1.0 - f) * ao;
-        weight = f * (ao * occlusion);
+        weight = f * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
     } else {
         if (count == 0) colour += reflectance(n, v, v, v, 0.0, vec3(0.75 * kPi * direct), f0, roughness, metallic, diffuse);   // headlight
         const vec3 around = scene.trace.x > 0.5 && !seeThrough ? bounced() : vec3(kAmbient * occlusion);
         diffuse += around * (1.0 - metallic) * ao;
-        weight = f0 * (ao * occlusion);
+        weight = f0 * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
     }
     return colour;
 }
 
-// Thin parts of a scattering surface (after ISX's, fitted there against Cycles): light that goes in comes out again
-// before it is absorbed, so they return more than the colour's share; and light falling on the far side comes through.
-// Both fade with exp(-thickness / radius) per channel, so red travels farthest. `diffuse` is light without the colour.
+// Thin parts of a scattering surface, fitted to Cycles' random walk on slabs of 0.4 to 16 radii, lit from either side.
+// Per channel, with s Burley's shape factor for the colour and r the radius: of the light falling on the front, the
+// share 1 - exp(-0.65 s thickness / r) of a thick surface's comes back (the rest leaves at the far side: thin red parts
+// look darker and bluer); of the light falling on the far side, exp(-0.26 s thickness / r) comes through, whatever the
+// colour. `diffuse` is light without the colour.
 void thinParts(vec3 n, vec3 p, vec3 radius, vec3 colour, float metallic, float occlusion, inout vec3 diffuse) {
     const vec2 uv = gl_FragCoord.xy / scene.info.xy;
     const float depth = textureLod(backMap, uv, 0.0).r;
@@ -140,10 +146,11 @@ void thinParts(vec3 n, vec3 p, vec3 radius, vec3 colour, float metallic, float o
     const vec3 behind = viewAt(uv, depth);
     const float thickness = length(behind - p);
     if (thickness <= scene.sizes.x * 2e-4) return;   // a single sheet has no far side
-    const vec3 share = exp(-vec3(thickness) / max(radius, vec3(1e-5)));
-    if (share.r + share.g + share.b < 0.01) return;
-    const vec3 gain = clamp(pow(vec3(1.0) / max(colour, vec3(0.06)), vec3(0.85)), vec3(1.0), vec3(12.0));
-    diffuse *= mix(vec3(1.0), gain, share);
+    const vec3 a = clamp(colour, 0.0, 0.99), shape = 1.9 - a + 3.5 * (a - 0.8) * (a - 0.8);
+    const vec3 depths = shape * thickness / max(radius, vec3(1e-5));
+    const vec3 through = exp(-0.26 * depths);
+    diffuse *= 1.0 - exp(-0.65 * depths);
+    if (through.r + through.g + through.b < 0.002) return;
     vec3 back = scene.environment.x > 0.5 ? irradiance(-n) : vec3(kAmbient * occlusion);
     const int count = int(scene.info.z);
     for (int i = 0; i < count; ++i) {
@@ -152,7 +159,8 @@ void thinParts(vec3 n, vec3 p, vec3 radius, vec3 colour, float metallic, float o
         const float facing = dot(-n, l);
         if (facing > 0.0 && reach > 0.0) back += scene.lights[i].color.rgb * (facing * reach * shadowOf(i, behind, -n));
     }
-    diffuse += back * share * (6.0 * (1.0 - metallic));
+    // the surface colour is put on later: divided by it here
+    diffuse += back * through * ((1.0 - metallic) / max(colour, vec3(0.02)));
 }
 
 // Shifts the UVs as if the height map had depth: the view ray is followed down into it (parallax occlusion).
@@ -229,7 +237,7 @@ void main() {
             // under the surface: the light is spread first (the scattering pass) and coloured where it comes out
             vec3 entering = diffuse;
             thinParts(n, p, radius, inner * (1.0 - metallic), metallic, occlusion, entering);
-            entering *= under;
+            entering *= under * 0.85;   // a random walk returns less than a matt surface of the colour (measured)
             colour += albedo * diffuse * (1.0 - under);
             oScatterLight = vec4(entering, 1.0);
             oScatterRadius = vec4(radius, 0.0);

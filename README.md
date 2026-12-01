@@ -89,11 +89,19 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 - Read: base colour, metallic, roughness, IOR, specular level and tint, emission and its strength, subsurface weight,
   radius and scale (X, Y, Z, in scene units, times the weight), transmission weight, images wired to base colour,
   roughness, metallic and normal (through cycNormalMap).
-- Not read: other Cycles shaders and mixes, procedural textures, mapping nodes, bump, coat, sheen, thin film, alpha,
+- **Colour nodes** (cycMixColor, cycMixRGB, cycMixFloat, cycBrightContrast, cycInvert, cycColorCurves, cycRGBCurves) feeding base
+  colour, roughness or metallic (also on the Vulkan PBR node) are worked out with Cycles' formulas into one texture,
+  chains of them included; their inputs may be values or images, and a factor an image (by its brightness, or its
+  alpha). The pictures use the same texture coordinates, and changing a setting makes the texture again.
+  Softimage's Color to Scalar converter between a colour node and roughness or metallic is passed through; the colour
+  counts by its brightness, as in Cycles.
+- Not read: other Cycles shaders and shader mixes, procedural textures, mapping nodes, bump, coat, sheen, thin film, alpha,
   anisotropy, images on other settings, normal map strength.
-- Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. Thin parts
-  return more light, and light falling on their far side comes through, by the thickness measured to the farthest
-  scattering surface behind each pixel (so overlapping scattering objects, and parts seen edge on, are estimates).
+- Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
+  some of the light from the front leaves at the far side (so thin red parts look darker and bluer), and light falling
+  on the far side comes through, red farthest. Both follow curves fitted to Cycles random walk renders of slabs, using
+  the thickness measured to the farthest scattering surface behind each pixel (so overlapping scattering objects, and
+  parts seen edge on, are estimates).
   The Vulkan PBR node has no subsurface or transmission inputs.
 - **Refraction** (after ISX's): see-through surfaces bend what is behind them by their IOR, tinted by the base colour.
   With ray tracing, rays go into the object, out again and on into the scene, also finding what is off screen; without
@@ -112,8 +120,11 @@ ground shadow.
 - **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
   includes occlusion and the colour reflected by nearby surfaces.
 - **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
-- Hit surfaces in reflections and bounce light are simplified: base texture and colour, diffuse lighting with traced
-  shadows. Noise shows with few rays; the picture does not accumulate over frames.
+- A reflected surface that is also on the screen is shown as it appears there. Others, and what bounce light hits,
+  are simplified: base texture and colour, diffuse lighting with traced shadows. Smooth metal reflects rays on (up to
+  three times), so mirrors show in mirrors. Noise shows with few rays; the picture does not accumulate over frames.
+- With Match Cycles, smooth surfaces (roughness below about 0.2) show the area lights themselves in their reflections,
+  as sharp shapes; rougher ones get a highlight worked out from the light.
 
 ## Shadows from the HDR
 
@@ -204,11 +215,22 @@ memory (no file is changed). On a build whose code differs from 2015 SP2's it st
 Test (calls the installed render core): add Softimage's `Application\bin` to `PATH`, then
 `build\render_stall_test.exe "C:\Program Files\Autodesk\Softimage 2015 SP2\Application\bin"`.
 
+## Isolate Selection
+
+A view's isolation (**F5**, *Isolate Selected* and its related commands) hides the other objects in the Vulkan view too,
+along with their shadows and reflections. Softimage does not tell add-ons what a view has isolated, so after an isolate
+command the view finds out by asking Softimage what it would draw. This takes a moment on a heavy scene (about a second
+for 96 meshes), and objects outside the camera's sight are settled as they come into view. An isolation changed without
+one of the `Isolate...` commands (if a menu entry runs none) is not noticed until the next one.
+
 ## Current limits
 
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
   current image, per polygon cluster, with that material's current UVs. No
   reflectivity setting, transparency or bump (height) maps yet; no procedural textures or UV tiling settings.
+- Pictures are shown at their full size. Plain JPEG, PNG and BMP files are read from disk, several at once, which is
+  much faster than going through Softimage; other file types, image sequences and clips with edits (crop, flip, colour
+  correction and the like) are read through Softimage. Painting that has not been saved to the file does not show.
 - Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). No NURBS surfaces, ICE instances, hair or
   particles.
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
