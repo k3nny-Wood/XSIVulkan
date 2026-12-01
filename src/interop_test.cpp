@@ -620,6 +620,67 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     Check(abs(int(at(0.0f, farY).c[0]) - int(at(0.0f, farY).c[1])) <= 3, "the traced shape follows moved points");
     polished.roughness = 0.4f; f.reflectionRays = 8; quad(62, high, 0, 0, 1); draw({polished, unseen});
     Check(at(0.0f, farY).c[0] > at(0.0f, farY).c[1] + 30, "rough surfaces reflect it too, spread over several rays");
+    {   // few rays are grainy; smoothing evens that out and keeps what is reflected
+        f.reflectionRays = 2;
+        auto grain = [&](float& mean) {
+            draw({polished, unseen});
+            float rough = 0.0f; mean = 0.0f; int n = 0;
+            for (float y = farY - 0.08f; y <= farY + 0.08f; y += 0.012f)
+                for (float x = -0.3f; x <= 0.3f; x += 0.012f, ++n) {
+                    const Px a = at(x, y), b = at(x + 0.006f, y);
+                    rough += float(abs(int(a.c[0]) - int(b.c[0])));
+                    mean += float(a.c[0]);
+                }
+            mean /= n;
+            return rough / n;
+        };
+        float rawMean = 0.0f, smoothMean = 0.0f;
+        const float raw = grain(rawMean);
+        float fineMean = 0.0f; f.reflectionRays = 64; grain(fineMean); f.reflectionRays = 2;   // on screen, grain averages darker than its light does
+        f.smoothReflections = 1;
+        const float calm = grain(smoothMean);
+        printf("reflection grain %.2f, smoothed %.2f (red %.0f, %.0f; 64 rays %.0f)\n", raw, calm, rawMean, smoothMean, fineMean);
+        Check(calm < raw * 0.4f, "smoothing takes out most of the grain");
+        Check(fabsf(smoothMean - fineMean) < 14.0f, "and keeps the reflection's brightness");
+        polished.roughness = 0.05f; draw({polished, unseen});
+        const Px sharp = at(0.0f, farY);
+        f.smoothReflections = 0; draw({polished, unseen});
+        Check(abs(int(sharp.c[0]) - int(at(0.0f, farY).c[0])) <= 1, "a mirror is left as it is");
+        polished.roughness = 0.4f;
+        {   // a still view averages its frames
+            f.refineSamples = 64; f.reflectionRays = 2;
+            float firstMean = 0.0f, lastMean = 0.0f;
+            const float first = grain(firstMean);
+            Check(InteropRefined() == 1 && InteropWantsMore(), "refinement starts with one frame and asks for more");
+            for (int i = 0; i < 70; ++i) draw({polished, unseen});
+            const float last = grain(lastMean);
+            printf("refinement grain %.2f -> %.2f (red %.0f -> %.0f; 64 rays %.0f), frames %d\n", first, last, firstMean, lastMean, fineMean, InteropRefined());
+            Check(InteropRefined() == 64 && !InteropWantsMore(), "it stops at the number asked for");
+            Check(last < first * 0.35f, "the grain clears");
+            Check(fabsf(lastMean - fineMean) < 9.0f, "to the brightness of many rays");
+            f.smoothReflections = 1;
+            grain(firstMean);
+            Check(InteropRefined() == 1, "a changed setting starts over");
+            f.smoothReflections = 0;
+            DrawItem shifted = unseen; shifted.model[12] = 0.2f;
+            draw({polished, unseen}); draw({polished, unseen}); draw({polished, shifted});
+            Check(InteropRefined() == 1, "so does a moved object");
+            DrawItem flat = Item(60, 90, 140, 200); flat.color[3] = 0.0f;   // a constant colour, nothing random in it
+            f.refineSamples = 0; draw({flat});
+            const Px direct = at(0.0f, farY);
+            f.refineSamples = 8; for (int i = 0; i < 10; ++i) draw({flat});
+            const Px averaged = at(0.0f, farY);
+            Check(abs(int(direct.c[0]) - int(averaged.c[0])) <= 1 && abs(int(direct.c[2]) - int(averaged.c[2])) <= 1, "what has no noise looks the same");
+            DrawItem matt = Item(60, 200, 150, 100); matt.pbr = 1; matt.roughness = 1.0f; matt.metallic = 0.0f;
+            const int rays = f.reflectionRays; f.reflectionRays = 0;
+            f.refineSamples = 0; draw({matt});
+            const Px plainPbr = at(0.0f, farY);
+            f.refineSamples = 8; for (int i = 0; i < 10; ++i) draw({matt});
+            Check(abs(int(plainPbr.c[0]) - int(at(0.0f, farY).c[0])) <= 2, "the tone mapped picture too");
+            f.reflectionRays = rays; f.refineSamples = 0;
+        }
+        f.reflectionRays = 8;
+    }
     f.reflectionRays = 0; f.reflections = 0; draw({});
     InteropClearMeshes();
     printf("ray tracing checks done\n");
@@ -670,7 +731,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     for (int n = 0; n < 240; ++n) {
         const int w = 200 + (n / 3) % 11 * 97, h = 150 + (n / 5) % 7 * 83;   // eleven by seven sizes, one of them odd
         f.shadowLights = (n / 7) % 4; f.occlusion = (n / 2) & 1; f.reflections = (n / 3) & 1; f.groundShadow = (n / 4) & 1;
-        f.bounceRays = (n / 5) & 1 ? 2 : 0; f.reflectionRays = (n / 6) & 1 ? 2 : 0;
+        f.bounceRays = (n / 5) & 1 ? 2 : 0; f.reflectionRays = (n / 6) & 1 ? 2 : 0; f.smoothReflections = (n / 7) & 1; f.refineSamples = (n / 4) & 1 ? 16 : 0; f.viewKey = uint64_t(n % 3);
         f.post = PostEffects{};
         f.post.antiAliasing = (n / 2) & 1; f.post.bloom = (n / 3) & 1 ? 0.5f : 0.0f; f.post.flare = (n / 8) & 1 ? 0.5f : 0.0f; f.post.depthOfField = (n / 10) & 1 ? 1.0f : 0.0f; f.post.vignette = (n / 12) & 1 ? 0.5f : 0.0f;
         f.refraction = (n / 9) & 1; f.refractionRays = (n / 11) & 1 ? 2 : 0; b.transmission = (n / 13) & 1 ? 0.8f : 0.0f; b.pbr = 1;
@@ -693,7 +754,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     f.shadowLights = 3; timed("+ shadows (3 lights)");
     f.occlusion = 1; timed("+ ambient occlusion");
     f.reflections = 1; timed("+ screen space reflections");
-    if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
+    if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.smoothReflections = 1; timed("+ reflection smoothing"); f.refineSamples = 64; timed("+ refinement"); f.refineSamples = 0; f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
     b.transmission = 1.0f; b.pbr = 1; b.roughness = 0.1f; f.refraction = 1; f.refractionRays = 0; timed("+ refraction (screen space)");
     if (InteropHasRayTracing()) { f.refractionRays = 4; timed("+ refraction, ray traced (4)"); }
     f.refraction = 0; b.transmission = 0; f.refractionRays = 0; f.post = PostEffects{}; f.post.antiAliasing = 1; timed("+ anti-aliasing");

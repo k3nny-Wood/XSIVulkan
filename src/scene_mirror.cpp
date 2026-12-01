@@ -1911,6 +1911,8 @@ void MirrorEffects(ViewFrame& frame) {
     frame.occlusionOnDirect = float(number(L"AODirect", 0.4));
     frame.reflections = on(L"ScreenReflections", true) ? 1 : 0;
     frame.reflectionRays = on(L"RayReflections", true) ? int(number(L"ReflectionRays", 4)) : 0;
+    frame.smoothReflections = on(L"SmoothReflections", true) ? 1 : 0;
+    frame.refineSamples = on(L"Refine", true) ? int(number(L"RefineSamples", 64)) : 0;
     frame.bounceRays = on(L"BounceLight", true) ? int(number(L"BounceRays", 8)) : 0;
     frame.bounceStrength = float(number(L"BounceStrength", 1.0));
     frame.skyShadows = on(L"SkyShadows", true) ? int(number(L"SkyShadowLights", 32)) : 0;

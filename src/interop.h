@@ -58,12 +58,17 @@ struct ViewFrame {
     float bounceStrength;
     int skyShadows;        // the environment's bright parts cast ray traced shadows: how many lights they become, 0 off
     int reflectionRays;    // ray traced reflections on PBR surfaces: rays per rough pixel (instead of the screen space ones)
+    int smoothReflections; // 1: the traced reflections of rough surfaces are blended with their neighbours'
     int refraction;        // 1: surfaces with `transmission` show what is behind them, bent (0: they are drawn opaque)
     int refractionRays;    // refraction by ray tracing: rays per rough pixel; 0: from the picture (screen space)
     float groundHeight;
     PostEffects post;
     int lightCount;        // 0: a headlight at the camera (PBR: none when there is an environment)
     SceneLight lights[kMaxLights];
+    // a still view is refined: frames are averaged while nothing changes, up to this many (0 or 1: off). viewKey tells
+    // views apart, each keeping its own average.
+    int refineSamples;
+    unsigned long long viewKey;
 };
 
 struct DrawItem {
@@ -119,5 +124,8 @@ bool InteropSetColourTable(const float* rgb, int size, std::string& err);
 // leaving the GL state as it found it. Pixels no mesh covers keep what the host drew.
 bool InteropRender(const ViewFrame& frame, const std::vector<DrawItem>& items, std::string& err);
 void InteropShutdown();
+// After a render: how many frames the view's average holds (0 without refinement), and whether more would add to it.
+int InteropRefined();
+bool InteropWantsMore();
 std::string InteropDeviceName();
 bool InteropHasRayTracing();   // meaningful after the first call that started Vulkan

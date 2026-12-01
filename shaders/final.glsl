@@ -17,6 +17,9 @@ layout(set = 0, binding = 8) uniform sampler2D glassReflectMap;
 layout(set = 0, binding = 9) uniform sampler2D glassNormalsMap;   // a: index of refraction, negative seen from inside
 layout(set = 0, binding = 10) uniform sampler2D glassTintMap;     // colour, how much comes through
 layout(set = 0, binding = 11) uniform sampler2D glassHostDepthMap;
+#ifndef REFLECT_ONLY
+layout(set = 1, binding = 8) uniform sampler2D reflectionMap;   // the smoothed reflections (when scene.skyInfo.z)
+#endif
 layout(location = 0) out vec4 oColor;
 layout(location = 1) out float oDepth;
 
@@ -268,6 +271,9 @@ float groundDarkness(vec3 p, vec3 up) {
 void main() {
     const vec2 uv = gl_FragCoord.xy / scene.info.xy;
     const vec4 lit = textureLod(litMap, uv, 0.0);
+#ifdef REFLECT_ONLY
+    if (lit.a < 1.5) { oColor = vec4(0.0); return; }
+#endif
     if (scene.trace2.y > 0.5) {
         const float front = textureLod(glassDepthMap, uv, 0.0).r;
         if (front < 0.999999 && front <= textureLod(depthMap, uv, 0.0).r) { glass(uv, front); return; }
@@ -278,10 +284,18 @@ void main() {
         const vec3 p = at(uv), n = normalize(textureLod(normalsMap, uv, 0.0).xyz);
         const vec3 v = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-p);
         const vec4 gloss = textureLod(reflectMap, uv, 0.0);
-        const vec3 seen = mirrored(p, n, v, gloss.a);
+#ifdef REFLECT_ONLY
+        oColor = vec4(mirrored(p, n, v, gloss.a), gloss.a);
+#else
+        const vec3 seen = scene.skyInfo.z > 0.5 ? texelFetch(reflectionMap, ivec2(gl_FragCoord.xy), 0).rgb : mirrored(p, n, v, gloss.a);
         leave((lit.rgb + gloss.rgb * seen) * scene.exposure.x, 1.0);
+#endif
         return;
     }
+#ifdef REFLECT_ONLY
+    oColor = vec4(0.0);
+    return;
+#endif
     oDepth = 1.0;   // the far end: whatever the host drew stays in front
     const vec3 near = viewAt(uv, 0.0), ray = normalize(viewAt(uv, 1.0) - near);
     vec3 behind = vec3(0.0);

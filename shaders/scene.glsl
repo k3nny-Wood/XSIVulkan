@@ -20,7 +20,8 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     mat4 view;
     vec4 trace;         // bounce light on, ray traced reflections on, rays per pixel for each
     vec4 trace2;        // x: bounce light strength
-    vec4 skyInfo;       // x: lights made of the sky's bright parts (0: no sky shadows), y: where "bright" begins
+    vec4 skyInfo;       // x: lights made of the sky's bright parts (0: no sky shadows), y: where "bright" begins,
+                        // z: 1 when the reflections come smoothed, w: frame of a still view's average, 0 the first
     vec4 skyLamps[128]; // pairs: direction in the panorama and angular radius; irradiance / pi
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
@@ -38,7 +39,9 @@ vec2 screenOf(vec3 p) {
     const vec4 c = scene.projection * vec4(p, 1.0);
     return c.xy / c.w * 0.5 + 0.5;
 }
-float noise(vec2 pixel) { return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))); }
+float stillNoise(vec2 pixel) { return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))); }
+// while a still view is refined each frame takes other samples (scene.skyInfo.w: which frame of the average this is)
+float noise(vec2 pixel) { return fract(stillNoise(pixel) + scene.skyInfo.w * 0.61803398875); }
 
 vec3 toWorld(vec3 d) { return normalize(mat3(scene.inverseView) * d); }
 vec3 turned(vec3 d) {

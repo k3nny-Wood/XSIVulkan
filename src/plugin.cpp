@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <set>
 #include <memory>
 #include <cstdlib>
 #include <sstream>
@@ -126,6 +127,33 @@ void Report(const std::string& text, bool append) {
     while (std::getline(in, line)) if (line.size() < 400) Log(line);   // the long extension list stays in the file
 }
 
+// ---- refining a still view ----
+// Softimage draws a view only when something changes. While a view's average can use more frames, its window is asked
+// to repaint shortly after each one, from XSI's own message loop.
+namespace {
+std::set<HWND> g_repaint;
+UINT_PTR g_repaintTimer = 0;
+
+void CALLBACK Repaint(HWND, UINT, UINT_PTR id, DWORD) {
+    KillTimer(nullptr, id);
+    g_repaintTimer = 0;
+    for (HWND window : g_repaint) if (IsWindow(window) && IsWindowVisible(window)) InvalidateRect(window, nullptr, FALSE);
+    g_repaint.clear();
+}
+
+void AskRepaint(HWND window, UINT milliseconds) {
+    if (!window) return;
+    g_repaint.insert(window);
+    g_repaintTimer = SetTimer(nullptr, g_repaintTimer, milliseconds, Repaint);
+}
+
+void StopRepaints() {
+    if (g_repaintTimer) KillTimer(nullptr, g_repaintTimer);
+    g_repaintTimer = 0;
+    g_repaint.clear();
+}
+}  // namespace
+
 PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.PutAuthor(L"XsiVulkanViewport");
     reg.PutName(L"XsiVulkanViewport");
@@ -168,6 +196,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
 }
 
 PLUGIN_EXPORT XSI::CStatus XSIUnloadPlugin(const XSI::PluginRegistrar&) {
+    StopRepaints();   // the timer must not outlive the add-on
     MegascansStopLink();
     RenderStallRemove();
     MirrorReset();
@@ -336,7 +365,10 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         bool ok = MirrorSync(items, err, &work, navigating, [&](const IsolationCandidates& candidates) { return IsolationHidden(seq, candidates, moved); });
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
+        f.viewKey = reinterpret_cast<uintptr_t>(wglGetCurrentDC()) * 1099511628211ull ^ (uint64_t(uint32_t(vp[0])) << 32 | uint32_t(vp[1]));
         ok = ok && InteropRender(f, items, err);
+        // the first further frame waits a moment, so that a view in motion is left alone
+        if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
         rendered = NowMs();
         if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }
         else if (!g_reported) {

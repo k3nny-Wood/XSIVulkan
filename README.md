@@ -120,9 +120,16 @@ ground shadow.
 - **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
   includes occlusion and the colour reflected by nearby surfaces.
 - **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
+- **Smooth rough reflections** (on by default): traced reflections on rough surfaces are blended with neighbouring
+  pixels on the same surface, wider the rougher it is, which takes out their grain; mirrors stay sharp. Rough
+  reflections lose some fine detail.
+- **Refine when still** (on by default): while the camera, objects, lights and settings stay unchanged, the view keeps
+  drawing and averages up to 64 frames, each with other rays and shifted by part of a pixel. Grain clears, the
+  reflection smoothing fades out so rough reflections regain detail, and edges become smooth. Any change starts over.
+  It uses about 120 MB more graphics memory for a large view. Depth of field is not refined.
 - A reflected surface that is also on the screen is shown as it appears there. Others, and what bounce light hits,
   are simplified: base texture and colour, diffuse lighting with traced shadows. Smooth metal reflects rays on (up to
-  three times), so mirrors show in mirrors. Noise shows with few rays; the picture does not accumulate over frames.
+  three times), so mirrors show in mirrors.
 - With Match Cycles, smooth surfaces (roughness below about 0.2) show the area lights themselves in their reflections,
   as sharp shapes; rougher ones get a highlight worked out from the light.
 

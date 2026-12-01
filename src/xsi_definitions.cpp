@@ -288,6 +288,8 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     auto real = [&](const wchar_t* name, const wchar_t* label, double value, double low, double high) { property.AddParameter(name, CValue::siDouble, saved, label, L"", value, low, high, low, high, p); };
     auto whole = [&](const wchar_t* name, const wchar_t* label, LONG value, LONG low, LONG high) { property.AddParameter(name, CValue::siInt4, saved, label, L"", value, low, high, low, high, p); };
     flag(L"MatchCycles", L"Match Cycles render", true);
+    flag(L"Refine", L"Refine when still", true);
+    whole(L"RefineSamples", L"Frames averaged", 64, 4, 256);
     flag(L"Shadows", L"Shadows", true);
     whole(L"ShadowLights", L"Lights casting shadows", 3, 0, 8);
     real(L"ShadowSoftness", L"Softness", 2.0, 0.0, 16.0);
@@ -305,6 +307,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     whole(L"SkyShadowLights", L"Lights made of its bright parts", 32, 8, 64);
     flag(L"RayReflections", L"Ray traced reflections", true);
     whole(L"ReflectionRays", L"Rays per rough pixel", 4, 1, 32);
+    flag(L"SmoothReflections", L"Smooth rough reflections", true);
     flag(L"ScreenReflections", L"Screen space reflections", true);
     flag(L"Refraction", L"Refraction", true);
     flag(L"RayRefraction", L"Ray traced refraction", true);
@@ -322,17 +325,18 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
         layout.EndGroup();
     };
     group(L"Cycles renderer: its lights, world, exposure and view transform", {L"MatchCycles"});
+    group(L"Still views: frames are averaged while nothing changes, which clears grain and smooths edges", {L"Refine", L"RefineSamples"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"GroundShadow", L"GroundHeight"});
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength"});
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
-    group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"ScreenReflections"});
+    group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     return CStatus::OK;
 }
 
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"SkyShadows"); }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"RefineSamples"); }
 
 // ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
 PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
