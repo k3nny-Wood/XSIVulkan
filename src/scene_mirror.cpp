@@ -1208,6 +1208,14 @@ bool Update(int what, std::string& err) {
     return true;
 }
 
+// Whether the held mouse button belongs to something other than the view being drawn: a property page's slider, say.
+bool DraggingElsewhere() {
+    const HWND view = WindowFromDC(wglGetCurrentDC());
+    if (const HWND captured = GetCapture()) return captured != view;
+    POINT at{};
+    return GetCursorPos(&at) && WindowFromPoint(at) != view;
+}
+
 // A redraw without any event while a mouse button is held: tools change things during a drag without telling anyone.
 // The selection says where to look; meshes whose points moved are updated, and selected ones whose UVs did (the
 // texture editor moves those).
@@ -1308,6 +1316,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         if (!Update(what, err)) return false;
     } else if (!navigating && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) {
         *work = "drag";
+        // Softimage reports a scrubbed slider's value only when it is let go: until then the materials are read at
+        // every redraw (a mesh whose material takes other UVs is read at the next one)
+        if (DraggingElsewhere()) RefreshMaterials();
         if (!UpdateDragged(err)) return false;
     } else {
         *work = "idle";
