@@ -157,7 +157,7 @@ void StopRepaints() {
 PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.PutAuthor(L"XsiVulkanViewport");
     reg.PutName(L"XsiVulkanViewport");
-    reg.PutVersion(0, 1);
+    reg.PutVersion(1, 0);
     reg.RegisterDisplayCallback(L"XsiVkAudit");
     reg.RegisterDisplayPass(L"XsiVulkan");
     reg.RegisterCommand(L"XsiVkSceneTiming", L"XsiVkSceneTiming");

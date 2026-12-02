@@ -24,10 +24,14 @@ the grid, selection, manipulators and overlays keep working as usual.
 - Autodesk Softimage 2015 SP2, 64 bit, on Windows.
 - A GPU and driver with Vulkan and the OpenGL external memory and semaphore extensions. Ray traced effects also need
   Vulkan ray queries. **Only tested on an NVIDIA RTX 4070**; AMD and Intel are untested.
-- Optional: the Sycles add-on, for Cycles materials, Match Cycles and the Megascans materials.
+- **Sycles 2.4.1 (the latest) must be installed** for the add-on to work correctly ([download page](https://ssoftadd.github.io/syclesSecondGenPage.html)): the Cycles materials, Match Cycles (light units and colour management), the Cycles environment and background, and the Megascans materials all depend on it, and the view is tuned to match its renders.
 - To build: Visual Studio 2022 and the Softimage 2015 SP2 SDK.
 
 ## Install
+
+**From a package (to share):** `python tools\package.py` builds `dist\XsiVulkanViewport-<version>.xsiaddon` (the Microsoft runtime is built in, so nothing else needs installing) and checks that it installs and loads in an empty user folder. To install it, drag the file into a Softimage 3D view (or File > Add-On > Install), choose the User location and restart Softimage. Then continue at step 3.
+
+**From the source:**
 
 1. Get this repository and [build it](#build-and-test).
 2. Connect its `workgroup` folder, then restart Softimage. If the Plug-in Manager's **Connect** dialog fails, use the

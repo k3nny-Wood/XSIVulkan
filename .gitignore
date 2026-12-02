@@ -2,3 +2,4 @@ build/
 workgroup/
 *.pdb
 __pycache__/
+dist/
