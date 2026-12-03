@@ -118,6 +118,10 @@ struct MaterialInfo {
     float roughness = 0.5f, metallic = 0.0f, heightScale = 0.0f;
     uint32_t roughnessMap = 0, metallicMap = 0, aoMap = 0, heightMap = 0, emissiveMap = 0;
     float aoStrength = 1.0f, normalScale = 1.0f;   // glTF: occlusion strength, normal scale
+    int alphaMode = 0;                             // 0 opaque, 1 mask, 2 blend (glTF alphaMode)
+    float alpha = 1.0f, alphaCutoff = 0.5f;
+    uint32_t alphaMap = 0;                         // a picture wired to a Cycles shader's Alpha
+    bool alphaGrey = false;                        // ... through its Color output: the grey of it counts
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     float subsurface = 0.0f, specularBias = 0.0f;
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
@@ -602,6 +606,9 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
             const wchar_t* parts[3] = {L"red", L"green", L"blue"};
             for (int k = 0; k < 3; ++k) { const Parameter c = p.GetParameter(parts[k]); if (c.IsValid()) out[k] = float(double(c.GetValue())); }
         };
+        if (name == "alpha_mode") { info.alphaMode = (std::min)((std::max)(int(std::lround(number())), 0), 2); continue; }
+        if (name == "opacity") { info.alpha = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
+        if (name == "alpha_cutoff") { info.alphaCutoff = number(); continue; }
         if (name == "ior") { ior = number(); continue; }
         if (name == "specular") { specular = number(); continue; }
         if (name == "specular_color") {   // Softimage leaves a new colour at black, not at its default of white: black means no tint
@@ -704,6 +711,17 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             // for the normal input only an image behind a normal map node counts (a bump node's height map does not)
             if (FindNormalClip(p.GetSource(), !normal, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, normal, loaded); }
             text += "; " + name + (map ? " " + loaded : " is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")"));
+        } else if (wired && name == "Alpha") {   // a picture: its alpha channel (the Alpha output) or its grey (the Color output) makes the surface transparent
+            CRef clipRef;
+            std::string loaded;
+            const Parameter from(p.GetSource());
+            const std::string output = from.IsValid() ? from.GetScriptName().GetAsciiString() : "";
+            if (FindNormalClip(p.GetSource(), true, 0, clipRef)) { ImageClip2 clip(clipRef); info.alphaMap = LoadClip(clip, false, loaded); }
+            if (info.alphaMap) {
+                info.alphaGrey = output.find("lpha") == std::string::npos;   // outAlpha, else outColor
+                info.alphaMode = 2;
+                text += "; Alpha " + loaded + (info.alphaGrey ? " (grey of " + output + ")" : " (alpha channel)");
+            } else text += "; Alpha is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")");
         } else if (wired) text += "; the shader wired to " + name + " is not read";
         auto colour = [&](float out[3]) {
             const wchar_t* parts[3] = {L"red", L"green", L"blue"};
@@ -726,6 +744,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         else if (name == "Transmission" || name == "TransmissionWeight") info.transmission = value();
         else if (name == "Emission" || name == "EmissionColor") colour(emitted);
         else if (name == "EmissionStrength") strength = value();
+        else if (name == "Alpha" && !wired) { info.alpha = (std::min)((std::max)(value(), 0.0f), 1.0f); if (info.alpha < 0.999f) info.alphaMode = 2; }   // Cycles blends by alpha
     }
     if (principled || kind == CyclesGlass) {   // how much a dielectric reflects follows its index of refraction
         const float ior = (std::max)(info.ior, 1.0f), at = (ior - 1.0f) / (ior + 1.0f);
@@ -1416,7 +1435,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.pbr = info.pbr ? 1 : 0; d.invertGreen = info.flipGreen ? 1 : 0;
             d.roughness = info.roughness; d.metallic = info.metallic; d.heightScale = info.heightScale;
             d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap;
-            d.emissiveMap = info.emissiveMap; d.aoStrength = info.aoStrength; d.normalScale = info.normalScale; d.packedMaps = info.packedMaps;
+            d.alphaMode = info.alphaMode; d.alphaMap = info.alphaMap; d.alphaGrey = info.alphaGrey; d.alpha = info.alpha; d.alphaCutoff = info.alphaCutoff; d.emissiveMap = info.emissiveMap; d.aoStrength = info.aoStrength; d.normalScale = info.normalScale; d.packedMaps = info.packedMaps;
             d.subsurface = info.subsurface; d.specularBias = info.specularBias;
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);

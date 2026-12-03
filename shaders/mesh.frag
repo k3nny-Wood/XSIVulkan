@@ -10,6 +10,7 @@ layout(set = 0, binding = 4) uniform sampler2D metallicMap;
 layout(set = 0, binding = 5) uniform sampler2D aoMap;
 layout(set = 0, binding = 6) uniform sampler2D heightMap;
 layout(set = 0, binding = 7) uniform sampler2D emissiveMap;
+layout(set = 0, binding = 8) uniform sampler2D alphaMap;       // where the alpha comes from (the albedo picture unless another is wired)
 #include "scene.glsl"
 #include "shadow.glsl"
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space ambient occlusion
@@ -17,7 +18,8 @@ layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce 
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
 struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
-// maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue)
+// maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
+// glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
 // glass: transmission (0 in every pass but the one for see-through surfaces), index of refraction; shade: off the specular tint
 layout(set = 1, binding = 6, std430) readonly buffer Extras { Extra extras[]; };
 layout(location = 2) flat in uint vItem;
@@ -207,7 +209,7 @@ void main() {
     vec3 face = cross(dFdx(p), dFdy(p));   // the triangle's own normal, turned towards the eye
     if (dot(face, toEye) < 0.0) face = -face;
     const bool front = dot(n, face) >= 0.0;   // false: the inside of a surface is seen
-    seeThrough = physical && extras[vItem].glass.x > 0.0;
+    seeThrough = physical && (extras[vItem].glass.x > 0.0 || extras[vItem].glass.z > 1.5);
     if (dot(n, face) < 0.0) n = -n;        // two sided
     vec3 t, b;
     tangents(n, p, t, b);
@@ -218,8 +220,14 @@ void main() {
         const vec2 uv = hasHeight && pc.n2.w > 0.0 ? parallax(n, t, b, toEye, pc.n2.w, dx, dy) : vUV;
         const Extra extra = extras[vItem];
         if (hasNormal) { vec3 m = textureGrad(normalMap, uv, dx, dy).xyz * 2.0 - 1.0; m.xy *= extra.maps.y; n = tilt(n, t, b, m, invert); }
-        const vec3 albedo = toLinear(clamp(textureGrad(baseMap, uv, dx, dy).rgb * pc.color.rgb, 0.0, 1.0));
-        const int packedBits = int(extra.maps.z + 0.5);
+        const vec4 baseTexel = textureGrad(baseMap, uv, dx, dy);
+        const vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb, 0.0, 1.0));
+        const vec4 alphaTexel = textureGrad(alphaMap, uv, dx, dy);
+        const bool greyAlpha = (int(extras[vItem].maps.z + 0.5) & 8) != 0;
+        const float mode = extras[vItem].glass.z, alpha = clamp(extras[vItem].maps.w * (greyAlpha ? (alphaTexel.r + alphaTexel.g + alphaTexel.b) / 3.0 : alphaTexel.a), 0.0, 1.0);
+        if (mode > 0.5 && mode < 1.5 && alpha < extras[vItem].glass.w) discard;   // alpha mask
+        const bool blend = mode > 1.5;
+        const int packedBits = int(extra.maps.z + 0.5) & 7;
         const vec3 rough = textureGrad(roughnessMap, uv, dx, dy).rgb, metal = textureGrad(metallicMap, uv, dx, dy).rgb;
         const float roughness = clamp(pc.n0.w * ((packedBits & 2) != 0 ? rough.g : rough.r), 0.045, 1.0);
         const float metallic = clamp(pc.n1.w * ((packedBits & 4) != 0 ? metal.b : metal.r), 0.0, 1.0);
@@ -227,7 +235,8 @@ void main() {
         const vec3 f0 = mix(0.04 * max(1.0 + extra.radius.w, 0.0) * max(1.0 - extra.shade.rgb, 0.0), albedo, metallic);
         vec3 diffuse, weight;
         vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uv, dx, dy).rgb);
-        const float through = seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;
+        const float through = blend ? 1.0 - alpha : seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;
+        if (blend) { colour *= alpha; weight *= alpha; }   // the light the surface gives off counts by its alpha, as does its diffuse light below
         const float amount = seeThrough ? 0.0 : clamp(extra.scatter.a, 0.0, 1.0);
         // Two meanings of the amount, as in Cycles. With a subsurface colour (Principled before Cycles 4): all of the diffuse
         // light scatters, over the radius times the amount, in a mix of the two colours. Without: that share of the light
@@ -251,7 +260,7 @@ void main() {
         oReflect = vec4(weight, roughness);
         oNormal = vec4(n, 0.0);
         if (seeThrough) {   // for the last pass: the colour given to what is behind, how much comes through, which way
-            oScatterColour = vec4(albedo, through);
+            oScatterColour = vec4(blend ? vec3(1.0) : albedo, through);
             oNormal.a = front ? max(extra.glass.y, 1.0) : -max(extra.glass.y, 1.0);
         }
         return;

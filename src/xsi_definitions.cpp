@@ -266,6 +266,10 @@ PLUGIN_EXPORT CStatus XsiVulkanViewport_XsiVkPBR_1_0_Define(const CRef& in_conte
     ShaderParamDefOptions(tint).SetDefaultValue(CValue(MATH::CColor4f(1.0f, 1.0f, 1.0f, 1.0f)));
     inputs.AddParamDef(L"specular_color", siShaderDataTypeColor4, tint);
     Plain(inputs, L"transmission", L"Transmission (KHR_materials_transmission)", 0.0, 0.0, 1.0);
+    // glTF alphaMode: 0 OPAQUE, 1 MASK, 2 BLEND; the alpha is the albedo picture's alpha times Opacity
+    Plain(inputs, L"alpha_mode", L"Alpha mode (0 opaque, 1 mask, 2 blend)", 0.0, 0.0, 2.0);
+    Plain(inputs, L"opacity", L"Opacity (base colour alpha factor)", 1.0, 0.0, 1.0);
+    Plain(inputs, L"alpha_cutoff", L"Alpha cutoff (mask)", 0.5, 0.0, 1.0);
     ShaderParamDefContainer outputs = definition.GetOutputParamDefs();
     outputs.AddParamDef(L"out", siShaderDataTypeColor4, Options(L"Surface", false));
     return CStatus::OK;

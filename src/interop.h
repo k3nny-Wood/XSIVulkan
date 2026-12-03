@@ -101,6 +101,11 @@ struct DrawItem {
     float aoStrength = 1.0f;       // 0..1: how much of the occlusion map is used (glTF occlusionTexture.strength)
     float normalScale = 1.0f;      // scales the normal map's x and y (glTF normalTexture.scale)
     int packedMaps;         // bits: 2 = roughness is read from the green channel, 4 = metallic from the blue channel (glTF's packed map)
+    int alphaMode;          // 0 opaque, 1 mask (texels under the cutoff are left out), 2 blend (drawn over what is behind, one layer deep)
+    uint32_t alphaMap;      // a texture id the alpha is read from; 0 = the albedo picture
+    bool alphaGrey;         // read the average of its colour instead of its alpha channel
+    float alpha = 1.0f;     // multiplies the alpha read
+    float alphaCutoff = 0.5f;
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 

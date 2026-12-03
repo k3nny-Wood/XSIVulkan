@@ -61,7 +61,7 @@ struct LightBlock {   // std140, as in scene.glsl
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4]; };   // as in mesh.frag
-constexpr int kMaps = 8;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission
+constexpr int kMaps = 9;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 12;
 constexpr uint32_t kFxInputs = 6;
@@ -150,6 +150,7 @@ struct State {
     VkRenderPass bouncePass{}, scatterPass{}, meshScatterPass{};
     VkPipeline scatterPipeline{}, meshScatterPipeline{};   // the shading pass writing the scattering images as well
     VkPipeline backPipeline{};   // a depth pass keeping the farthest surface
+    VkPipeline depthMaskPipeline{}, shadowMaskPipeline{};   // depth passes that cut out alpha masked surfaces
     VkRenderPass hdrPass{}, ldrPass{}, presentPass{};
     VkDescriptorSetLayout fxLayout{};
     VkPipelineLayout fxPipelineLayout{};
@@ -449,13 +450,15 @@ bool InitVulkan(std::string& err) {
     }
 
     //                    vertex shader        fragment shader      layout                 pass             vertices colours depth bias
-    const PipelineSpec specs[9] = {
+    const PipelineSpec specs[11] = {
         {Code(k_mesh_vert),       {},                  S.layout,             S.depthPass,     true,  0, DepthFarthest, false, &S.backPipeline},
         {Code(k_mesh_vert),       Code(k_mesh_frag),   S.layout,             S.meshScatterPass, true,  7, DepthTest,  false, &S.meshScatterPipeline},
         {Code(k_fullscreen_vert), Code(k_sss_frag),    S.postPipelineLayout, S.scatterPass,   false, 1, DepthNone,  false, &S.scatterPipeline},
         {Code(k_mesh_vert),       Code(k_mesh_frag),   S.layout,             S.meshPass,      true,  4, DepthTest,  false, &S.pipeline},
         {Code(k_mesh_vert),       {},                  S.layout,             S.depthPass,     true,  0, DepthWrite, false, &S.depthPipeline},
         {Code(k_mesh_vert),       {},                  S.layout,             S.depthPass,     true,  0, DepthWrite, true,  &S.shadowPipeline},
+        {Code(k_mesh_vert),       Code(k_depth_mask_frag), S.layout,         S.depthPass,     true,  0, DepthWrite, false, &S.depthMaskPipeline},
+        {Code(k_mesh_vert),       Code(k_depth_mask_frag), S.layout,         S.depthPass,     true,  0, DepthWrite, true,  &S.shadowMaskPipeline},
         {Code(k_fullscreen_vert), Code(k_ssao_frag),   S.postPipelineLayout, S.occlusionPass, false, 1, DepthNone,  false, &S.occlusionPipeline},
         {Code(k_fullscreen_vert), Code(k_aoblur_frag), S.postPipelineLayout, S.occlusionPass, false, 1, DepthNone,  false, &S.blurPipeline},
         {Code(k_fullscreen_vert), Code(k_final_frag),  S.postPipelineLayout, S.pass,          false, 2, DepthNone,  false, &S.finalPipeline}};
@@ -1007,6 +1010,9 @@ bool EnsureMirrored(Target& t, std::string& err) {
 
 // Whether an item is drawn as a see-through surface (while refraction is on).
 bool Transmits(const DrawItem& d) { return d.pbr && d.transmission * (d.metallicMap ? 1.0f : 1.0f - d.metallic) > 0.01f; }
+// Alpha blended surfaces go in the same layer as glass (their light is mixed with what is behind by their alpha); not tied to the refraction setting.
+bool Blends(const DrawItem& d) { return d.pbr && d.alphaMode == 2; }
+bool Masks(const DrawItem& d) { return d.pbr && d.alphaMode == 1; }
 
 bool EnsureGlass(Target& t, std::string& err) {
     if (t.fbGlass) return true;
@@ -1377,8 +1383,9 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
 }
 
 // Positions only, for the depth passes: `to` takes a mesh from world space to the pass's clip space.
-void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const float to[16]) {
+void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const float to[16], bool masked = false) {
     for (const DrawItem& d : items) {
+        if (Masks(d) != masked) continue;
         const auto found = S.meshes.find(d.mesh);
         if (found == S.meshes.end() || !found->second.indexCount) continue;
         const Mesh& m = found->second;
@@ -1386,6 +1393,12 @@ void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const floa
         if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
         Push pc{};
         Multiply(to, d.model, pc.mvp);
+        if (masked) {   // the base picture's alpha decides
+            const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture, 0, 0, 0, 0, 0, 0, 0, 0});
+            if (!maps) continue;
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
+            pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
+        }
         vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         const VkDeviceSize zero = 0;
         vkCmdBindVertexBuffers(c, 0, 1, &m.vertices.buffer, &zero);
@@ -1508,7 +1521,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     std::vector<DrawItem> opaque, clear_;
     std::vector<uint32_t> opaqueNumber, clearNumber;
     for (size_t i = 0; i < items.size(); ++i) {
-        const bool through = f.refraction && Transmits(items[i]);
+        const bool through = Blends(items[i]) || (f.refraction && Transmits(items[i]));
         (through ? clear_ : opaque).push_back(items[i]);
         (through ? clearNumber : opaqueNumber).push_back(uint32_t(i));
     }
@@ -1533,10 +1546,12 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         GpuExtra& e = extras[i];
         for (int k = 0; k < 3; ++k) { e.scatter[k] = d.subsurfaceColor[k]; e.radius[k] = d.subsurfaceRadius[k]; e.emission[k] = d.emission[k]; }
         e.scatter[3] = d.subsurface; e.radius[3] = d.specularBias;
-        const bool through = f.refraction && Transmits(d);
-        e.glass[0] = through ? d.transmission : 0.0f; e.glass[1] = d.ior < 1.0f ? 1.45f : d.ior;
+        const bool blends = Blends(d), through = blends || (f.refraction && Transmits(d));
+        e.glass[0] = through ? (blends ? 1.0f : d.transmission) : 0.0f; e.glass[1] = blends ? 1.0f : d.ior < 1.0f ? 1.45f : d.ior;
+        e.glass[2] = blends ? 2.0f : Masks(d) ? 1.0f : 0.0f; e.glass[3] = d.alphaCutoff;   // alpha mode and cutoff
+        e.maps[3] = d.alpha;
         for (int k = 0; k < 3; ++k) e.shade[k] = d.specularShade[k];
-        e.maps[0] = d.aoStrength; e.maps[1] = d.normalScale; e.maps[2] = float(d.packedMaps);
+        e.maps[0] = d.aoStrength; e.maps[1] = d.normalScale; e.maps[2] = float(d.packedMaps | (d.alphaGrey ? 8 : 0));
         scatters = scatters || (!through && d.pbr && d.subsurface > 0.0f && (d.subsurfaceRadius[0] > 0.0f || d.subsurfaceRadius[1] > 0.0f || d.subsurfaceRadius[2] > 0.0f));
     }
     if (scatters && !EnsureScatter(t, err)) return false;
@@ -1577,6 +1592,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowPipeline);
         DrawDepth(t.cmd, opaque, plan.world[i]);
+        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
+        DrawDepth(t.cmd, opaque, plan.world[i], true);
         vkCmdEndRenderPass(t.cmd);
     }
     float viewProjection[16];
@@ -1594,6 +1611,19 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             std::memcpy(placed.model, identity, sizeof identity);
             DrawDepth(t.cmd, {placed}, whole);
+        }
+        if (!farthest) {   // alpha masked surfaces cut out by their picture's alpha
+            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.depthMaskPipeline);
+            for (const DrawItem& d : list) {
+                if (!Masks(d)) continue;
+                float modelView[16], whole[16];
+                Multiply(f.view, d.model, modelView);
+                Multiply(f.projection, modelView, whole);
+                DrawItem placed = d;
+                const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                std::memcpy(placed.model, identity, sizeof identity);
+                DrawDepth(t.cmd, {placed}, whole, true);
+            }
         }
         vkCmdEndRenderPass(t.cmd);
     };
@@ -1634,7 +1664,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
             if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
             const bool bumped = d.normalMap && S.textures.count(d.normalMap) && (d.pbr || d.color[3] > 0.5f);
-            const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap});
+            const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap, d.alphaMap ? d.alphaMap : d.texture});
             if (!maps) continue;
             vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
             if (d.pbr) {
@@ -1874,7 +1904,7 @@ void InteropShutdown() {
         DestroyTexture(S.colourTable);
         DestroyTexture(S.black);
         DestroyTexture(S.background);
-        for (VkPipeline p : {S.depthPipeline, S.shadowPipeline, S.occlusionPipeline, S.blurPipeline, S.finalPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkPipeline p : {S.depthPipeline, S.shadowPipeline, S.depthMaskPipeline, S.shadowMaskPipeline, S.occlusionPipeline, S.blurPipeline, S.finalPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         for (int i = 0; i < kShadowLayers; ++i) { if (S.shadowFramebuffer[i]) vkDestroyFramebuffer(S.device, S.shadowFramebuffer[i], nullptr); if (S.shadowLayer[i]) vkDestroyImageView(S.device, S.shadowLayer[i], nullptr); }
         DestroyImage(S.shadowMaps);
         for (VkRenderPass p : {S.depthPass, S.occlusionPass, S.meshPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);

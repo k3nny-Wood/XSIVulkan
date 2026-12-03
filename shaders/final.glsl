@@ -222,7 +222,7 @@ void glass(vec2 uv, float depth) {
     const float ior = max(abs(normal.a), 1.0), roughness = gloss.a, f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
     const bool front = normal.a > 0.0;
     const float eta = front ? 1.0 / ior : ior;
-    const float fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    const float fresnel = ior < 1.0001 ? 0.0 : f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);   // an index of 1 is alpha blending: no reflection of its own
     const vec3 passes = tint.a * (1.0 - fresnel) * tint.rgb;   // the share of what is behind that comes through
     const vec3 seen = mirrored(p, n, v, roughness);
     vec4 behind = vec4(0.0);

@@ -287,6 +287,59 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
         Check(none.c[0] > full.c[0], "occlusion strength 0 ignores the occlusion map");
         f.lightCount = 1;
     }
+    // alpha: blend (over what is behind) and mask (cut out)
+    {
+        f.lightCount = 0;
+        auto two_ = [&](const DrawItem& a, const DrawItem& b) {
+            bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+            glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+            glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            const bool ok = InteropRender(f, {a, b}, err);
+            if (!ok) printf("FAIL: %s\n", err.c_str());
+            Check(ok, "alpha frame renders");
+            return at(-0.5f, -0.5f);
+        };
+        DrawItem back = Item(40, 255, 0, 0); back.pbr = 1; back.roughness = 1.0f; back.specularBias = -1.0f; back.model[14] = 0.5f;
+        DrawItem front = Item(40, 255, 255, 255); front.pbr = 1; front.roughness = 1.0f; front.specularBias = -1.0f; front.model[14] = -0.3f;
+        const Px behindOnly = draw(back), frontOnly = draw(front);
+        front.alphaMode = 2;
+        front.alpha = 0.0f;
+        const Px clear0 = two_(back, front);
+        front.alpha = 1.0f;
+        const Px solid = two_(back, front);
+        front.alpha = 0.5f;
+        const Px half = two_(back, front);
+        printf("alpha blend: behind %d,%d,%d front %d,%d,%d | a0 %d,%d,%d a1 %d,%d,%d a.5 %d,%d,%d\n", behindOnly.c[0], behindOnly.c[1], behindOnly.c[2], frontOnly.c[0], frontOnly.c[1], frontOnly.c[2],
+               clear0.c[0], clear0.c[1], clear0.c[2], solid.c[0], solid.c[1], solid.c[2], half.c[0], half.c[1], half.c[2]);
+        Check(abs(clear0.c[1] - behindOnly.c[1]) <= 6, "alpha 0 blends to what is behind");
+        Check(abs(solid.c[1] - frontOnly.c[1]) <= 10, "alpha 1 shows the surface itself");
+        Check(half.c[1] > behindOnly.c[1] + 20 && half.c[1] < frontOnly.c[1] - 20, "alpha 0.5 is a mix of the two");
+        // mask: the albedo picture's alpha under the cutoff cuts the surface out, in the colour pass and the depth pass
+        const uint8_t hole[4] = {255, 255, 255, 0}, solidPix[4] = {255, 255, 255, 255};
+        Check(InteropSetTexture(18, hole, 1, 1, err) && InteropSetTexture(19, solidPix, 1, 1, err), "alpha pictures upload");
+        front.alphaMode = 1; front.alpha = 1.0f; front.alphaCutoff = 0.5f; front.texture = 18;
+        const Px cut = two_(back, front);
+        front.texture = 19;
+        const Px kept = two_(back, front);
+        Check(abs(cut.c[1] - behindOnly.c[1]) <= 6, "a masked surface with alpha 0 shows what is behind");
+        Check(abs(kept.c[1] - frontOnly.c[1]) <= 6, "a masked surface with alpha 1 stays");
+        // the alpha from a picture of its own: its alpha channel, or its grey
+        const uint8_t darkOpaque[4] = {0, 0, 0, 255};
+        Check(InteropSetTexture(20, darkOpaque, 1, 1, err), "alpha grey picture uploads");
+        front.alphaMode = 2; front.texture = 0; front.alphaMap = 18;   // alpha 0
+        const Px ownHole = two_(back, front);
+        front.alphaMap = 19;   // alpha 1
+        const Px ownSolid = two_(back, front);
+        front.alphaMap = 20; front.alphaGrey = true;   // black: transparent by its grey
+        const Px grey = two_(back, front);
+        front.alphaMap = 19;   // white: opaque by its grey
+        const Px greyWhite = two_(back, front);
+        Check(abs(ownHole.c[1] - behindOnly.c[1]) <= 6 && abs(ownSolid.c[1] - frontOnly.c[1]) <= 10, "blend reads the alpha channel of its own picture");
+        Check(abs(grey.c[1] - behindOnly.c[1]) <= 6 && abs(greyWhite.c[1] - frontOnly.c[1]) <= 10, "blend can read the grey of its own picture");
+        front.alphaMap = 18; front.alphaGrey = false; front.alphaMode = 1;
+        Check(abs(two_(back, front).c[1] - behindOnly.c[1]) <= 6, "a mask reads the alpha of its own picture");
+        f.lightCount = 1;
+    }
 
     f.lightCount = 0;
     EnvironmentImage levels[8];

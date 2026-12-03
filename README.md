@@ -71,8 +71,14 @@ XsiVulkan mode.
   **Packed map** for glTF's occlusion (R) / roughness (G) / metallic (B) picture (it fills what has no map of its own;
   the Roughness and Metallic values are then taken as 1). Extensions: **IOR** (KHR_materials_ior, 1.5 default),
   **Specular** and **Specular color** (KHR_materials_specular) and **Transmission** (KHR_materials_transmission, glass:
-  the albedo tints it). Not yet: opacity / alpha modes, volume attenuation, clearcoat, sheen, anisotropy, texture
-  transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
+  the albedo tints it). **Alpha** (glTF alphaMode): *Alpha mode* 0 opaque, 1 mask, 2 blend; the alpha is the albedo picture's alpha
+  times *Opacity*. Mask cuts out texels under *Alpha cutoff* (also from shadows and occlusion). Blend mixes the surface
+  over what is behind it, in the same single layer as glass: only the nearest blended or see-through surface of a
+  pixel is shown, others behind it are not; blended surfaces cast no shadow, and ray traced reflections and bounce light
+  see masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
+  picture's alpha channel through its Alpha output, its grey through its Color output (so a picture of its own makes
+  the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).
+  Not yet: volume attenuation, clearcoat, sheen, anisotropy, texture transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
   as white.
 - **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
 - **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
