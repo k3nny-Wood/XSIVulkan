@@ -116,7 +116,9 @@ struct MaterialInfo {
     // the Vulkan PBR node
     bool pbr = false, flipGreen = false;
     float roughness = 0.5f, metallic = 0.0f, heightScale = 0.0f;
-    uint32_t roughnessMap = 0, metallicMap = 0, aoMap = 0, heightMap = 0;
+    uint32_t roughnessMap = 0, metallicMap = 0, aoMap = 0, heightMap = 0, emissiveMap = 0;
+    float aoStrength = 1.0f, normalScale = 1.0f;   // glTF: occlusion strength, normal scale
+    int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     float subsurface = 0.0f, specularBias = 0.0f;
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
     float subsurfaceColor[3] = {-1, 0, 0}, subsurfaceRadius[3] = {0, 0, 0}, emission[3] = {0, 0, 0};
@@ -588,15 +590,34 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
     info.color[0] = info.color[1] = info.color[2] = 0.8f;
     CParameterRefArray& inputs = shader.GetParameters();
     float depth = 0.03f;
+    // glTF 2.0 and its KHR_materials_ior / specular / transmission / emissive_strength
+    float ior = 1.5f, specular = 1.0f, specularTint[3] = {1, 1, 1}, strength = 1.0f, emitted[3] = {0, 0, 0};
+    uint32_t packedMap = 0;
     for (LONG i = 0; i < inputs.GetCount(); ++i) {
         const Parameter p(inputs[i]);
         const std::string name = p.GetScriptName().GetAsciiString();
         if (name == "out") continue;
+        auto number = [&]() { return float(double(p.GetValue())); };
+        auto colour = [&](float out[3]) {
+            const wchar_t* parts[3] = {L"red", L"green", L"blue"};
+            for (int k = 0; k < 3; ++k) { const Parameter c = p.GetParameter(parts[k]); if (c.IsValid()) out[k] = float(double(c.GetValue())); }
+        };
+        if (name == "ior") { ior = number(); continue; }
+        if (name == "specular") { specular = number(); continue; }
+        if (name == "specular_color") {   // Softimage leaves a new colour at black, not at its default of white: black means no tint
+            colour(specularTint);
+            if (specularTint[0] + specularTint[1] + specularTint[2] <= 0.0f) specularTint[0] = specularTint[1] = specularTint[2] = 1.0f;
+            continue;
+        }
+        if (name == "transmission") { info.transmission = number(); continue; }
+        if (name == "emissive_strength") { strength = number(); continue; }
+        if (name == "ao_strength") { info.aoStrength = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
+        if (name == "normal_scale") { info.normalScale = number(); continue; }
         uint32_t map = 0;
         CRef clipRef;
         float mixed[3] = {0, 0, 0};
-        const bool mix = name != "normal_map" && p.GetSource().IsValid() && NeedsNodes(p);
-        if (mix) MixOf(shader, p, name == "albedo", map, mixed, text);
+        const bool mix = name != "normal_map" && name != "orm_map" && p.GetSource().IsValid() && NeedsNodes(p);
+        if (mix) MixOf(shader, p, name == "albedo" || name == "emissive", map, mixed, text);
         else if (p.GetSource().IsValid()) {
             std::string loaded;
             if (FindNormalClip(p.GetSource(), true, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, name == "normal_map", loaded); }
@@ -619,6 +640,28 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
         else if (name == "ao_map") info.aoMap = map;
         else if (name == "height_map") info.heightMap = map;
         else if (name == "height_depth") depth = float(double(p.GetValue()));
+        else if (name == "orm_map") packedMap = map;
+        else if (name == "emissive") {
+            info.emissiveMap = map;
+            if (mix && !map) std::memcpy(emitted, mixed, sizeof emitted); else if (!map) colour(emitted);
+        }
+    }
+    // the node's colours are what is seen on screen; the light given off is linear
+    auto linear = [](float c) { c = (std::min)((std::max)(c, 0.0f), 1.0f); return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+    for (int k = 0; k < 3; ++k) {
+        info.emission[k] = (info.emissiveMap ? 1.0f : linear(emitted[k])) * strength;
+        info.specularShade[k] = 1.0f - (std::min)((std::max)(specularTint[k], 0.0f), 1.0f);
+    }
+    // a packed map (occlusion red, roughness green, metallic blue) fills what has no map of its own; its factors are then 1
+    if (packedMap) {
+        if (!info.aoMap) info.aoMap = packedMap;
+        if (!info.roughnessMap) { info.roughnessMap = packedMap; info.roughness = 1.0f; info.packedMaps |= 2; }
+        if (!info.metallicMap) { info.metallicMap = packedMap; info.metallic = 1.0f; info.packedMaps |= 4; }
+    }
+    info.ior = (std::max)(ior, 1.0f);
+    {   // how much a dielectric reflects follows its index of refraction and the specular factor (KHR_materials_specular)
+        const float at = (info.ior - 1.0f) / (info.ior + 1.0f);
+        info.specularBias = at * at * (std::min)((std::max)(specular, 0.0f), 1.0f) / 0.04f - 1.0f;
     }
     info.heightScale = info.heightMap ? (std::max)(depth, 0.0f) : 0.0f;
     if (!info.normalMap) info.normalMap = NormalMapOf(material, text);   // a normal map node on the material's own port
@@ -725,8 +768,9 @@ const MaterialInfo& MaterialOf(const Material& material) {
         const ClusterProperty set = material.GetCurrentUV();
         if (set.IsValid()) info.uvName = set.GetName().GetWideString();
         if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
-            char values[200];
-            snprintf(values, sizeof values, ": PBR albedo %.2f %.2f %.2f roughness %.2f metallic %.2f depth %.3f", info.color[0], info.color[1], info.color[2], info.roughness, info.metallic, info.heightScale);
+            char values[320];
+            snprintf(values, sizeof values, ": PBR albedo %.2f %.2f %.2f roughness %.2f metallic %.2f depth %.3f emission %.3f %.3f %.3f ior %.2f specular bias %.2f transmission %.2f", info.color[0], info.color[1], info.color[2], info.roughness, info.metallic, info.heightScale,
+                     info.emission[0], info.emission[1], info.emission[2], info.ior, info.specularBias, info.transmission);
             Report(std::string("material ") + material.GetName().GetAsciiString() + values + image + "\n", true);
         }
         return g_materials[id] = info;
@@ -1238,6 +1282,7 @@ namespace { bool g_released = false; }   // no view draws: changes are not follo
 void MirrorSceneChanged(MirrorChange what) { if (!g_released) g_pending |= what; }
 
 void MirrorValueChanged(const std::string& name, bool shaderParameter) {
+    if (g_released) return;
     // the frame has its own event
     if (name.compare(0, 12, "PlayControl.") == 0) return;
     if (shaderParameter) { g_materialsChanged = true; g_pending |= kTimeChanged; return; }
@@ -1282,7 +1327,6 @@ std::string MirrorStaleReport() {
         const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(level));
         CDoubleArray positions;
         acc.GetVertexPositions(positions);
-    if (g_released) return;
         CFloatArray normals;
         acc.GetNodeNormals(normals);
         if (e.uploaded && level == e.subdivision && Hash(positions) == e.positionsHash && HashFloats(normals) == e.normalsHash && acc.GetTriangleCount() == e.triangleCount) continue;
@@ -1293,8 +1337,22 @@ std::string MirrorStaleReport() {
 
 void MirrorReset() { g_reset = true; g_pending |= kListChanged; g_summaries = 0; }
 
+bool MirrorReleased() { return g_released; }
+
+// No view has drawn for a while: the Vulkan copies of the meshes and pictures and the lists here are freed now, and the
+// scene is not followed until a view draws again (which reads everything, as after MirrorReset).
+void MirrorRelease() {
+    InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
+    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
+    g_environmentFile.clear();
+    g_changedNames.clear();
+    MirrorReset();
+    g_released = true;
+}
+
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
     const auto t0 = std::chrono::steady_clock::now();
+    g_released = false;
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
         g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
@@ -1337,22 +1395,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             if (!o.visible || !o.object.IsValid()) continue;
             const uint32_t id = uint32_t(o.object.GetObjectID());
             if (!g_instances.count(id)) candidates.push_back({id, o.object.GetRef()});
-bool MirrorReleased() { return g_released; }
-
-// No view has drawn for a while: the Vulkan copies of the meshes and pictures and the lists here are freed now, and the
-// scene is not followed until a view draws again (which reads everything, as after MirrorReset).
-void MirrorRelease() {
-    InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
-    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
-    g_environmentFile.clear();
-    g_changedNames.clear();
-    MirrorReset();
-    g_released = true;
-}
-
         }
         g_leftOut = leftOut(candidates);
-    g_released = false;
     }
     items.clear();
     long vertices = 0, triangles = 0;
@@ -1372,6 +1416,7 @@ void MirrorRelease() {
             d.pbr = info.pbr ? 1 : 0; d.invertGreen = info.flipGreen ? 1 : 0;
             d.roughness = info.roughness; d.metallic = info.metallic; d.heightScale = info.heightScale;
             d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap;
+            d.emissiveMap = info.emissiveMap; d.aoStrength = info.aoStrength; d.normalScale = info.normalScale; d.packedMaps = info.packedMaps;
             d.subsurface = info.subsurface; d.specularBias = info.specularBias;
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);

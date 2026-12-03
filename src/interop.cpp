@@ -60,8 +60,8 @@ struct LightBlock {   // std140, as in scene.glsl
     float skyInfo[4], skyLamps[128][4];
 };
 constexpr uint32_t kRayTextures = 256;
-struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4]; };   // as in mesh.frag
-constexpr int kMaps = 7;   // base, normal, specular, roughness, metallic, ambient occlusion, height
+struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4]; };   // as in mesh.frag
+constexpr int kMaps = 8;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 12;
 constexpr uint32_t kFxInputs = 6;
@@ -1536,6 +1536,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         const bool through = f.refraction && Transmits(d);
         e.glass[0] = through ? d.transmission : 0.0f; e.glass[1] = d.ior < 1.0f ? 1.45f : d.ior;
         for (int k = 0; k < 3; ++k) e.shade[k] = d.specularShade[k];
+        e.maps[0] = d.aoStrength; e.maps[1] = d.normalScale; e.maps[2] = float(d.packedMaps);
         scatters = scatters || (!through && d.pbr && d.subsurface > 0.0f && (d.subsurfaceRadius[0] > 0.0f || d.subsurfaceRadius[1] > 0.0f || d.subsurfaceRadius[2] > 0.0f));
     }
     if (scatters && !EnsureScatter(t, err)) return false;
@@ -1633,7 +1634,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
             if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
             const bool bumped = d.normalMap && S.textures.count(d.normalMap) && (d.pbr || d.color[3] > 0.5f);
-            const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap});
+            const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap});
             if (!maps) continue;
             vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
             if (d.pbr) {

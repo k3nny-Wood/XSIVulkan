@@ -65,6 +65,15 @@ XsiVulkan mode.
 - **Node:** in the Render Tree, create **XsiVulkan > Vulkan PBR** and connect its output to the material's **Surface**.
   Connect Image nodes to Albedo, Roughness, Metallic, Normal map, Ambient occlusion and Displacement; a value is used
   where nothing is connected. Data maps are read from the red channel.
+- **glTF 2.0:** the node follows glTF's metallic-roughness model (GGX, Schlick Fresnel, Lambert) and its input names:
+  Albedo (base colour), Roughness, Metallic, Normal map with **Normal scale**, Ambient occlusion with **Occlusion
+  strength**, **Emissive** (colour or image) with **Emissive strength** (KHR_materials_emissive_strength), and a
+  **Packed map** for glTF's occlusion (R) / roughness (G) / metallic (B) picture (it fills what has no map of its own;
+  the Roughness and Metallic values are then taken as 1). Extensions: **IOR** (KHR_materials_ior, 1.5 default),
+  **Specular** and **Specular color** (KHR_materials_specular) and **Transmission** (KHR_materials_transmission, glass:
+  the albedo tints it). Not yet: opacity / alpha modes, volume attenuation, clearcoat, sheen, anisotropy, texture
+  transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
+  as white.
 - **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
 - **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
   intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of

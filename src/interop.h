@@ -96,6 +96,11 @@ struct DrawItem {
     float transmission;     // 0..1: how much of the light goes through (glass); the surface colour tints it
     float ior;              // index of refraction; 0: 1.45
     float specularShade[3]; // taken off the specular tint: 0 = white reflections
+    // glTF 2.0 (the Vulkan PBR node)
+    uint32_t emissiveMap;   // a texture id (sRGB, multiplies `emission`); 0 = none
+    float aoStrength = 1.0f;       // 0..1: how much of the occlusion map is used (glTF occlusionTexture.strength)
+    float normalScale = 1.0f;      // scales the normal map's x and y (glTF normalTexture.scale)
+    int packedMaps;         // bits: 2 = roughness is read from the green channel, 4 = metallic from the blue channel (glTF's packed map)
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 

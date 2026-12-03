@@ -55,6 +55,16 @@ void Number(ShaderParamDefContainer& inputs, const wchar_t* name, const wchar_t*
     inputs.AddParamDef(name, siShaderDataTypeScalar, ref);
 }
 
+// A number that is only set, not wired: a hard range, and the same as the soft one.
+void Plain(ShaderParamDefContainer& inputs, const wchar_t* name, const wchar_t* label, double value, double low, double high) {
+    const CRef ref = Options(label, false);
+    ShaderParamDefOptions options(ref);
+    options.SetDefaultValue(CValue(value));
+    options.SetHardLimit(CValue(low), CValue(high));
+    options.SetSoftLimit(CValue(low), CValue(high));
+    inputs.AddParamDef(name, siShaderDataTypeScalar, ref);
+}
+
 // Adds a property of the add-on to the scene root if it is not there yet, and opens it. A property made before the
 // setting `newest` existed (a scene saved with an older version) is made again, keeping its values.
 CStatus OpenRootProperty(const wchar_t* type, const wchar_t* newest = nullptr) {
@@ -243,6 +253,19 @@ PLUGIN_EXPORT CStatus XsiVulkanViewport_XsiVkPBR_1_0_Define(const CRef& in_conte
     Colour(inputs, L"ao_map", L"Ambient occlusion", 1.0f, 1.0f, 1.0f);
     Colour(inputs, L"height_map", L"Displacement (height)", 1.0f, 1.0f, 1.0f);
     Number(inputs, L"height_depth", L"Displacement depth", 0.03, 0.15);
+    // glTF 2.0 (names as in the glTF specification, and its KHR_materials_* extensions). Added after the older inputs, so
+    // that nodes saved with them load as before.
+    Colour(inputs, L"emissive", L"Emissive", 0.0f, 0.0f, 0.0f);
+    Plain(inputs, L"emissive_strength", L"Emissive strength (KHR_materials_emissive_strength)", 1.0, 0.0, 100.0);
+    Colour(inputs, L"orm_map", L"Packed map: occlusion (R), roughness (G), metallic (B)", 1.0f, 1.0f, 1.0f);
+    Plain(inputs, L"ao_strength", L"Occlusion strength", 1.0, 0.0, 1.0);
+    Plain(inputs, L"normal_scale", L"Normal scale", 1.0, 0.0, 4.0);
+    Plain(inputs, L"ior", L"IOR (KHR_materials_ior)", 1.5, 1.0, 3.0);
+    Plain(inputs, L"specular", L"Specular (KHR_materials_specular)", 1.0, 0.0, 1.0);
+    const CRef tint = Options(L"Specular color", false);
+    ShaderParamDefOptions(tint).SetDefaultValue(CValue(MATH::CColor4f(1.0f, 1.0f, 1.0f, 1.0f)));
+    inputs.AddParamDef(L"specular_color", siShaderDataTypeColor4, tint);
+    Plain(inputs, L"transmission", L"Transmission (KHR_materials_transmission)", 0.0, 0.0, 1.0);
     ShaderParamDefContainer outputs = definition.GetOutputParamDefs();
     outputs.AddParamDef(L"out", siShaderDataTypeColor4, Options(L"Surface", false));
     return CStatus::OK;

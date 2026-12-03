@@ -9,13 +9,15 @@ layout(set = 0, binding = 3) uniform sampler2D roughnessMap;
 layout(set = 0, binding = 4) uniform sampler2D metallicMap;
 layout(set = 0, binding = 5) uniform sampler2D aoMap;
 layout(set = 0, binding = 6) uniform sampler2D heightMap;
+layout(set = 0, binding = 7) uniform sampler2D emissiveMap;
 #include "scene.glsl"
 #include "shadow.glsl"
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space ambient occlusion
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
+// maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue)
 // glass: transmission (0 in every pass but the one for see-through surfaces), index of refraction; shade: off the specular tint
 layout(set = 1, binding = 6, std430) readonly buffer Extras { Extra extras[]; };
 layout(location = 2) flat in uint vItem;
@@ -214,15 +216,17 @@ void main() {
         const vec2 dx = dFdx(vUV), dy = dFdy(vUV);
         const bool hasNormal = mod(flags, 2.0) > 0.5, invert = mod(flags, 4.0) > 1.5, hasHeight = flags > 3.5;
         const vec2 uv = hasHeight && pc.n2.w > 0.0 ? parallax(n, t, b, toEye, pc.n2.w, dx, dy) : vUV;
-        if (hasNormal) n = tilt(n, t, b, textureGrad(normalMap, uv, dx, dy).xyz * 2.0 - 1.0, invert);
-        const vec3 albedo = toLinear(clamp(textureGrad(baseMap, uv, dx, dy).rgb * pc.color.rgb, 0.0, 1.0));
-        const float roughness = clamp(pc.n0.w * textureGrad(roughnessMap, uv, dx, dy).r, 0.045, 1.0);
-        const float metallic = clamp(pc.n1.w * textureGrad(metallicMap, uv, dx, dy).r, 0.0, 1.0);
-        const float ao = textureGrad(aoMap, uv, dx, dy).r;
         const Extra extra = extras[vItem];
+        if (hasNormal) { vec3 m = textureGrad(normalMap, uv, dx, dy).xyz * 2.0 - 1.0; m.xy *= extra.maps.y; n = tilt(n, t, b, m, invert); }
+        const vec3 albedo = toLinear(clamp(textureGrad(baseMap, uv, dx, dy).rgb * pc.color.rgb, 0.0, 1.0));
+        const int packedBits = int(extra.maps.z + 0.5);
+        const vec3 rough = textureGrad(roughnessMap, uv, dx, dy).rgb, metal = textureGrad(metallicMap, uv, dx, dy).rgb;
+        const float roughness = clamp(pc.n0.w * ((packedBits & 2) != 0 ? rough.g : rough.r), 0.045, 1.0);
+        const float metallic = clamp(pc.n1.w * ((packedBits & 4) != 0 ? metal.b : metal.r), 0.0, 1.0);
+        const float ao = mix(1.0, textureGrad(aoMap, uv, dx, dy).r, extra.maps.x);
         const vec3 f0 = mix(0.04 * max(1.0 + extra.radius.w, 0.0) * max(1.0 - extra.shade.rgb, 0.0), albedo, metallic);
         vec3 diffuse, weight;
-        vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb;
+        vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uv, dx, dy).rgb);
         const float through = seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;
         const float amount = seeThrough ? 0.0 : clamp(extra.scatter.a, 0.0, 1.0);
         // Two meanings of the amount, as in Cycles. With a subsurface colour (Principled before Cycles 4): all of the diffuse

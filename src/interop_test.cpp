@@ -255,6 +255,38 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
     Check(InteropSetTexture(12, black, 1, 1, err) && InteropSetTexture(13, grey, 1, 1, err), "PBR maps upload");
     red.metallic = 1.0f; red.metallicMap = 12;
     Check(Near(draw(red), paint.c[0], paint.c[1], paint.c[2]), "a black metallic map makes it paint again");
+    // glTF 2.0 inputs
+    {
+        red.metallic = 0.0f; red.metallicMap = 0;
+        DrawItem glow = Item(40, 0, 0, 0); glow.pbr = 1; glow.roughness = 1.0f; glow.specularBias = -1.0f; glow.emission[0] = glow.emission[1] = glow.emission[2] = 1.0f;
+        f.lightCount = 0;
+        const Px lit = draw(glow);
+        glow.emissiveMap = 12;   // black
+        const Px dark = draw(glow);
+        glow.emissiveMap = 13;   // grey: a factor of a half
+        const Px half = draw(glow);
+        Check(lit.c[0] > half.c[0] + 20 && half.c[0] > dark.c[0] + 5, "an emissive map multiplies the emission");
+        f.lightCount = 1;
+        const uint8_t packedPix[4] = {255, 0, 0, 255};   // occlusion 1, roughness (green) 0, metallic (blue) 0
+        const uint8_t roughPix[4] = {0, 255, 0, 255};    // red 0, roughness (green) 1
+        Check(InteropSetTexture(16, packedPix, 1, 1, err) && InteropSetTexture(17, roughPix, 1, 1, err), "packed maps upload");
+        DrawItem pk = Item(40, 255, 255, 255); pk.pbr = 1; pk.roughness = 1.0f; pk.metallic = 0.0f;
+        pk.roughnessMap = 16; pk.metallicMap = 16; pk.aoMap = 16;
+        const Px byRed = draw(pk);          // roughness read from red = 1: matt
+        pk.packedMaps = 6;
+        const Px byGreen = draw(pk);        // roughness from green = 0 (clamped smooth): a brighter highlight
+        Check(byGreen.c[0] > byRed.c[0], "a packed map's roughness is read from the green channel");
+        pk.roughnessMap = 17;
+        const Px rough = draw(pk);
+        Check(rough.c[0] < byGreen.c[0], "a packed map with green 1 is matt");
+        DrawItem occ = Item(40, 255, 255, 255); occ.pbr = 1; occ.roughness = 1.0f; occ.aoMap = 12;   // black occlusion map
+        f.lightCount = 0;
+        const Px full = draw(occ);
+        occ.aoStrength = 0.0f;
+        const Px none = draw(occ);
+        Check(none.c[0] > full.c[0], "occlusion strength 0 ignores the occlusion map");
+        f.lightCount = 1;
+    }
 
     f.lightCount = 0;
     EnvironmentImage levels[8];
