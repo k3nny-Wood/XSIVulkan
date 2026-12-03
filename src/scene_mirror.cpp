@@ -1106,17 +1106,31 @@ bool UploadSurface(uint32_t id, Entry& e, bool topology, std::string& err, bool 
 
     std::vector<float> data(size_t(corners) * 8, 0.0f);
     for (LONG i = 0; i < corners; ++i) for (int k = 0; k < 3; ++k) data[size_t(i) * 8 + k] = float(flat[i * 3 + k]);
-    std::vector<float> smooth(size_t(maxVertex + 1) * 3, 0.0f);   // area-weighted normals, shared by the corners of one vertex
+    // Smooth normals are shared by every corner at one position (not only by one vertex number): an open surface, such as
+    // a full revolution, has a seam whose two edges hold the same points under different numbers.
+    float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
+    for (LONG i = 0; i < corners; ++i) for (int k = 0; k < 3; ++k) { const float v = data[size_t(i) * 8 + k]; if (v < low[k]) low[k] = v; if (v > high[k]) high[k] = v; }
+    const float extent = std::sqrt((high[0] - low[0]) * (high[0] - low[0]) + (high[1] - low[1]) * (high[1] - low[1]) + (high[2] - low[2]) * (high[2] - low[2]));
+    double cell = double(extent) * 1e-5;
+    if (cell < 1e-9) cell = 1e-9;
+    struct Cell { long long x, y, z; bool operator<(const Cell& o) const { return x != o.x ? x < o.x : y != o.y ? y < o.y : z < o.z; } };
+    std::map<Cell, int> welded;
+    std::vector<int> group(static_cast<size_t>(corners));
+    for (LONG i = 0; i < corners; ++i) {
+        const Cell c{std::llround(data[size_t(i) * 8] / cell), std::llround(data[size_t(i) * 8 + 1] / cell), std::llround(data[size_t(i) * 8 + 2] / cell)};
+        group[size_t(i)] = welded.emplace(c, int(welded.size())).first->second;
+    }
+    std::vector<float> smooth(welded.size() * 3, 0.0f);   // area-weighted
     for (LONG t = 0; t + 2 < corners; t += 3) {
         const float* a = &data[size_t(t) * 8];
         const float* b = &data[size_t(t + 1) * 8];
         const float* c = &data[size_t(t + 2) * 8];
         const float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, w[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
         const float n[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
-        for (int k = 0; k < 3; ++k) for (int j = 0; j < 3; ++j) smooth[size_t(idx[t + k]) * 3 + j] += n[j];
+        for (int k = 0; k < 3; ++k) for (int j = 0; j < 3; ++j) smooth[size_t(group[size_t(t + k)]) * 3 + j] += n[j];
     }
     for (LONG i = 0; i < corners; ++i) {
-        const float* n = &smooth[size_t(idx[i]) * 3];
+        const float* n = &smooth[size_t(group[size_t(i)]) * 3];
         const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
         float* d = &data[size_t(i) * 8 + 3];
         if (len > 1e-20f) { d[0] = n[0] / len; d[1] = n[1] / len; d[2] = n[2] / len; } else { d[0] = 0; d[1] = 1; d[2] = 0; }
