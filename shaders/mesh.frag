@@ -16,10 +16,12 @@ layout(set = 0, binding = 8) uniform sampler2D alphaMap;       // where the alph
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space ambient occlusion
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
 // maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
 // glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
+// coat: weight, roughness, index of refraction; coatTint: colour the light takes through it
+// sheen: weight, roughness, anisotropy, anisotropy rotation (turns); sheenTint: colour
 // glass: transmission (0 in every pass but the one for see-through surfaces), index of refraction; shade: off the specular tint
 layout(set = 1, binding = 6, std430) readonly buffer Extras { Extra extras[]; };
 layout(location = 2) flat in uint vItem;
@@ -63,6 +65,32 @@ float highlight(vec3 n, vec3 l, vec3 v, float exponent) {
     return pow(max(dot(reflect(-l, n), v), 1e-6), max(exponent, 1.0));
 }
 
+// the layers on top of the base, set for each surface before pbr() (weights 0: none)
+float gCoat = 0.0, gCoatRough = 0.03, gCoatF0 = 0.04, gSheen = 0.0, gSheenRough = 0.5, gAniso = 0.0, gAnisoTurn = 0.0, gMirrorRough = 0.0;
+vec3 gCoatTint = vec3(1.0), gSheenTint = vec3(1.0), gT = vec3(0.0);
+
+// the coat's GGX highlight (a dielectric of its own roughness over everything else)
+vec3 coatLobe(vec3 n, vec3 v, vec3 l, vec3 radiance) {
+    const float nl = dot(n, l);
+    if (nl <= 0.0) return vec3(0.0);
+    const vec3 h = normalize(l + v);
+    const float nv = max(dot(n, v), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
+    const float r = clamp(gCoatRough, 0.045, 1.0), a = r * r, a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0, k = (r + 1.0) * (r + 1.0) / 8.0;
+    const float f = gCoatF0 + (1.0 - gCoatF0) * pow(1.0 - vh, 5.0);
+    return vec3(gCoat * f * a2 / (kPi * d * d) / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k)) * 0.25) * radiance * nl;
+}
+
+// fabric's grazing glow (Charlie distribution, Neubelt's visibility), tinted
+vec3 sheenLobe(vec3 n, vec3 v, vec3 l, vec3 radiance) {
+    const float nl = dot(n, l);
+    if (nl <= 0.0) return vec3(0.0);
+    const vec3 h = normalize(l + v);
+    const float nv = max(dot(n, v), 1e-4), nh = clamp(dot(n, h), 0.0, 1.0);
+    const float r = clamp(gSheenRough, 0.07, 1.0), inverse = 1.0 / r, sine = sqrt(max(1.0 - nh * nh, 0.0));
+    const float d = (2.0 + inverse) * pow(sine, inverse) / (2.0 * kPi), visible = 1.0 / (4.0 * (nl + nv - nl * nv));
+    return gSheen * gSheenTint * (d * visible * nl) * radiance;
+}
+
 // metallic-roughness: the GGX highlight, returned, and Lambert's diffuse light without the surface colour in `diffuse`
 // The highlight is that of light from `s`, with the surface's roughness widened by `wider` (both for area lights).
 vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec3 f0, float roughness, float metallic, inout vec3 diffuse) {
@@ -72,7 +100,17 @@ vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec
     const float nv = max(dot(n, v), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
     const float a = clamp(roughness * roughness + wider, 0.0, 1.0), a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0, k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
     const vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
-    const float distribution = a2 / (kPi * d * d), shadowing = 1.0 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k)) * 0.25;
+    float distribution = a2 / (kPi * d * d);
+    const vec3 along = gT - n * dot(n, gT);
+    if (gAniso > 0.0 && dot(along, along) > 1e-12) {   // stretched along the surface's u direction (turned by the rotation), as Cycles does
+        const vec3 u0 = normalize(along);
+        const float turn = gAnisoTurn * 2.0 * kPi;
+        const vec3 u = u0 * cos(turn) + cross(n, u0) * sin(turn), w = cross(n, u);
+        const float aspect = sqrt(1.0 - 0.9 * gAniso), ax = max(a / aspect, 1e-3), ay = max(a * aspect, 1e-3);
+        const float tu = dot(u, h) / ax, tw = dot(w, h) / ay, q = tu * tu + tw * tw + nh * nh;
+        distribution = 1.0 / (kPi * ax * ay * q * q);
+    }
+    const float shadowing = 1.0 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k)) * 0.25;
     diffuse += (1.0 - f) * (1.0 - metallic) / kPi * radiance * nl;
     return f * distribution * shadowing * radiance * nl;
 }
@@ -95,8 +133,9 @@ float mirrorSees(float roughness) { return scene.trace.y > 0.5 ? 1.0 - smoothste
 // Direct and surrounding light: the highlights are returned, the diffuse light (still without the surface colour) goes
 // to `diffuse`, and what the surroundings mirror is left to the last pass as `weight`.
 vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float ao, float occlusion, out vec3 diffuse, out vec3 weight) {
-    vec3 colour = vec3(0.0);
+    vec3 colour = vec3(0.0), coatColour = vec3(0.0);
     diffuse = vec3(0.0);
+    gMirrorRough = roughness;
     const int count = int(scene.info.z);
     const float direct = mix(1.0, occlusion, scene.sizes.w);
     // light strengths are XSI's colours times pi, so a white matt surface facing a white light comes out white
@@ -117,7 +156,10 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
             wider = sqrt(light.axisV.w / kPi) / (2.0 * length(to));
             if (light.shape.x > 0.5) shown = 1.0 - lampShare(roughness);   // the rest is what the surface mirrors
         }
-        colour += shown * reflectance(n, v, l, s, wider, scene.lights[i].color.rgb * (kPi * reach * open), f0, roughness, metallic, diffuse);
+        const vec3 radiance = scene.lights[i].color.rgb * (kPi * reach * open);
+        colour += shown * reflectance(n, v, l, s, wider, radiance, f0, roughness, metallic, diffuse);
+        if (gSheen > 0.0) colour += sheenLobe(n, v, l, radiance);
+        if (gCoat > 0.0) coatColour += coatLobe(n, v, l, radiance);   // the area light's own shape is not followed here
     }
     if (scene.environment.x > 0.5) {
         const float nv = max(dot(n, v), 0.0);
@@ -134,6 +176,25 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const vec3 around = scene.trace.x > 0.5 && !seeThrough ? bounced() : vec3(kAmbient * occlusion);
         diffuse += around * (1.0 - metallic) * ao;
         weight = f0 * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
+    }
+    const float nvs = max(dot(n, v), 0.0);
+    if (gSheen > 0.0) {   // fabric: a glow at grazing angles from the light all around
+        const vec3 around = scene.environment.x > 0.5 ? fromAround(n, occlusion, seeThrough) : vec3(kAmbient * occlusion);
+        colour += gSheen * gSheenTint * around * (0.5 * pow(1.0 - nvs, 3.0)) * ao;
+    }
+    if (gCoat > 0.0) {   // a clear dielectric layer on top: its own highlight and mirror, the rest seen through it
+        const float fresnel = gCoatF0 + (1.0 - gCoatF0) * pow(1.0 - nvs, 5.0), covered = gCoat * fresnel;
+        const vec3 through = (1.0 - covered) * mix(vec3(1.0), gCoatTint, gCoat);
+        const vec4 r = gCoatRough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+        const float a004 = min(r.x * r.x, exp2(-9.28 * nvs)) * r.x + r.y;
+        const vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
+        const vec3 mirror = vec3(gCoat * (gCoatF0 * ab.x + ab.y)) * mix(occlusion, 1.0, mirrorSees(gCoatRough));
+        const vec3 base = weight * through;
+        const float share = dot(mirror, vec3(1.0 / 3.0)) / max(dot(mirror + base, vec3(1.0 / 3.0)), 1e-5);
+        colour = colour * through + coatColour;
+        diffuse *= through;
+        weight = base + mirror;
+        gMirrorRough = mix(roughness, gCoatRough, share);   // one mirror image for both layers: as sharp as the coat where that dominates
     }
     return colour;
 }
@@ -233,6 +294,10 @@ void main() {
         const float metallic = clamp(pc.n1.w * ((packedBits & 4) != 0 ? metal.b : metal.r), 0.0, 1.0);
         const float ao = mix(1.0, textureGrad(aoMap, uv, dx, dy).r, extra.maps.x);
         const vec3 f0 = mix(0.04 * max(1.0 + extra.radius.w, 0.0) * max(1.0 - extra.shade.rgb, 0.0), albedo, metallic);
+        gCoat = extra.coat.x; gCoatRough = extra.coat.y; gCoatTint = extra.coatTint.rgb;
+        { const float c = (max(extra.coat.z, 1.0) - 1.0) / (max(extra.coat.z, 1.0) + 1.0); gCoatF0 = c * c; }
+        gSheen = extra.sheen.x; gSheenRough = extra.sheen.y; gSheenTint = extra.sheenTint.rgb;
+        gAniso = extra.sheen.z; gAnisoTurn = extra.sheen.w; gT = t;
         vec3 diffuse, weight;
         vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uv, dx, dy).rgb);
         const float through = blend ? 1.0 - alpha : seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;
@@ -257,7 +322,7 @@ void main() {
             oScatterColour = vec4(inner * (1.0 - metallic), 0.0);
         } else colour += inner * diffuse;
         oColor = vec4(colour, 2.0);
-        oReflect = vec4(weight, roughness);
+        oReflect = vec4(weight, gMirrorRough);
         oNormal = vec4(n, 0.0);
         if (seeThrough) {   // for the last pass: the colour given to what is behind, how much comes through, which way
             oScatterColour = vec4(blend ? vec3(1.0) : albedo, through);

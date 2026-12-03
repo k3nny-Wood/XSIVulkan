@@ -287,6 +287,39 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
         Check(none.c[0] > full.c[0], "occlusion strength 0 ignores the occlusion map");
         f.lightCount = 1;
     }
+    // layers on the base: clearcoat, sheen, anisotropy
+    {
+        f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+        DrawItem paintItem = Item(40, 200, 30, 30); paintItem.pbr = 1; paintItem.roughness = 0.8f; paintItem.specularBias = -1.0f;
+        const Px bare = draw(paintItem);
+        paintItem.coat = 1.0f; paintItem.coatRoughness = 0.1f;
+        const Px coated = draw(paintItem);
+        printf("coat: bare %d,%d,%d coated %d,%d,%d\n", bare.c[0], bare.c[1], bare.c[2], coated.c[0], coated.c[1], coated.c[2]);
+        Check(coated.c[1] > bare.c[1] + 8, "a clearcoat adds a white highlight over rough paint");
+        paintItem.coatTint[0] = paintItem.coatTint[1] = paintItem.coatTint[2] = 0.0f; paintItem.coatRoughness = 1.0f;
+        const Px dark = draw(paintItem);
+        Check(dark.c[0] < bare.c[0] - 20, "a dark coat tint darkens what is under it");
+        paintItem.coatTint[0] = paintItem.coatTint[1] = paintItem.coatTint[2] = 1.0f; paintItem.coat = 0.0f;
+        // sheen: light skimming the surface
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.95f, 0, -0.31f}, 0};
+        DrawItem cloth = Item(40, 40, 40, 40); cloth.pbr = 1; cloth.roughness = 1.0f; cloth.specularBias = -1.0f;
+        const Px plain = draw(cloth);
+        cloth.sheen = 1.0f; cloth.sheenRoughness = 0.4f;
+        const Px sheeny = draw(cloth);
+        printf("sheen: plain %d sheen %d\n", plain.c[0], sheeny.c[0]);
+        Check(sheeny.c[0] > plain.c[0] + 4, "sheen glows where light skims the surface");
+        // anisotropy: the highlight of a point light stretches along u (the x axis of the quad), or v when turned a quarter
+        f.lights[0] = SceneLight{0, {0.5f, 0.5f, 0.5f}, {0.5f, 0.0f, 1.5f}, {0, 0, -1}, 0};
+        DrawItem brushed = Item(40, 220, 220, 220); brushed.pbr = 1; brushed.roughness = 0.35f; brushed.metallic = 1.0f;
+        const Px round = draw(brushed);
+        brushed.anisotropy = 0.9f;
+        const Px alongU = draw(brushed);
+        brushed.anisotropyRotation = 0.25f;
+        const Px alongV = draw(brushed);
+        printf("anisotropy: round %d along u %d along v %d\n", round.c[0], alongU.c[0], alongV.c[0]);
+        Check(abs(alongU.c[0] - round.c[0]) > 2 && abs(alongU.c[0] - alongV.c[0]) > 2, "anisotropy reshapes the highlight, and turning it moves the stretch");
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    }
     // alpha: blend (over what is behind) and mask (cut out)
     {
         f.lightCount = 0;

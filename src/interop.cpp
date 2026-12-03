@@ -60,7 +60,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float skyInfo[4], skyLamps[128][4];
 };
 constexpr uint32_t kRayTextures = 256;
-struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4]; };   // as in mesh.frag
+struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4]; };   // as in mesh.frag
 constexpr int kMaps = 9;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 12;
@@ -1550,6 +1550,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         e.glass[0] = through ? (blends ? 1.0f : d.transmission) : 0.0f; e.glass[1] = blends ? 1.0f : d.ior < 1.0f ? 1.45f : d.ior;
         e.glass[2] = blends ? 2.0f : Masks(d) ? 1.0f : 0.0f; e.glass[3] = d.alphaCutoff;   // alpha mode and cutoff
         e.maps[3] = d.alpha;
+        e.coat[0] = d.coat; e.coat[1] = d.coatRoughness; e.coat[2] = d.coatIor; e.coat[3] = 0.0f;
+        e.sheen[0] = d.sheen; e.sheen[1] = d.sheenRoughness; e.sheen[2] = d.anisotropy; e.sheen[3] = d.anisotropyRotation;
+        for (int k = 0; k < 3; ++k) { e.coatTint[k] = d.coatTint[k]; e.sheenTint[k] = d.sheenTint[k]; }
+        e.coatTint[3] = e.sheenTint[3] = 0.0f;
         for (int k = 0; k < 3; ++k) e.shade[k] = d.specularShade[k];
         e.maps[0] = d.aoStrength; e.maps[1] = d.normalScale; e.maps[2] = float(d.packedMaps | (d.alphaGrey ? 8 : 0));
         scatters = scatters || (!through && d.pbr && d.subsurface > 0.0f && (d.subsurfaceRadius[0] > 0.0f || d.subsurfaceRadius[1] > 0.0f || d.subsurfaceRadius[2] > 0.0f));

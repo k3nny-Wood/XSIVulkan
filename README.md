@@ -71,7 +71,12 @@ XsiVulkan mode.
   **Packed map** for glTF's occlusion (R) / roughness (G) / metallic (B) picture (it fills what has no map of its own;
   the Roughness and Metallic values are then taken as 1). Extensions: **IOR** (KHR_materials_ior, 1.5 default),
   **Specular** and **Specular color** (KHR_materials_specular) and **Transmission** (KHR_materials_transmission, glass:
-  the albedo tints it). **Alpha** (glTF alphaMode): *Alpha mode* 0 opaque, 1 mask, 2 blend; the alpha is the albedo picture's alpha
+  the albedo tints it). **Layers on the base**: **Clearcoat** (KHR_materials_clearcoat: *Clearcoat*, *roughness*, *IOR*, *tint*; a second
+  GGX highlight and mirror over the base, which is dimmed by what the coat reflects), **Sheen** (KHR_materials_sheen: *Sheen*, *colour*,
+  *roughness*; a Charlie-distribution glow at grazing angles) and **Anisotropy** (KHR_materials_anisotropy: *Anisotropy* 0..1 and its
+  *rotation* in turns; the direct highlights stretch along the surface's u direction, the mirrored environment stays round). The Cycles
+  Principled BSDF's Coat, Sheen and Anisotropic inputs drive the same code. Pictures for these (clearcoat normal, sheen colour, anisotropy
+  direction) are not read. **Albedo tint** multiplies a picture on Albedo (glTF's baseColorFactor; black: none). **Alpha** (glTF alphaMode): *Alpha mode* 0 opaque, 1 mask, 2 blend; the alpha is the albedo picture's alpha
   times *Opacity*. Mask cuts out texels under *Alpha cutoff* (also from shadows and occlusion). Blend mixes the surface
   over what is behind it, in the same single layer as glass: only the nearest blended or see-through surface of a
   pixel is shown, others behind it are not; blended surfaces cast no shadow, and ray traced reflections and bounce light
@@ -121,7 +126,7 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   on the far side comes through, red farthest. Both follow curves fitted to Cycles random walk renders of slabs, using
   the thickness measured to the farthest scattering surface behind each pixel (so overlapping scattering objects, and
   parts seen edge on, are estimates).
-  The Vulkan PBR node has no subsurface or transmission inputs.
+  The Vulkan PBR node has no subsurface input.
 - **Refraction** (after ISX's): see-through surfaces bend what is behind them by their IOR, tinted by the base colour.
   With ray tracing, rays go into the object, out again and on into the scene, also finding what is off screen; without
   it, the picture behind is read at a bent position. Rough glass is blurred (rays: several per pixel, with noise).

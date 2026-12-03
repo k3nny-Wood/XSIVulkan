@@ -244,6 +244,11 @@ PLUGIN_EXPORT CStatus XsiVulkanViewport_XsiVkPBR_1_0_Define(const CRef& in_conte
     definition.AddShaderFamily(siShaderFamilySurfaceMat, true);
     ShaderParamDefContainer inputs = definition.GetInputParamDefs();
     Colour(inputs, L"albedo", L"Albedo", 0.8f, 0.8f, 0.8f);
+    {   // glTF's baseColorFactor, which multiplies a picture on Albedo (black: none)
+        const CRef tintRef = Options(L"Albedo tint (multiplies a picture; black: none)", false);
+        ShaderParamDefOptions(tintRef).SetDefaultValue(CValue(MATH::CColor4f(1.0f, 1.0f, 1.0f, 1.0f)));
+        inputs.AddParamDef(L"albedo_tint", siShaderDataTypeColor4, tintRef);
+    }
     Number(inputs, L"roughness", L"Roughness", 0.5, 1.0);
     Number(inputs, L"metallic", L"Metallic", 0.0, 1.0);
     Colour(inputs, L"normal_map", L"Normal map", 0.5f, 0.5f, 1.0f);
@@ -270,6 +275,22 @@ PLUGIN_EXPORT CStatus XsiVulkanViewport_XsiVkPBR_1_0_Define(const CRef& in_conte
     Plain(inputs, L"alpha_mode", L"Alpha mode (0 opaque, 1 mask, 2 blend)", 0.0, 0.0, 2.0);
     Plain(inputs, L"opacity", L"Opacity (base colour alpha factor)", 1.0, 0.0, 1.0);
     Plain(inputs, L"alpha_cutoff", L"Alpha cutoff (mask)", 0.5, 0.0, 1.0);
+    // layers on the base (Principled BSDF's Coat, Sheen and Anisotropic; glTF's KHR_materials_clearcoat, _sheen and _anisotropy)
+    Plain(inputs, L"coat", L"Clearcoat (KHR_materials_clearcoat)", 0.0, 0.0, 1.0);
+    Plain(inputs, L"coat_roughness", L"Clearcoat roughness", 0.03, 0.0, 1.0);
+    Plain(inputs, L"coat_ior", L"Clearcoat IOR", 1.5, 1.0, 3.0);
+    {
+        const CRef tintRef = Options(L"Clearcoat tint (black: none)", false);
+        ShaderParamDefOptions(tintRef).SetDefaultValue(CValue(MATH::CColor4f(1.0f, 1.0f, 1.0f, 1.0f)));
+        inputs.AddParamDef(L"coat_tint", siShaderDataTypeColor4, tintRef);
+        const CRef sheenRef = Options(L"Sheen colour (KHR_materials_sheen)", false);
+        ShaderParamDefOptions(sheenRef).SetDefaultValue(CValue(MATH::CColor4f(1.0f, 1.0f, 1.0f, 1.0f)));
+        inputs.AddParamDef(L"sheen_color", siShaderDataTypeColor4, sheenRef);
+    }
+    Plain(inputs, L"sheen", L"Sheen", 0.0, 0.0, 1.0);
+    Plain(inputs, L"sheen_roughness", L"Sheen roughness", 0.5, 0.0, 1.0);
+    Plain(inputs, L"anisotropy", L"Anisotropy (KHR_materials_anisotropy)", 0.0, 0.0, 1.0);
+    Plain(inputs, L"anisotropy_rotation", L"Anisotropy rotation (turns)", 0.0, 0.0, 1.0);
     ShaderParamDefContainer outputs = definition.GetOutputParamDefs();
     outputs.AddParamDef(L"out", siShaderDataTypeColor4, Options(L"Surface", false));
     return CStatus::OK;

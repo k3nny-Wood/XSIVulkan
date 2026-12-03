@@ -106,6 +106,10 @@ struct DrawItem {
     bool alphaGrey;         // read the average of its colour instead of its alpha channel
     float alpha = 1.0f;     // multiplies the alpha read
     float alphaCutoff = 0.5f;
+    // layers on the PBR base (Principled BSDF's Coat, Sheen and Anisotropic; glTF's clearcoat, sheen and anisotropy)
+    float coat = 0.0f, coatRoughness = 0.03f, coatIor = 1.5f, coatTint[3] = {1.0f, 1.0f, 1.0f};   // coat: weight 0 = none
+    float sheen = 0.0f, sheenRoughness = 0.5f, sheenTint[3] = {1.0f, 1.0f, 1.0f};
+    float anisotropy = 0.0f, anisotropyRotation = 0.0f;   // 0..1, turns
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 

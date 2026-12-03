@@ -122,6 +122,8 @@ struct MaterialInfo {
     float alpha = 1.0f, alphaCutoff = 0.5f;
     uint32_t alphaMap = 0;                         // a picture wired to a Cycles shader's Alpha
     bool alphaGrey = false;                        // ... through its Color output: the grey of it counts
+    float coat = 0.0f, coatRoughness = 0.03f, coatIor = 1.5f, coatTint[3] = {1, 1, 1};   // layers on the base (linear colours)
+    float sheen = 0.0f, sheenRoughness = 0.5f, sheenTint[3] = {1, 1, 1}, anisotropy = 0.0f, anisotropyRotation = 0.0f;
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     float subsurface = 0.0f, specularBias = 0.0f;
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
@@ -602,6 +604,8 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
     // glTF 2.0 and its KHR_materials_ior / specular / transmission / emissive_strength
     float ior = 1.5f, specular = 1.0f, specularTint[3] = {1, 1, 1}, strength = 1.0f, emitted[3] = {0, 0, 0};
     uint32_t packedMap = 0;
+    float albedoTint[3] = {1, 1, 1};
+    bool hasTint = false;
     for (LONG i = 0; i < inputs.GetCount(); ++i) {
         const Parameter p(inputs[i]);
         const std::string name = p.GetScriptName().GetAsciiString();
@@ -625,6 +629,25 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
         if (name == "emissive_strength") { strength = number(); continue; }
         if (name == "ao_strength") { info.aoStrength = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
         if (name == "normal_scale") { info.normalScale = number(); continue; }
+        if (name == "albedo_tint") { colour(albedoTint); hasTint = albedoTint[0] + albedoTint[1] + albedoTint[2] > 0.0f; continue; }
+        if (name == "coat") { info.coat = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
+        if (name == "coat_roughness") { info.coatRoughness = number(); continue; }
+        if (name == "coat_ior") { info.coatIor = (std::max)(number(), 1.0f); continue; }
+        if (name == "coat_tint") {   // a new colour input is black: no tint
+            colour(info.coatTint);
+            if (info.coatTint[0] + info.coatTint[1] + info.coatTint[2] <= 0.0f) info.coatTint[0] = info.coatTint[1] = info.coatTint[2] = 1.0f;
+            for (float& c : info.coatTint) { c = (std::min)((std::max)(c, 0.0f), 1.0f); c = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+            continue;
+        }
+        if (name == "sheen") { info.sheen = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
+        if (name == "sheen_roughness") { info.sheenRoughness = number(); continue; }
+        if (name == "sheen_color") {   // shown as a screen colour: the light it adds is linear
+            colour(info.sheenTint);
+            for (float& c : info.sheenTint) { c = (std::min)((std::max)(c, 0.0f), 1.0f); c = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+            continue;
+        }
+        if (name == "anisotropy") { info.anisotropy = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
+        if (name == "anisotropy_rotation") { info.anisotropyRotation = number(); continue; }
         uint32_t map = 0;
         CRef clipRef;
         float mixed[3] = {0, 0, 0};
@@ -658,6 +681,7 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
             if (mix && !map) std::memcpy(emitted, mixed, sizeof emitted); else if (!map) colour(emitted);
         }
     }
+    if (info.texture && hasTint) for (int k = 0; k < 3; ++k) info.color[k] = (std::min)((std::max)(albedoTint[k], 0.0f), 1.0f);   // a picture times the factor
     // the node's colours are what is seen on screen; the light given off is linear
     auto linear = [](float c) { c = (std::min)((std::max)(c, 0.0f), 1.0f); return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
     for (int k = 0; k < 3; ++k) {
@@ -773,6 +797,15 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             else colour(emitted);
         }
         else if (name == "EmissionStrength") strength = value();
+        else if (name == "CoatWeight") info.coat = (std::min)((std::max)(value(), 0.0f), 1.0f);
+        else if (name == "CoatRoughness") info.coatRoughness = value();
+        else if (name == "CoatIOR") info.coatIor = (std::max)(value(), 1.0f);
+        else if (name == "CoatTint") { if (!wired) colour(info.coatTint); }
+        else if (name == "SheenWeight") info.sheen = (std::min)((std::max)(value(), 0.0f), 1.0f);
+        else if (name == "SheenRoughness") info.sheenRoughness = value();
+        else if (name == "SheenTint") { if (!wired) colour(info.sheenTint); }
+        else if (name == "Anisotropic") info.anisotropy = (std::min)((std::max)(value(), 0.0f), 1.0f);
+        else if (name == "AnisotropicRotation") info.anisotropyRotation = value();
         else if (name == "Alpha" && !wired) { info.alpha = (std::min)((std::max)(value(), 0.0f), 1.0f); if (info.alpha < 0.999f) info.alphaMode = 2; }   // Cycles blends by alpha
     }
     if (principled || kind == CyclesGlass) {   // how much a dielectric reflects follows its index of refraction
@@ -1466,6 +1499,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap;
             d.alphaMode = info.alphaMode; d.alphaMap = info.alphaMap; d.alphaGrey = info.alphaGrey; d.alpha = info.alpha; d.alphaCutoff = info.alphaCutoff; d.emissiveMap = info.emissiveMap; d.aoStrength = info.aoStrength; d.normalScale = info.normalScale; d.packedMaps = info.packedMaps;
             d.subsurface = info.subsurface; d.specularBias = info.specularBias;
+            d.coat = info.coat; d.coatRoughness = info.coatRoughness; d.coatIor = info.coatIor; d.sheen = info.sheen; d.sheenRoughness = info.sheenRoughness;
+            d.anisotropy = info.anisotropy; d.anisotropyRotation = info.anisotropyRotation;
+            std::memcpy(d.coatTint, info.coatTint, sizeof d.coatTint); std::memcpy(d.sheenTint, info.sheenTint, sizeof d.sheenTint);
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);
