@@ -37,6 +37,9 @@
 #include <xsi_siobject.h>
 #include <xsi_source.h>
 #include <xsi_transformation.h>
+#include <xsi_triangle.h>
+#include <xsi_uv.h>
+#include <xsi_vector3.h>
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
 #include "instance_place.h"
@@ -86,6 +89,10 @@ struct Entry {
 };
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
+// A NURBS surface is drawn as the triangles XSI tessellates it into.
+bool IsSurface(const X3DObject& o) { return o.GetType() == L"surfmsh"; }
+bool IsMeshObject(const X3DObject& o) { return o.GetType() == siPolyMeshType || IsSurface(o); }
+
 std::wstring g_environmentFile;       // the panorama that is loaded (or failed to load)
 std::set<uint32_t> g_unknown;         // selected objects that already asked for a new list and were not in it
 struct Other { X3DObject object; Parameter visibility; bool visible = false; bool background = false; Parameter renderVisibility; };
@@ -968,7 +975,7 @@ void ListInstances(const CRefArray& all) {
             if (!o.IsValid()) continue;
             const uint32_t id = uint32_t(o.GetObjectID());
             g_inModels.insert(id);
-            const bool mesh = o.GetType() == siPolyMeshType, instance = g_instances.count(id) != 0;
+            const bool mesh = IsMeshObject(o), instance = g_instances.count(id) != 0;
             if (!mesh && !instance) continue;
             m.second.scaling[id].parameter = Parameter(o.GetKinematics().GetLocal().GetParameters().GetItem(L"siscaling"));
             if (mesh) m.second.meshes.push_back(id);
@@ -1073,10 +1080,76 @@ bool WakeUserNormals(const CGeometryAccessor& acc) {
     return stored.GetCount() > 0;
 }
 
+// A NURBS surface: XSI's own tessellation (triangles over tessellated points), smooth normals made here, UVs when XSI gives them.
+// It is read whole whenever a point has moved: the tessellation can change with the shape.
+bool UploadSurface(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
+    const Geometry geom(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
+    if (!geom.IsValid()) return true;
+    const CTriangleRefArray tris(geom.GetTriangles());
+    const CLongArray idx = tris.GetIndexArray();
+    const MATH::CVector3Array pos = tris.GetPositionArray();
+    const LONG corners = idx.GetCount() / 3 * 3;
+    if (corners < 3) return true;
+    // XSI gives a position for every triangle corner, and a vertex number per corner (shared between triangles).
+    const bool perCorner = pos.GetCount() == corners;
+    LONG maxVertex = 0;
+    for (LONG i = 0; i < corners; ++i) if (idx[i] > maxVertex) maxVertex = idx[i];
+    if (!perCorner && pos.GetCount() <= maxVertex) return true;
+    CDoubleArray flat;
+    flat.Resize(corners * 3);
+    for (LONG i = 0; i < corners; ++i) {
+        const MATH::CVector3& v = pos[perCorner ? i : idx[i]];
+        flat[i * 3] = v.GetX(); flat[i * 3 + 1] = v.GetY(); flat[i * 3 + 2] = v.GetZ();
+    }
+    const unsigned long long hash = Hash(flat);
+    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && corners == e.nodeCount) return true;
+
+    std::vector<float> data(size_t(corners) * 8, 0.0f);
+    for (LONG i = 0; i < corners; ++i) for (int k = 0; k < 3; ++k) data[size_t(i) * 8 + k] = float(flat[i * 3 + k]);
+    std::vector<float> smooth(size_t(maxVertex + 1) * 3, 0.0f);   // area-weighted normals, shared by the corners of one vertex
+    for (LONG t = 0; t + 2 < corners; t += 3) {
+        const float* a = &data[size_t(t) * 8];
+        const float* b = &data[size_t(t + 1) * 8];
+        const float* c = &data[size_t(t + 2) * 8];
+        const float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, w[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        const float n[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
+        for (int k = 0; k < 3; ++k) for (int j = 0; j < 3; ++j) smooth[size_t(idx[t + k]) * 3 + j] += n[j];
+    }
+    for (LONG i = 0; i < corners; ++i) {
+        const float* n = &smooth[size_t(idx[i]) * 3];
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        float* d = &data[size_t(i) * 8 + 3];
+        if (len > 1e-20f) { d[0] = n[0] / len; d[1] = n[1] / len; d[2] = n[2] / len; } else { d[0] = 0; d[1] = 1; d[2] = 0; }
+    }
+    const CUVArray uvs = tris.GetUVArray();
+    if (uvs.GetCount() == corners)
+        for (LONG i = 0; i < corners; ++i) { data[size_t(i) * 8 + 6] = float(uvs[i].u); data[size_t(i) * 8 + 7] = float(uvs[i].v); }
+    std::vector<uint32_t> indices(static_cast<size_t>(corners));
+    for (LONG i = 0; i < corners; ++i) indices[size_t(i)] = uint32_t(i);
+
+    e.parts.clear();
+    Part part;
+    part.first = 0;
+    part.count = uint32_t(indices.size());
+    const Material material(e.object.GetMaterial());
+    if (material.IsValid()) {
+        part.material = uint32_t(material.GetObjectID());
+        part.source = material.GetRef();
+        part.uvName = MaterialOf(material).uvName;
+    }
+    e.parts.push_back(part);
+    e.nodeVertex.assign(size_t(corners), 0);
+    e.nodeUvSet.assign(size_t(corners), 0);
+    if (!InteropSetMesh(id, data.data(), uint32_t(corners), indices.data(), uint32_t(indices.size()), err)) { e.uploaded = false; return false; }
+    e.vertexCount = corners; e.triangleCount = long(corners / 3); e.nodeCount = corners; e.positionsHash = hash; e.uploaded = true;
+    return true;
+}
+
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
 // nor, with `watchUvs`, any UV.
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false, bool watchUvs = false) {
+    if (IsSurface(e.object)) return UploadSurface(id, e, topology, err, onlyIfMoved);
     const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
     if (!mesh.IsValid()) return true;
     if (topology || !e.uploaded) e.subdivision = SubdivisionOf(e.object);   // a change of the level arrives as a value change
@@ -1269,7 +1342,7 @@ bool Rescan(std::string& err) {
     for (LONG i = 0; i < all.GetCount(); ++i) {
         const X3DObject o(all[i]);
         if (!o.IsValid()) continue;
-        if (o.GetType() != siPolyMeshType) {
+        if (!IsMeshObject(o)) {
             Other other{o, VisibilityOf(o), false};
             other.visible = IsVisible(other.visibility);
             other.background = o.GetType() == L"cyclesBackground";
@@ -1540,7 +1613,7 @@ std::string MirrorInstanceReport() {
     g_meshes.clear();
     for (LONG i = 0; i < all.GetCount(); ++i) {
         const X3DObject o(all[i]);
-        if (!o.IsValid() || o.GetType() != siPolyMeshType) continue;
+        if (!o.IsValid() || !IsMeshObject(o)) continue;
         Entry& e = g_meshes[uint32_t(o.GetObjectID())];
         e.object = o; e.visibility = VisibilityOf(o); e.hideMaster = HideMasterOf(o);
     }

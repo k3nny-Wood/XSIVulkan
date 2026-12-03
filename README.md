@@ -262,7 +262,7 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
 - Pictures are shown at their full size. Plain JPEG, PNG and BMP files are read from disk, several at once, which is
   much faster than going through Softimage; other file types, image sequences and clips with edits (crop, flip, colour
   correction and the like) are read through Softimage. Painting that has not been saved to the file does not show.
-- Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). No NURBS surfaces, ICE instances, hair or
+- Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). NURBS surfaces are drawn as XSI's own tessellation with smooth normals (no subdivision level, UVs only when XSI gives them); no ICE instances, hair or
   particles.
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
   compound), as tangent-space maps with per-triangle tangents taken from the UVs; the shader's own settings are not
