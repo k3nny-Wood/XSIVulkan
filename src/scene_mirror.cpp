@@ -249,12 +249,17 @@ void FinishPictures() { while (!g_decoding.empty()) FinishOldestPicture(); }
 // Loads a clip's picture once.
 uint32_t LoadClip(ImageClip2& clip, bool normals, std::string& text) {
     const std::wstring path = clip.GetFileName().GetWideString();
-    const std::wstring key = std::wstring(clip.GetFullName().GetWideString()) + L"|" + path + (normals ? L"|n" : L"");
+    // a clip that shows its file as it is shares one texture with every other that does (a scene of many materials with the same
+    // pictures would otherwise hold a copy for each, and run the video memory out); an edited clip is its own
+    const bool plainFile = ShowsItsFile(clip);
+    std::wstring lowered = path;
+    for (wchar_t& c : lowered) c = wchar_t(towlower(c));
+    const std::wstring key = (plainFile ? L"file|" + lowered : std::wstring(clip.GetFullName().GetWideString()) + L"|" + path) + (normals ? L"|n" : L"");
     const std::string file = clip.GetFileName().GetAsciiString();
     const auto known = g_textures.find(key);
     if (known != g_textures.end()) { text = "image " + file; return known->second; }
     int w = 0, h = 0;
-    if (ShowsItsFile(clip) && ImageFileSize(path, w, h)) {
+    if (plainFile && ImageFileSize(path, w, h)) {
         // no more at once than the processor can work on, and not too many large ones: each is held whole in memory
         static const size_t atOnce = (std::min)((std::max)(std::thread::hardware_concurrency(), 2u), 8u);
         const size_t pixels = size_t(w) * h, most = size_t(4) * 8192 * 8192;
