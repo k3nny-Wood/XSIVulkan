@@ -682,6 +682,19 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
 // The Sycles add-on's Cycles shaders, so that one material renders in Cycles and shows here: the Principled BSDF (the
 // settings of Sycles 2.1 and those renamed since 2.2), and a Subsurface Scattering, Glass or Refraction shader on its
 // own. Cycles colours are linear.
+// The output of a Separate Color node that a connection comes from: 'A' (red), 'B' (green), 'C' (blue); 0 when it comes from another kind of node.
+char SplitOutput(const CRef& source) {
+    const Parameter out(source);
+    if (!out.IsValid()) return 0;
+    const Shader owner(SIObject(source).GetParent());
+    if (!owner.IsValid()) return 0;
+    std::string program = owner.GetProgID().GetAsciiString();
+    std::transform(program.begin(), program.end(), program.begin(), [](char c) { return char(tolower(static_cast<unsigned char>(c))); });
+    if (program.find("separatecolor") == std::string::npos && program.find("separatergb") == std::string::npos) return 0;
+    const std::string name = out.GetScriptName().GetAsciiString();
+    return name.empty() ? char(0) : name.back();
+}
+
 enum CyclesKind { CyclesNone, CyclesPrincipled, CyclesSubsurface, CyclesGlass, CyclesRefraction };
 const char* const kCyclesNames[] = {"", "Principled", "Subsurface", "Glass", "Refraction"};
 
@@ -710,7 +723,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         float mixed[3] = {0, 0, 0};
         const bool mix = wired && (tinted || name == "Roughness" || name == "Metallic") && NeedsNodes(p);
         if (mix) MixOf(shader, p, tinted, map, mixed, text);
-        else if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal)) {
+        else if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal || name == "EmissionColor")) {
             CRef clipRef;
             std::string loaded;
             // for the normal input only an image behind a normal map node counts (a bump node's height map does not)
@@ -734,8 +747,16 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         };
         auto value = [&]() { return float(double(p.GetValue())); };
         if (tinted) { info.texture = map; if (mix && !map) std::memcpy(base, mixed, sizeof base); else colour(base); }
-        else if (name == "Roughness") { if (kind != CyclesSubsurface) { info.roughnessMap = map; info.roughness = map ? 1.0f : mix ? mixed[0] : value(); } }
-        else if (name == "Metallic") { info.metallicMap = map; info.metallic = map ? 1.0f : mix ? mixed[0] : value(); }
+        else if (name == "Roughness") {
+            if (kind != CyclesSubsurface) {
+                info.roughnessMap = map; info.roughness = map ? 1.0f : mix ? mixed[0] : value();
+                if (map && wired && SplitOutput(p.GetSource()) == 'B') info.packedMaps |= 2;   // a picture split by a Separate Color node: its green
+            }
+        }
+        else if (name == "Metallic") {
+            info.metallicMap = map; info.metallic = map ? 1.0f : mix ? mixed[0] : value();
+            if (map && wired && SplitOutput(p.GetSource()) == 'C') info.packedMaps |= 4;   // its blue
+        }
         else if (normal) info.normalMap = map;
         else if (name == "IOR") info.ior = value();
         else if (name == "Specular" || name == "SpecularIORLevel") level = value();
@@ -747,7 +768,10 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         else if (name == "RadiusZ") radius[2] = value();
         else if (name == "SubsurfaceScale" || (kind == CyclesSubsurface && name == "Scale")) scale = value();
         else if (name == "Transmission" || name == "TransmissionWeight") info.transmission = value();
-        else if (name == "Emission" || name == "EmissionColor") colour(emitted);
+        else if (name == "Emission" || name == "EmissionColor") {
+            if (map) { info.emissiveMap = map; emitted[0] = emitted[1] = emitted[2] = 1.0f; }   // a picture gives the colour; the strength still scales it
+            else colour(emitted);
+        }
         else if (name == "EmissionStrength") strength = value();
         else if (name == "Alpha" && !wired) { info.alpha = (std::min)((std::max)(value(), 0.0f), 1.0f); if (info.alpha < 0.999f) info.alphaMode = 2; }   // Cycles blends by alpha
     }
