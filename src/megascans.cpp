@@ -498,6 +498,21 @@ std::string Readable(const std::string& path) {
     return out;
 }
 
+// The rewritten FBX copies are only needed while the build script reads them; also clears what a crashed session left.
+void RemoveTemporaryCopies() {
+    wchar_t temporary[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, temporary);
+    const std::wstring folder = std::wstring(temporary) + L"xsivk_fbx";
+    WIN32_FIND_DATAW found;
+    const HANDLE search = FindFirstFileW((folder + L"\\*").c_str(), &found);
+    if (search == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileW((folder + L"\\" + found.cFileName).c_str());
+    } while (FindNextFileW(search, &found));
+    FindClose(search);
+    RemoveDirectoryW(folder.c_str());
+}
+
 bool BuildAsset(const Json& asset) {
     const std::string type = asset.Text("type"), id = asset.Text("id");
     const bool model = type == "3d" || type == "3dplant";
@@ -545,7 +560,9 @@ bool BuildAsset(const Json& asset) {
     for (size_t i = 0; i < meshes.size(); ++i) o << (i ? L", " : L"") << Quoted(meshes[i]);
     o << L")\n";
     const std::wstring script = o.str() + kBuildScript;
-    if (Application().ExecuteScriptCode(CString(script.c_str()), L"VBScript") != CStatus::OK) { Log(clean + ": could not be built (see the error above)"); return false; }
+    const bool ran = Application().ExecuteScriptCode(CString(script.c_str()), L"VBScript") == CStatus::OK;
+    RemoveTemporaryCopies();
+    if (!ran) { Log(clean + ": could not be built (see the error above)"); return false; }
     return true;
 }
 
@@ -565,6 +582,7 @@ bool Import(const std::string& text) {
 
 void MegascansStartLink() {
     if (g_run) return;
+    RemoveTemporaryCopies();
     if (g_thread.joinable()) g_thread.join();
     g_run = true;
     g_thread = std::thread(Listen);

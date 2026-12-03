@@ -20,6 +20,8 @@ void MirrorValueChanged(const std::string& name, bool shaderParameter);
 // Diagnostic: how many visible meshes differ from what Softimage has now (0 when the view is up to date).
 std::string MirrorStaleReport();
 void MirrorReset();          // another scene: forget every mesh
+void MirrorRelease();        // no view draws any more: free the renderer's copies and stop following the scene
+bool MirrorReleased();       // until the next redraw
 
 // Called inside the view pass (GL context current). Fills the meshes to draw.
 // `work` names what this redraw had to do: "rescan", "value", "time", "drag" or "idle".

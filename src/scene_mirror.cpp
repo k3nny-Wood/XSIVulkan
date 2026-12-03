@@ -1233,7 +1233,9 @@ bool UpdateDragged(std::string& err) {
 
 }  // namespace
 
-void MirrorSceneChanged(MirrorChange what) { g_pending |= what; }
+namespace { bool g_released = false; }   // no view draws: changes are not followed, the next redraw reads everything again
+
+void MirrorSceneChanged(MirrorChange what) { if (!g_released) g_pending |= what; }
 
 void MirrorValueChanged(const std::string& name, bool shaderParameter) {
     // the frame has its own event
@@ -1280,6 +1282,7 @@ std::string MirrorStaleReport() {
         const CGeometryAccessor acc = mesh.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(level));
         CDoubleArray positions;
         acc.GetVertexPositions(positions);
+    if (g_released) return;
         CFloatArray normals;
         acc.GetNodeNormals(normals);
         if (e.uploaded && level == e.subdivision && Hash(positions) == e.positionsHash && HashFloats(normals) == e.normalsHash && acc.GetTriangleCount() == e.triangleCount) continue;
@@ -1334,8 +1337,22 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             if (!o.visible || !o.object.IsValid()) continue;
             const uint32_t id = uint32_t(o.object.GetObjectID());
             if (!g_instances.count(id)) candidates.push_back({id, o.object.GetRef()});
+bool MirrorReleased() { return g_released; }
+
+// No view has drawn for a while: the Vulkan copies of the meshes and pictures and the lists here are freed now, and the
+// scene is not followed until a view draws again (which reads everything, as after MirrorReset).
+void MirrorRelease() {
+    InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
+    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
+    g_environmentFile.clear();
+    g_changedNames.clear();
+    MirrorReset();
+    g_released = true;
+}
+
         }
         g_leftOut = leftOut(candidates);
+    g_released = false;
     }
     items.clear();
     long vertices = 0, triangles = 0;

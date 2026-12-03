@@ -53,6 +53,8 @@ struct Bucket { int redraws = 0; double sync = 0, render = 0, overlay = 0; };
 struct Stats { bool on = false; double first = 0, last = 0; int redraws = 0; std::map<std::string, Bucket> work; } g_stats;
 
 double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+double g_lastDraw = 0;                    // when a view last drew with this mode (0: never)
+constexpr double kIdleReleaseMs = 30000;  // no view drew for this long: the renderer's copies of the scene are freed
 
 void CountRedraw(const char* work, double start, double sync, double render, double overlay) {
     if (!g_stats.on) return;
@@ -176,6 +178,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkMegascansLink", L"XsiVkMegascansLink");
     reg.RegisterMenu(XSI::siMenuMainFileImportID, L"XsiVkMegascansMenu", true, false);
     reg.RegisterTimerEvent(L"XsiVkBridge", 500, 0);   // builds what Quixel Bridge has sent
+    reg.RegisterTimerEvent(L"XsiVkIdle", 5000, 0);    // frees the renderer's copies when no view has drawn for a while
     CheckRenderStall();   // before anything can add a material
     if (XSI::Application().IsInteractive()) MegascansStartLink();
     reg.RegisterMenu(XSI::siMenuVMDisplayID, L"XsiVkViewMenu", true, false);   // in a viewport's display mode menu
@@ -334,6 +337,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
 
     const char* work = "failed";
     const double start = NowMs();
+    g_lastDraw = start;
     double synced = start, rendered = start;
     std::unique_ptr<WholeView> whole;   // stays until XSI's overlay is drawn too
     if (!g_failed && wglGetCurrentContext()) {
@@ -509,6 +513,14 @@ PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
 }
 
 // ---- Megascans (Quixel Bridge) ----
+PLUGIN_EXPORT XSI::CStatus XsiVkIdle_OnEvent(XSI::CRef&) {
+    if (g_lastDraw > 0 && !MirrorReleased() && NowMs() - g_lastDraw > kIdleReleaseMs) {
+        MirrorRelease();
+        Log("no XsiVulkan view has drawn for 30 s: the renderer's copy of the scene was freed");
+    }
+    return XSI::CStatus::False;
+}
+
 PLUGIN_EXPORT XSI::CStatus XsiVkBridge_OnEvent(XSI::CRef&) {
     CheckRenderStall();
     MegascansTick();
