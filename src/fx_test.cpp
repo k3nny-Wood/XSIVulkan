@@ -434,6 +434,15 @@ int main() {
         fx::EvalPixel(h, hp.operations[0], in, outs);
         Check(std::fabs(o[0] - o[1]) < 1e-4f && std::fabs(o[1] - o[2]) < 1e-4f && std::fabs(o[0] - 0.8f) < 1e-4f, "HSV Adjust: a saturation graph of zero leaves the value (grey)");
     }
+    {   // an image clip other than the viewport is a picture of its own, with its file
+        const std::string text =
+            "N\t0\tFileInputOp\tDefault_Pass_Main\t\tActive=1;\n"
+            "N\t1\tClipInOp\tFromClip_a\t\tActive=1;@file=C:\\pics\\a%3Bb.png;\n"
+            "N\t2\tComposite\tComposite\t0,1,-1,-1\tActive=1;\n";
+        fx::Graph g; std::string err;
+        const bool ok = fx::ParseTreeText(text, "", g, err, "");
+        Check(ok && g.nodes[0].type == "Viewport" && g.nodes[1].type == "ImageInput" && g.nodes[1].file == "C:\\pics\\a;b.png", "an image clip is an ImageInput with its file; the pass input is the viewport");
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

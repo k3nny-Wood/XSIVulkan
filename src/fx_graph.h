@@ -12,6 +12,7 @@ namespace fx {
 // A node is one FX Tree operator (its Softimage type name, e.g. "GaussianBlur") or the picture of the viewport ("Viewport").
 struct Node {
     std::string type;
+    std::string file;                 // ImageInput: the picture file of the clip
     bool active = true;               // an inactive node passes its first input through
     std::vector<int> inputs;          // by port: the upstream node's index, -1 not connected
     std::map<std::string, float> params;

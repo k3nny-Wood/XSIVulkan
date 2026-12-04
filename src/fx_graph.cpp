@@ -268,6 +268,7 @@ static void EvalCopy(const float* const* in, const Node&, float* out) { for (int
 static const OpDef kOps[] = {
     {"ClipOutOp", Kind::Pixel, 1, EvalCopy, nullptr},
     {"Viewport", Kind::Source, 0, nullptr, nullptr},
+    {"ImageInput", Kind::Source, 0, nullptr, nullptr},
     {"Exposure", Kind::Pixel, 1, EvalExposure, nullptr},     // not a Softimage type: a plain exposure in stops (parameter "stops")
     {"Gamma", Kind::Pixel, 1, EvalGamma, nullptr},           // likewise ("gamma")
     {"Invert", Kind::Pixel, 1, EvalInvert, nullptr},
@@ -758,6 +759,16 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         for (const std::string& kv : Split(f[5], ';')) {
             const size_t eq = kv.find('=');
             if (eq == std::string::npos) continue;
+            if (kv.compare(0, eq, "@file") == 0) {       // an image clip's file: ';' and '%' are escaped as %3B and %25
+                std::string v = kv.substr(eq + 1), r;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v[i] == '%' && i + 2 < v.size() + 0 && v.compare(i, 3, "%3B") == 0) { r += ';'; i += 2; }
+                    else if (v[i] == '%' && v.compare(i, 3, "%25") == 0) { r += '%'; i += 2; }
+                    else r += v[i];
+                }
+                node.file = r;
+                continue;
+            }
             if (kv[eq + 1] == '@') {         // a curve: "id" (the default) or 64 samples
                 if (kv.compare(eq + 2, 2, "id") == 0) continue;
                 std::vector<float> samples;
@@ -776,7 +787,9 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
     {
         bool any = false;
         for (const fx::Node& n : graph.nodes) if (n.type == "Viewport") any = true;
-        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp" || n.type == "FileInputOp") { n.type = "Viewport"; break; }
+        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "FileInputOp") { n.type = "Viewport"; any = true; break; }      // a pass input first
+        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp") { n.type = "Viewport"; break; }
+        for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp" && !n.file.empty()) n.type = "ImageInput";      // the other image clips are pictures of their own
     }
     // a node that appears only as a viewport source has no inputs to follow; the output is the named operator or the last unused one
     int out = -1;

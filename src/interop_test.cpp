@@ -697,11 +697,11 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 const Px faded = run(fd);
                 Check(faded.c[0] <= 3 && faded.c[1] <= 3 && faded.c[2] > 40, "GPU FadeColor: fully faded to blue");
                 fx::Graph fl;
-                fl.output = fl.Add("LensFlare", {fl.Add("Viewport")}, {{"posx", 960.0f}, {"posy", 540.0f}, {"Intensity", 3.0f}});
+                fl.output = fl.Add("LensFlare", {fl.Add("Viewport")}, {{"posx", 480.0f}, {"posy", 540.0f}, {"Intensity", 3.0f}});
                 const Px flared = run(fl);
                 fl.nodes[fl.output].params["Flare"] = 0.0f;
                 const Px unflared = run(fl);
-                Check(flared.c[0] > unflared.c[0] + 20 && flared.c[2] > unflared.c[2] + 20, "GPU LensFlare: the light adds to the centre of the picture, off adds nothing");
+                Check(flared.c[1] > unflared.c[1] + 20 && flared.c[2] > unflared.c[2] + 20, "GPU LensFlare: the light adds to the centre of the picture, off adds nothing");
                 fx::Graph ds;
                 { const int v = ds.Add("Viewport"); const int inv = ds.Add("Invert", {v}); ds.output = ds.Add("Dissolve", {v, inv}, {{"DissolveLevel", 1.0f}}); }
                 fx::Graph inv1;
@@ -715,6 +715,16 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 fx::Graph plain;
                 plain.output = plain.Add("Viewport");
                 Check(abs(int(run(wp).c[0]) - int(run(plain).c[0])) <= 2, "GPU Wipe: at 0 shows the first input");
+                // an image clip: a picture of its own (the stub gives red above, blue below), mixed in by Dissolve
+                InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) {
+                    pw = 1; ph = 2; rgba = {0, 0, 255, 255, 255, 0, 0, 255};      // bottom row first: blue, then red on top
+                    return true;
+                });
+                fx::Graph im;
+                { const int v = im.Add("Viewport"); const int pic = im.Add("ImageInput"); im.nodes[pic].file = "stub.png"; im.output = im.Add("Dissolve", {v, pic}, {{"DissolveLevel", 1.0f}}); }
+                f.post.fxGraph = &im; ++f.post.fxVersion; draw(walls);
+                const Px picTop = at(-0.5f, 0.5f), picBottom = at(-0.5f, -0.5f);
+                Check(picTop.c[0] > 200 && picTop.c[2] < 40 && picBottom.c[2] > 200 && picBottom.c[0] < 40, "GPU image clip: its picture shows (top red, bottom blue), stretched over the view");
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");

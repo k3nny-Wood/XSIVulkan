@@ -16,6 +16,7 @@
 #include <xsi_status.h>
 #include "gl_api.h"
 #include "interop.h"
+#include "image_file.h"
 #include "fx_tree.h"
 #include "isolation.h"
 #include "megascans.h"
@@ -161,6 +162,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.PutAuthor(L"XsiVulkanViewport");
     reg.PutName(L"XsiVulkanViewport");
     reg.PutVersion(1, 0);
+    InteropSetPictureLoader(ImageFileRead);      // the picture files of FX Tree image clips
     reg.RegisterDisplayCallback(L"XsiVkAudit");
     reg.RegisterDisplayPass(L"XsiVulkan");
     reg.RegisterCommand(L"XsiVkSceneTiming", L"XsiVkSceneTiming");

@@ -86,7 +86,7 @@ Function VkFxSel(treeName)
 End Function
 
 Function VkFxRead(treeName)
-    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks, t0, t1, v0, v1
+    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks, t0, t1, v0, v1, cn, cl, fnm
     Set t = Nothing
     On Error Resume Next
     Set t = Application.Dictionary.GetObject(treeName, False)
@@ -172,6 +172,16 @@ Function VkFxRead(treeName)
                 line = line & name & "=" & Replace(CStr(CDbl(v)), ",", ".") & ";"
             End If
         Next
+        If op.Type = "ClipInOp" Then
+            cn = "": fnm = ""
+            On Error Resume Next
+            cn = CStr(op.Parameters("ClipName").Value)
+            Set cl = Nothing
+            Set cl = Application.Dictionary.GetObject("Clips." & cn, False)
+            fnm = CStr(cl.Source.FileName)
+            On Error GoTo 0
+            If fnm <> "" Then line = line & "@file=" & Replace(Replace(fnm, "%", "%25"), ";", "%3B") & ";"
+        End If
         s = s & "N" & vbTab & CStr(d.Item(op.Name)) & vbTab & op.Type & vbTab & op.Name & vbTab & ins & vbTab & line & vbLf
     Next
     VkFxRead = s

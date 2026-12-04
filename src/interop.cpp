@@ -1448,6 +1448,7 @@ void FxPass(Target& t, VkRenderPass render, VkFramebuffer fb, uint32_t pw, uint3
 // what one pass can hold (fx_pixel.frag keeps 16 registers: the inputs, one per node, one for black)
 const fx::PlanLimits kFxLimits{4, 11};
 
+FxPictureLoader g_pictureLoader = nullptr;
 struct FxImage { Shared img; VkFramebuffer fb{}; VkDescriptorSet set{}; uint32_t w = 0, h = 0; bool own = true; };
 
 // The Backend of the evaluator: images are RGBA16F, an operation is a pass over the full picture. Step 1 knows one program,
@@ -1511,6 +1512,38 @@ struct FxState : fx::Backend {
     int tempImage = 0;                         // between the two passes of a filter
     int displayImage = 0;                      // the tone mapped picture, when the tree works on that
     VkDescriptorSet displaySet{};
+
+    // The pictures of the tree's image clips, by file: a texture each (as stored: display values), an FX image handle each. A file that cannot be read is black.
+    std::map<std::string, int> pictures;
+    std::vector<Texture> pictureTextures;
+    int PictureImage(const std::string& file) {
+        const auto found = pictures.find(file);
+        if (found != pictures.end()) return found->second;
+        std::vector<uint8_t> rgba;
+        int pw = 0, ph = 0;
+        std::wstring wide;
+        for (unsigned char c : file) wide.push_back(wchar_t(c));      // narrowed names are ASCII or the active code page
+        {
+            const int n = MultiByteToWideChar(CP_ACP, 0, file.c_str(), -1, nullptr, 0);
+            if (n > 1) { wide.assign(size_t(n) - 1, L' '); MultiByteToWideChar(CP_ACP, 0, file.c_str(), -1, &wide[0], n); }
+        }
+        if (!g_pictureLoader || !g_pictureLoader(wide, rgba, pw, ph) || pw <= 0 || ph <= 0 || rgba.size() < size_t(pw) * ph * 4) { rgba.assign(4, 0); rgba[3] = 255; pw = ph = 1; }
+        std::vector<uint8_t> top(rgba.size());
+        std::memcpy(top.data(), rgba.data(), top.size());   // the framebuffer's row 0 is the bottom (as the file's first row)
+        Texture tex;
+        Buffer staging;
+        std::string e;
+        const bool ok = BuildTexture(tex, staging, top.data(), pw, ph, e);
+        DestroyBuffer(staging);
+        if (!ok) { DestroyTexture(tex); failed = true; note = e.empty() ? "no memory for an FX picture" : e; return pictures[file] = 0; }
+        FxImage im;
+        im.own = false; im.w = uint32_t(pw); im.h = uint32_t(ph);
+        im.img.view = tex.view;
+        if (!AllocSet(im.set, tex.view)) { DestroyTexture(tex); failed = true; return pictures[file] = 0; }
+        pictureTextures.push_back(tex);
+        images.push_back(im);
+        return pictures[file] = int(images.size()) - 1;
+    }
 
     // The viewport's picture as it is shown (the tone map of the view), made into an image of its own; 0 when that is not possible.
     int MakeDisplay(float toneMap) {
@@ -1653,6 +1686,10 @@ struct FxState : fx::Backend {
         runSets.clear();
         if (displaySet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &displaySet);
         displaySet = VK_NULL_HANDLE;
+        if (!pictureTextures.empty()) Idle();
+        for (Texture& tx : pictureTextures) DestroyTexture(tx);
+        pictureTextures.clear();
+        pictures.clear();
     }
 };
 
@@ -1717,7 +1754,10 @@ VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
         if (source <= 0) return t.hdr.view;
         displayReferred = true;
     }
-    for (size_t i = 0; i < s.graph.nodes.size(); ++i) if (s.graph.nodes[i].type == "Viewport") sources[int(i)] = source;
+    for (size_t i = 0; i < s.graph.nodes.size(); ++i) {
+        if (s.graph.nodes[i].type == "Viewport") sources[int(i)] = source;
+        else if (s.graph.nodes[i].type == "ImageInput") sources[int(i)] = s.PictureImage(s.graph.nodes[i].file);
+    }
     const fx::Result r = s.evaluator->Run(s.graph, s.plan, sources, t.w, t.h);
     if (r.image < 0 || s.failed) return t.hdr.view;
     const VkImageView view = s.images[r.image].img.view;
@@ -2199,6 +2239,8 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
 
 std::string InteropDeviceName() { return S.deviceName; }
 bool InteropHasRayTracing() { return S.rays; }
+
+void InteropSetPictureLoader(FxPictureLoader loader) { g_pictureLoader = loader; }
 
 void InteropShutdown() {
     if (S.device) {

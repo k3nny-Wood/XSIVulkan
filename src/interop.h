@@ -143,6 +143,9 @@ bool InteropSetColourTable(const float* rgb, int size, std::string& err);
 
 // Renders the items and composites them into the bound GL framebuffer at the current viewport, with depth,
 // leaving the GL state as it found it. Pixels no mesh covers keep what the host drew.
+// How a picture file of an FX Tree image clip is read (RGBA bytes, bottom row first; false: unreadable). The plug-in sets it; the renderer does not read files itself.
+typedef bool (*FxPictureLoader)(const std::wstring& path, std::vector<uint8_t>& rgba, int& width, int& height);
+void InteropSetPictureLoader(FxPictureLoader loader);
 bool InteropRender(const ViewFrame& frame, const std::vector<DrawItem>& items, std::string& err);
 void InteropShutdown();
 // After a render: how many frames the view's average holds (0 without refinement), and whether more would add to it.
