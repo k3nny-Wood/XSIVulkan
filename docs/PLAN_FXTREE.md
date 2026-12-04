@@ -281,3 +281,12 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
   (a guess: the FX Tree has two parameters of each name), RadialBlur averages 32 taps from the picture to a copy zoomed by `Zoom` and turned by `Angle`
   about the centre. `fx::GpuGeometry` maps the nodes. Not done: perspective (FOV, rotx/roty), `Resize` and the size-changing parts of Crop,
   `LensFlare`. GPU-tested in `interop_test` (crop half, move half a picture, radial pull over an edge). Models again, not compared with Softimage.
+
+## 15. Step 5, first part (2026-12-04): animation, Resize, clean-up
+
+- A frame change marks the tree dirty (at most ten re-reads a second), so animated FX Tree parameters follow the timeline. The re-read is skipped
+  when nothing changed (the text of the tree and the clicked operator are compared).
+- `Resize` keeps the viewport's size: SclWidth / SclHeight (percent) scale about the centre, FlipHorz / FlipVert mirror, SclOffX / SclOffY move;
+  a size in pixels (UsePixelSize) is not shown. The temporary selection log line and the views listing are gone from the selection poll.
+- Open: LensFlare, curve parameters (RGBAdjust, LumaAdjust, CMYAdjust, the graphs of HSVAdjust and the curves of ColorCorrect: an FCurve can be baked
+  into a 1D table), "Obey Matte" inputs, FadeColor, a way to compare with the real FX Tree's output.

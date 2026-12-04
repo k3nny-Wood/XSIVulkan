@@ -764,6 +764,10 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 fx::Graph radial;
                 radial.output = radial.Add("RadialBlur", {radial.Add("Viewport")}, {{"CenterX", 0.9f}, {"CenterY", 0.5f}, {"Zoom", 1.5f}});
                 Check(run(radial, -0.03f).c[1] > edgePlain.c[1] + 8, "RadialBlur: the green wall is pulled over the edge");
+                fx::Graph flip;
+                flip.output = flip.Add("Resize", {flip.Add("Viewport")}, {{"FlipHorz", 1.0f}});
+                const Px mirrored = run(flip, -0.5f);
+                Check(mirrored.c[1] > 40 && mirrored.c[0] <= 3, "Resize with a horizontal flip: the green wall is on the left now");
                 f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
             }
         }

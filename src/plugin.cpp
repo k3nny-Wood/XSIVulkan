@@ -459,7 +459,7 @@ PLUGIN_EXPORT XSI::CStatus XsiVkValue_OnEvent(XSI::CRef& ctx) {
     }
     return XSI::CStatus::False;
 }
-PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time", ctx); MirrorSceneChanged(kTimeChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time", ctx); FxTreeTimeChanged(); MirrorSceneChanged(kTimeChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); FxTreeDirty(); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); FxTreeDirty(); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkNested_OnEvent(XSI::CRef& ctx) { CountEvent("nested", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }

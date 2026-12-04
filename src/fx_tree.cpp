@@ -82,7 +82,6 @@ Function VkFxSel(treeName)
         s = s & CStr(r)
     End If
     s = s & " | targetcontent: " & CStr(v.GetAttributeValue("targetcontent"))
-    s = s & " | views:" & VkFxViews(lay.Views)
     VkFxSel = s
 End Function
 
@@ -172,6 +171,11 @@ bool Run(const wchar_t* procedure, const std::wstring& tree, CValue& out) {
 
 void FxTreeReset() { g_have = false; g_graph = fx::Graph(); g_text.clear(); g_id.clear(); g_dirty = true; ++g_version; g_lastPoll = 0; g_reported.clear(); }
 void FxTreeDirty() { g_dirty = true; }
+void FxTreeTimeChanged() {          // the frame changed: animated parameters may have moved (at most ten times a second)
+    static DWORD last = 0;
+    const DWORD now = GetTickCount();
+    if (now - last >= 100) { last = now; g_dirty = true; }
+}
 void FxTreeSelect(const std::string& fullName) {
     const size_t dot = fullName.rfind('.');
     const std::string name = dot == std::string::npos ? fullName : fullName.substr(dot + 1);
@@ -202,7 +206,6 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
             const std::string text = Narrow(sel.GetAsText());
             if (text != lastSel) {
                 lastSel = text;
-                Application().LogMessage(CString("Vulkan viewport, FX Tree selection: ") + CString(text.c_str()), siInfoMsg);
                 const std::string key = "selectednodes: String ";
                 const size_t at = text.find(key);
                 if (at != std::string::npos) {

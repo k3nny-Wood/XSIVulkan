@@ -177,6 +177,7 @@ static const OpDef kOps[] = {
     {"Transform3D", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Crop", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"RadialBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Resize", Kind::Neighbourhood, 1, nullptr, nullptr},
 };
 
 const OpDef* FindOp(const std::string& type) {
@@ -234,6 +235,16 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[0][0] = n.Get("Left", 0.0f) / kW; g.v[0][1] = n.Get("Bottom", 0.0f) / kH;
         g.v[0][2] = n.Get("Right", kW) / kW; g.v[0][3] = n.Get("Top", kH) / kH;
         g.fill[0] = g.fill[1] = g.fill[2] = 0.0f;
+        return true;
+    }
+    if (n.type == "Resize") {            // the picture keeps its size: SclWidth / SclHeight (percent) scale it about the centre, the flips mirror it
+        g.kind = 0;
+        const bool pixels = n.Get("UsePixelSize", 0.0f) != 0.0f;       // a size in pixels would change the picture's size: not shown
+        float sx = pixels ? 1.0f : n.Get("SclWidth", 100.0f) / 100.0f, sy = pixels ? 1.0f : n.Get("SclHeight", 100.0f) / 100.0f;
+        if (n.Get("FlipHorz", 0.0f) != 0.0f) sx = -sx;
+        if (n.Get("FlipVert", 0.0f) != 0.0f) sy = -sy;
+        g.v[0][0] = n.Get("SclOffX", 0.0f) / kW; g.v[0][1] = n.Get("SclOffY", 0.0f) / kH;
+        g.v[1][0] = sx; g.v[1][1] = sy;
         return true;
     }
     if (n.type == "RadialBlur") {        // the picture is averaged along the way from itself to a copy zoomed and turned about the centre
