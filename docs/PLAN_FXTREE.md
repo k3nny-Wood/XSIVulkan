@@ -262,3 +262,14 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
 - Not done: `RadialBlur`, `DepthOfField` (needs the viewport's depth as a second source), `Transform3D` / `Resize` / `Crop` (change the
   picture's geometry or size), `LensFlare`. Checked on the GPU in `interop_test` (blur bleeds across the red/green edge, flat areas stay,
   sharpen of nothing changes nothing); not yet seen in a Softimage viewport.
+
+## 13. Step 4, second part (2026-12-04): depth of field
+
+- `shaders/fx_dof.frag`: a gather blur on the picture with the viewport's depth (slot 2 of the pass's inputs, like the composite pass), 48 spiral
+  taps, the radius of a pixel = 0 inside [nearfocus, farfocus], (near - z) / near in front, (z - far) / z behind, times `scale * flength * 0.3`
+  pixels (24 at the defaults, scaled with height / 1080), limited by `maxcoc` (0 = none) and by 48; a sharp surface in front of a blurred one does not
+  smear over it (as in the composite's own depth of field); the alpha is coverage-weighted and the +2 "plain colour" marker is kept.
+- `fx::GpuDepthOfField` maps the node; the Z Depth port (and a node connected to it) is ignored without a note. The viewport's own
+  "Depth of field" on the Camera tab is independent and still runs after the tree. Orthographic views have meaningless depth blur: not handled.
+- Model, not a copy of Softimage's lens maths (`filter`, `maxz`, `preview` are not read). GPU-tested in `interop_test` (blurs across the edge
+  outside the focus range, unchanged inside).

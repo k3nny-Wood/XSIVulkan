@@ -220,7 +220,9 @@ correction come after, unless *Tone map and color correction after the tree* is 
   model of Softimage's, not a copy (see section 11 of `docs/PLAN_FXTREE.md`); their curves and the "Obey Matte" inputs are not read.
   Also the neighbourhood operators `GaussianBlur`, `BoxBlur`, `FastBlur`, `QuarticBlur`, `DirBlur` and `SharpenFilter` (two line passes, or one for
   the directional blur). Sizes are pixels of the viewport picture, whatever size the tree itself is set to.
-  Every other operator is passed over (its first input goes through) and the add-on logs which ones. Depth of field, transforms and flares come next.
+  `DepthOfField` uses the viewport's own depth (its Z Depth input is ignored): nearfocus / farfocus are the range in focus in scene units,
+  flength and scale set the blur (24 pixels at the defaults, at 1080 high), maxcoc limits it. A model, like the blurs.
+  Every other operator is passed over (its first input goes through) and the add-on logs which ones. Transforms and flares come next.
 - The tree is read again when it changes (parameter edits, connections, operators added or removed).
 - **Application.XsiVkFxTree(Tree, Output)** returns how a tree reads: the operators, what is connected to what, what the viewport can run.
 

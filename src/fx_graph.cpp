@@ -173,6 +173,7 @@ static const OpDef kOps[] = {
     {"QuarticBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"DirBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"SharpenFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"DepthOfField", Kind::Neighbourhood, 1, nullptr, nullptr},
 };
 
 const OpDef* FindOp(const std::string& type) {
@@ -212,6 +213,16 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
         return true;
     }
     return false;
+}
+
+// Softimage's flength (focal length, 80 by default) and scale set the strength: a model, 24 pixels at the defaults.
+bool GpuDepthOfField(const Node& n, DofParams& d) {
+    if (n.type != "DepthOfField") return false;
+    d.nearFocus = n.Get("nearfocus", 10.0f);
+    d.farFocus = (std::max)(n.Get("farfocus", 20.0f), d.nearFocus);
+    d.strength = n.Get("scale", 1.0f) * n.Get("flength", 80.0f) * 0.3f;
+    d.maxRadius = (std::max)(n.Get("maxcoc", 0.0f), 0.0f);
+    return true;
 }
 
 // The GPU form (shaders/fx_pixel.frag): kinds 0 copy, 1 exposure, 2 gamma, 3 invert, 4 grayscale, 5 over, 6 tint, 7 HSV adjust,
@@ -297,8 +308,10 @@ Plan Compile(const Graph& g, const PlanLimits& limits) {
             if (!resolve(port < int(nd.inputs.size()) ? nd.inputs[port] : -1, r)) return false;
             if (r >= 0 && !visit(r)) return false;
         }
-        for (int port = d->inputs; port < int(nd.inputs.size()); ++port)
+        for (int port = d->inputs; port < int(nd.inputs.size()); ++port) {
+            if (port == 1 && nd.type == "DepthOfField") continue;      // its Z Depth input: the viewport has its own depth
             if (nd.inputs[port] >= 0 && noted.insert(id).second) p.notes.push_back(nd.type + ": the matte input is not applied");
+        }
         state[id] = 2;
         order.push_back(id);
         return true;

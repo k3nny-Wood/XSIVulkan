@@ -736,6 +736,19 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 Check(abs(int(run(sh0, -0.03f).c[1]) - int(edgePlain.c[1])) <= 3, "SharpenFilter with no amount changes nothing");
                 f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
             }
+            {   // step 4: DepthOfField on the viewport's depth
+                auto run = [&](fx::Graph& gr, float x) { f.post.fxGraph = &gr; ++f.post.fxVersion; draw(walls); return at(x, 0.0f); };
+                f.post.fxGraph = nullptr; reset(); draw(walls);
+                const Px edgePlain = at(-0.03f, 0.0f);
+                fx::Graph blurry;
+                blurry.output = blurry.Add("DepthOfField", {blurry.Add("Viewport"), -1}, {{"nearfocus", 0.001f}, {"farfocus", 0.002f}, {"flength", 300.0f}});
+                Check(run(blurry, -0.03f).c[1] > edgePlain.c[1] + 8, "DepthOfField: everything behind the focus range blurs across the edge");
+                fx::Graph sharp;
+                sharp.output = sharp.Add("DepthOfField", {sharp.Add("Viewport"), -1}, {{"nearfocus", 0.0f}, {"farfocus", 1e6f}, {"flength", 300.0f}});
+                const Px kept = run(sharp, -0.03f);
+                Check(abs(int(kept.c[1]) - int(edgePlain.c[1])) <= 3 && abs(int(kept.c[0]) - int(edgePlain.c[0])) <= 3, "DepthOfField: everything inside the focus range stays sharp");
+                f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+            }
         }
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);

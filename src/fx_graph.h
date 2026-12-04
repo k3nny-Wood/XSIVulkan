@@ -69,6 +69,11 @@ struct FilterPass { int kind = 0; float dx = 1, dy = 0, radius = 0, sigma = 1, s
 struct FilterPlan { FilterPass pass[2]; int passes = 0; float sharpen = 0; };
 bool GpuFilter(const Node& node, FilterPlan& plan);     // false: no GPU form of this operator
 
+// The DepthOfField operator on the viewport's own depth (its Z Depth input is not used): the range in focus, how large the blur gets
+// (pixels at the picture height of 1080, scaled with the real height) and its limit in pixels (0: none).
+struct DofParams { float nearFocus = 10, farFocus = 20, strength = 24, maxRadius = 0; };
+bool GpuDepthOfField(const Node& node, DofParams& dof);
+
 struct PlanLimits { int maxRunInputs = 8; int maxRunNodes = 64; };
 Plan Compile(const Graph& graph, const PlanLimits& limits = PlanLimits());
 

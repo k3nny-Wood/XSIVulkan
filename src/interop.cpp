@@ -160,7 +160,7 @@ struct State {
     VkDescriptorSetLayout fxLayout{};
     VkPipelineLayout fxPipelineLayout{};
     VkSampler linearClamp{};
-    VkPipeline fxPixelPipeline{}, fxFilterPipeline{}, finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
+    VkPipeline fxPixelPipeline{}, fxFilterPipeline{}, fxDofPipeline{}, finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
     VkDescriptorSetLayout rayLayout{};
     VkPipelineLayout rayPipelineLayout{};
     VkPipeline bouncePipeline{}, blurPipeline1{}, blurPipeline2{}, tracedFinalPipeline{};
@@ -495,7 +495,7 @@ bool InitVulkan(std::string& err) {
         VkPipelineLayoutCreateInfo fl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         fl.setLayoutCount = 2; fl.pSetLayouts = sets; fl.pushConstantRangeCount = 1; fl.pPushConstantRanges = &values;
         VKCHECK(vkCreatePipelineLayout(S.device, &fl, nullptr, &S.fxPipelineLayout));
-        const PipelineSpec effects[9] = {
+        const PipelineSpec effects[10] = {
             {Code(k_fullscreen_vert), Code(k_final_frag),        S.postPipelineLayout, S.hdrPass,     false, 2, DepthNone, false, &S.finalHdrPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_half_frag),      S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.halfPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_bright_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.brightPipeline},
@@ -504,7 +504,8 @@ bool InitVulkan(std::string& err) {
             {Code(k_fullscreen_vert), Code(k_fx_composite_frag), S.fxPipelineLayout,   S.ldrPass,     false, 1, DepthNone, false, &S.compositePipeline},
             {Code(k_fullscreen_vert), Code(k_fx_present_frag),   S.fxPipelineLayout,   S.presentPass, false, 1, DepthNone, false, &S.presentPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_pixel_frag),     S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxPixelPipeline},
-            {Code(k_fullscreen_vert), Code(k_fx_filter_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxFilterPipeline}};
+            {Code(k_fullscreen_vert), Code(k_fx_filter_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxFilterPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_dof_frag),       S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxDofPipeline}};
         for (const PipelineSpec& spec : effects) if (!BuildPipeline(spec, err)) return false;
         if (S.rays && !BuildPipeline({Code(k_fullscreen_vert), Code(k_final_rt_frag), S.rayPipelineLayout, S.hdrPass, false, 2, DepthNone, false, &S.tracedFinalHdrPipeline}, err)) return false;
         const VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1522,6 +1523,17 @@ struct FxState : fx::Backend {
         v.p[2][0] = sharpen;
         FxPass(*t, S.scatterPass, images[to].fb, uint32_t(w), uint32_t(h), S.fxFilterPipeline, inputs, v);
     }
+    void RunDof(const fx::DofParams& d, int in, int out) {
+        if (out <= 0) return;
+        VkDescriptorSet set = NextRunSet(in);
+        if (!set) return;
+        SetInput(set, 0, S.linearClamp, images[in].img.view);
+        SetInput(set, 2, S.pointSampler, t->depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        FxValues v{};
+        v.p[0][0] = float(w); v.p[0][1] = float(h);
+        v.p[1][0] = d.nearFocus; v.p[1][1] = d.farFocus; v.p[1][2] = d.strength * (std::max)(float(h) / 1080.0f, 0.5f); v.p[1][3] = d.maxRadius;
+        FxPass(*t, S.scatterPass, images[out].fb, uint32_t(w), uint32_t(h), S.fxDofPipeline, set, v);
+    }
     void RunFilter(const fx::FilterPlan& plan, int in, int out) {
         if (out <= 0) return;
         if (plan.passes == 0) {            // nothing to do (a sharpen of zero): copy
@@ -1551,6 +1563,8 @@ struct FxState : fx::Backend {
         if (op.nodes.size() == 1) {
             fx::FilterPlan fp;
             if (fx::GpuFilter(g.nodes[op.nodes[0]], fp)) { RunFilter(fp, in[0], out[0]); return; }
+            fx::DofParams dof;
+            if (fx::GpuDepthOfField(g.nodes[op.nodes[0]], dof)) { RunDof(dof, in[0], out[0]); return; }
         }
         std::vector<float> program(4, 0.0f);       // the first vec4: steps, inputs
         const int nIn = int(op.inputs.size()), count = int(op.nodes.size());
@@ -2167,7 +2181,7 @@ void InteropShutdown() {
         if (S.scatterPipeline) vkDestroyPipeline(S.device, S.scatterPipeline, nullptr);
         if (S.meshScatterPipeline) vkDestroyPipeline(S.device, S.meshScatterPipeline, nullptr);
         if (S.backPipeline) vkDestroyPipeline(S.device, S.backPipeline, nullptr);
-        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline, S.fxFilterPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline, S.fxFilterPipeline, S.fxDofPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass, S.accumulatePass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         if (S.fxPipelineLayout) vkDestroyPipelineLayout(S.device, S.fxPipelineLayout, nullptr);
