@@ -702,6 +702,19 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 fl.nodes[fl.output].params["Flare"] = 0.0f;
                 const Px unflared = run(fl);
                 Check(flared.c[0] > unflared.c[0] + 20 && flared.c[2] > unflared.c[2] + 20, "GPU LensFlare: the light adds to the centre of the picture, off adds nothing");
+                fx::Graph ds;
+                { const int v = ds.Add("Viewport"); const int inv = ds.Add("Invert", {v}); ds.output = ds.Add("Dissolve", {v, inv}, {{"DissolveLevel", 1.0f}}); }
+                fx::Graph inv1;
+                inv1.output = inv1.Add("Invert", {inv1.Add("Viewport")});
+                const Px dsv = run(ds), ivv = run(inv1);
+                Check(abs(int(dsv.c[0]) - int(ivv.c[0])) <= 2 && abs(int(dsv.c[1]) - int(ivv.c[1])) <= 2, "GPU Dissolve: full level shows the second input");
+                fx::Graph wp;
+                { const int v = wp.Add("Viewport"); const int inv = wp.Add("Invert", {v}); wp.output = wp.Add("Wipe", {v, inv}, {{"WipeTrans", 1.0f}, {"Angle", 0.0f}, {"Softness", 0.0f}}); }
+                Check(abs(int(run(wp).c[0]) - int(ivv.c[0])) <= 2, "GPU Wipe: fully through shows the second input");
+                wp.nodes[wp.output].params["WipeTrans"] = 0.0f;
+                fx::Graph plain;
+                plain.output = plain.Add("Viewport");
+                Check(abs(int(run(wp).c[0]) - int(run(plain).c[0])) <= 2, "GPU Wipe: at 0 shows the first input");
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");
@@ -718,8 +731,8 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 }
                 const Px two = run(ch);
                 f.post.fxGraph = nullptr;
-                const Px plain = [&]() { reset(); draw(walls); return at(-0.5f, 0.0f); }();
-                Check(abs(int(two.c[0]) - int(plain.c[0])) <= 3 && abs(int(two.c[1]) - int(plain.c[1])) <= 3, "GPU Over of two branches of the same picture (opaque foreground) gives the picture");
+                const Px plainV = [&]() { reset(); draw(walls); return at(-0.5f, 0.0f); }();
+                Check(abs(int(two.c[0]) - int(plainV.c[0])) <= 3 && abs(int(two.c[1]) - int(plainV.c[1])) <= 3, "GPU Over of two branches of the same picture (opaque foreground) gives the picture");
                 f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
             }
             {   // step 4: neighbourhood operators on the edge between the red and the green wall

@@ -185,6 +185,15 @@ void main() {
             o.rgb = A.rgb + add * p1.x;
             used = 11;
         }
+        else if (kind == 14) { o = mix(A, B, prog.d[at + 1].x); used = 2; }
+        else if (kind == 15) {     // Wipe: the edge runs from the far side of the picture to the near one along the angle
+            const vec4 p1 = prog.d[at + 1];
+            const vec2 dir = normalize(vec2(p1.z, p1.w) + vec2(1e-6)), q = (vec2(uv.x, 1.0 - uv.y) - 0.5) * vec2(fx.p[0].x / fx.p[0].y, 1.0);
+            const float hw = 0.5 * (abs(dir.x) * fx.p[0].x / fx.p[0].y + abs(dir.y)), pos = dot(q, dir) + hw;     // 0..2*hw across the picture
+            const float edge = p1.x * (2.0 * hw + 2.0 * p1.y) - p1.y, soft = max(p1.y, 1e-4);
+            o = mix(B, A, smoothstep(edge - soft, edge + soft, pos));
+            used = 2;
+        }
         r[dst] = o;
         at += used;
     }

@@ -76,6 +76,12 @@ static void EvalFadeColor(const float* const* in, const Node& n, float* out) {
 }
 // LensFlare is drawn on the GPU only (it needs the pixel's place); the reference evaluator passes the picture through.
 static void EvalFlarePass(const float* const* in, const Node&, float* out) { for (int c = 0; c < 4; ++c) out[c] = in[0][c]; }
+// Dissolve: input 1 into input 2 by DissolveLevel (0..1, or percent when above 1). Wipe: drawn on the GPU only (needs the pixel's place).
+static float Level(float v) { return v > 1.0f ? v / 100.0f : v; }
+static void EvalDissolve(const float* const* in, const Node& n, float* out) {
+    const float k = (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f);
+    for (int c = 0; c < 4; ++c) out[c] = in[0][c] + (in[1][c] - in[0][c]) * k;
+}
 static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
 
 // ---- curves --------------------------------------------------------------------------------------------------------------------------
@@ -267,6 +273,9 @@ static const OpDef kOps[] = {
     {"Invert", Kind::Pixel, 1, EvalInvert, nullptr},
     {"Grayscale", Kind::Pixel, 1, EvalGrayscale, nullptr},
     {"Over", Kind::Pixel, 2, EvalOver, nullptr},
+    {"Composite", Kind::Pixel, 2, EvalOver, nullptr},
+    {"Dissolve", Kind::Pixel, 2, EvalDissolve, nullptr},
+    {"Wipe", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
     {"FadeColor", Kind::Pixel, 1, EvalFadeColor, nullptr},
     {"LensFlare", Kind::Pixel, 1, EvalFlarePass, nullptr},
@@ -387,7 +396,15 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
     if (t == "Gamma") { if (!need(1)) return 0; out[0] = 2; v4(1, n.Get("gamma", 1.0f), 0, 0, 0); return count; }
     if (t == "Invert") { if (!need(1)) return 0; out[0] = 3; v4(1, n.Get("InvertRGB", 1.0f), 0, 0, 0); return count; }
     if (t == "Grayscale") { if (!need(1)) return 0; out[0] = 4; v4(1, n.Get("RWeight", 0.3f), n.Get("GWeight", 0.59f), n.Get("BWeight", 0.11f), 0); return count; }
-    if (t == "Over") {
+    if (t == "Dissolve") { if (!need(1)) return 0; out[0] = 14; v4(1, (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f), 0, 0, 0); return count; }
+    if (t == "Wipe") {       // WipeTrans 0..1 (or percent) moves an edge across the picture at Angle degrees (Direction flips it); Softness in pixels of 1080
+        if (!need(1)) return 0;
+        out[0] = 15;
+        const float a = n.Get("Angle", 30.0f) * 3.14159265f / 180.0f;
+        v4(1, (std::min)((std::max)(Level(n.Get("WipeTrans", 0.0f)), 0.0f), 1.0f), n.Get("Softness", 10.0f) / 1080.0f, std::cos(a), std::sin(a));
+        return count;
+    }
+    if (t == "Over" || t == "Composite") {
         if (!need(2)) return 0;
         out[0] = 5;
         v4(1, n.Get("Opacity", 1.0f), n.Get("FGType", 1.0f) != 0.0f ? 1.0f : 0.0f, 0, 0);
