@@ -42,6 +42,7 @@ struct PostEffects {
     unsigned long long fxVersion = 0;     // changes whenever its content does
     int fxTest;                  // 1: the picture goes through a small FX graph first (Exposure then Gamma, docs/PLAN_FXTREE.md step 1)
     float fxExposure, fxGamma;   // stops; gamma (0: 1)
+    bool fxDisplay = false;      // the FX graph works on the tone mapped picture, as Softimage's FX Tree does, not on linear light
 };
 
 struct ViewFrame {

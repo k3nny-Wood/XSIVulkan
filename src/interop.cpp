@@ -160,7 +160,7 @@ struct State {
     VkDescriptorSetLayout fxLayout{};
     VkPipelineLayout fxPipelineLayout{};
     VkSampler linearClamp{};
-    VkPipeline fxPixelPipeline{}, fxFilterPipeline{}, fxDofPipeline{}, fxGeometryPipeline{}, finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
+    VkPipeline fxPixelPipeline{}, fxFilterPipeline{}, fxDofPipeline{}, fxGeometryPipeline{}, fxDisplayPipeline{}, finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
     VkDescriptorSetLayout rayLayout{};
     VkPipelineLayout rayPipelineLayout{};
     VkPipeline bouncePipeline{}, blurPipeline1{}, blurPipeline2{}, tracedFinalPipeline{};
@@ -495,7 +495,7 @@ bool InitVulkan(std::string& err) {
         VkPipelineLayoutCreateInfo fl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         fl.setLayoutCount = 2; fl.pSetLayouts = sets; fl.pushConstantRangeCount = 1; fl.pPushConstantRanges = &values;
         VKCHECK(vkCreatePipelineLayout(S.device, &fl, nullptr, &S.fxPipelineLayout));
-        const PipelineSpec effects[11] = {
+        const PipelineSpec effects[12] = {
             {Code(k_fullscreen_vert), Code(k_final_frag),        S.postPipelineLayout, S.hdrPass,     false, 2, DepthNone, false, &S.finalHdrPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_half_frag),      S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.halfPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_bright_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.brightPipeline},
@@ -506,7 +506,8 @@ bool InitVulkan(std::string& err) {
             {Code(k_fullscreen_vert), Code(k_fx_pixel_frag),     S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxPixelPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_filter_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxFilterPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_dof_frag),       S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxDofPipeline},
-            {Code(k_fullscreen_vert), Code(k_fx_geometry_frag),  S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxGeometryPipeline}};
+            {Code(k_fullscreen_vert), Code(k_fx_geometry_frag),  S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxGeometryPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_display_frag),   S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxDisplayPipeline}};
         for (const PipelineSpec& spec : effects) if (!BuildPipeline(spec, err)) return false;
         if (S.rays && !BuildPipeline({Code(k_fullscreen_vert), Code(k_final_rt_frag), S.rayPipelineLayout, S.hdrPass, false, 2, DepthNone, false, &S.tracedFinalHdrPipeline}, err)) return false;
         const VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1508,6 +1509,24 @@ struct FxState : fx::Backend {
     static constexpr uint32_t kProgramVec4 = 16384;
 
     int tempImage = 0;                         // between the two passes of a filter
+    int displayImage = 0;                      // the tone mapped picture, when the tree works on that
+    VkDescriptorSet displaySet{};
+
+    // The viewport's picture as it is shown (the tone map of the view), made into an image of its own; 0 when that is not possible.
+    int MakeDisplay(float toneMap) {
+        if (displayImage <= 0 || displayImage >= int(images.size()) || images[displayImage].w != uint32_t(w) || images[displayImage].h != uint32_t(h)) {
+            if (displayImage > 0 && displayImage < int(images.size())) Free(images[displayImage]);
+            displayImage = Create(w, h);
+            if (failed || displayImage <= 0) return 0;
+        }
+        if (!displaySet && !AllocSet(displaySet, images[0].img.view)) { failed = true; return 0; }
+        SetInput(displaySet, 0, S.linearClamp, images[0].img.view);
+        SetInput(displaySet, 5, S.linearClamp, S.hasColourTable ? S.colourTable.view : S.textures[0].view);
+        FxValues v{};
+        v.p[0][0] = float(w); v.p[0][1] = float(h); v.p[0][2] = toneMap;
+        FxPass(*t, S.scatterPass, images[displayImage].fb, uint32_t(w), uint32_t(h), S.fxDisplayPipeline, displaySet, v);
+        return displayImage;
+    }
 
     VkDescriptorSet NextRunSet(int first) {
         if (runCursor >= runSets.size()) {
@@ -1632,6 +1651,8 @@ struct FxState : fx::Backend {
         images.clear();
         for (VkDescriptorSet set : runSets) vkFreeDescriptorSets(S.device, S.descriptors, 1, &set);
         runSets.clear();
+        if (displaySet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &displaySet);
+        displaySet = VK_NULL_HANDLE;
     }
 };
 
@@ -1643,7 +1664,8 @@ void FxDestroy(Target& t) {
 }
 
 // Runs the graph on the finished picture; returns the view of the result (the picture itself when something is wrong).
-VkImageView FxRun(Target& t, const PostEffects& p) {
+VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
+    displayReferred = false;
     if (t.fx && (t.fx->w != t.w || t.fx->h != t.h)) FxDestroy(t);
     if (!t.fx) {
         t.fx = new FxState();
@@ -1689,7 +1711,13 @@ VkImageView FxRun(Target& t, const PostEffects& p) {
         }
     }
     std::map<int, int> sources;
-    for (size_t i = 0; i < s.graph.nodes.size(); ++i) if (s.graph.nodes[i].type == "Viewport") sources[int(i)] = 0;
+    int source = 0;
+    if (p.fxGraph && p.fxDisplay) {       // the tree works on the picture as it is shown
+        source = s.MakeDisplay(float(p.toneMap == 3 && !S.hasColourTable ? 2 : p.toneMap));
+        if (source <= 0) return t.hdr.view;
+        displayReferred = true;
+    }
+    for (size_t i = 0; i < s.graph.nodes.size(); ++i) if (s.graph.nodes[i].type == "Viewport") sources[int(i)] = source;
     const fx::Result r = s.evaluator->Run(s.graph, s.plan, sources, t.w, t.h);
     if (r.image < 0 || s.failed) return t.hdr.view;
     const VkImageView view = s.images[r.image].img.view;
@@ -1705,7 +1733,8 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
         FxPass(t, render, fb, pw, ph, pipeline, inputs, values);
     };
     // the FX graph, when there is one, makes the picture the effects below work on
-    const VkImageView picture = (p.fxTest || p.fxGraph) ? FxRun(t, p) : t.hdr.view;
+    bool displayReferred = false;
+    const VkImageView picture = (p.fxTest || p.fxGraph) ? FxRun(t, p, displayReferred) : t.hdr.view;
     for (VkDescriptorSet set : {t.halfSet, t.brightSet, t.compositeSet}) SetInput(set, 0, S.linearClamp, picture);
     const bool glow = p.bloom > 0 || p.flare > 0, depth = p.depthOfField > 0 && !(f.projection[15] > 0.5f);   // no depth of field in orthographic views
     if (glow) {
@@ -1725,7 +1754,7 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
         const FxValues half{{{float(bw), float(bh), 1.0f / w, 1.0f / h}}};
         pass(S.scatterPass, t.fbHalf, bw, bh, S.halfPipeline, t.halfSet, half);
     }
-    const FxValues composite{{{float(w), float(h), float(p.toneMap == 3 && !S.hasColourTable ? 2 : p.toneMap), glow ? 1.0f : 0.0f},
+    const FxValues composite{{{float(w), float(h), displayReferred ? 4.0f : float(p.toneMap == 3 && !S.hasColourTable ? 2 : p.toneMap), glow ? 1.0f : 0.0f},
                               {depth ? p.depthOfField : 0.0f, p.focusDistance, p.bokeh ? 1.0f : 0.0f, p.bokeh ? std::floor(p.bokehBlades + 0.5f) : 0.0f},
                               {p.bokehHighlights, p.colourCorrect ? 1.0f : 0.0f, glass ? 1.0f : 0.0f, p.hue * 3.14159265f / 180.0f},
                               {p.brightness, p.contrast, p.gamma, p.saturation},
@@ -2192,7 +2221,7 @@ void InteropShutdown() {
         if (S.scatterPipeline) vkDestroyPipeline(S.device, S.scatterPipeline, nullptr);
         if (S.meshScatterPipeline) vkDestroyPipeline(S.device, S.meshScatterPipeline, nullptr);
         if (S.backPipeline) vkDestroyPipeline(S.device, S.backPipeline, nullptr);
-        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline, S.fxFilterPipeline, S.fxDofPipeline, S.fxGeometryPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline, S.fxFilterPipeline, S.fxDofPipeline, S.fxGeometryPipeline, S.fxDisplayPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass, S.accumulatePass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         if (S.fxPipelineLayout) vkDestroyPipelineLayout(S.device, S.fxPipelineLayout, nullptr);

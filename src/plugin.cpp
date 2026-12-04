@@ -180,6 +180,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkMegascansLink", L"XsiVkMegascansLink");
     reg.RegisterMenu(XSI::siMenuMainFileImportID, L"XsiVkMegascansMenu", true, false);
     reg.RegisterTimerEvent(L"XsiVkBridge", 500, 0);   // builds what Quixel Bridge has sent
+    reg.RegisterTimerEvent(L"XsiVkFxTimer", 300, 0);   // FX Tree edits (curves) raise no event
     reg.RegisterTimerEvent(L"XsiVkIdle", 5000, 0);    // frees the renderer's copies when no view has drawn for a while
     CheckRenderStall();   // before anything can add a material
     if (XSI::Application().IsInteractive()) MegascansStartLink();
@@ -543,6 +544,11 @@ PLUGIN_EXPORT XSI::CStatus XsiVkIdle_OnEvent(XSI::CRef&) {
         MirrorRelease();
         Log("no XsiVulkan view has drawn for 30 s: the renderer's copy of the scene was freed");
     }
+    return XSI::CStatus::False;
+}
+
+PLUGIN_EXPORT XSI::CStatus XsiVkFxTimer_OnEvent(XSI::CRef&) {
+    if (FxTreeTick()) MirrorSceneChanged(kTimeChanged);
     return XSI::CStatus::False;
 }
 

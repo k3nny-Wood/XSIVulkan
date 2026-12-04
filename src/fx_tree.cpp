@@ -86,7 +86,7 @@ Function VkFxSel(treeName)
 End Function
 
 Function VkFxRead(treeName)
-    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks
+    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks, t0, t1, v0, v1
     Set t = Nothing
     On Error Resume Next
     Set t = Application.Dictionary.GetObject(treeName, False)
@@ -138,19 +138,23 @@ Function VkFxRead(treeName)
                         name = p.ScriptName
                         ks = ""
                         On Error Resume Next
-                        If fc.Keys.Count = 2 Then
-                            If fc.Keys(0).Time = 0 And fc.Keys(0).Value = 0 And fc.Keys(1).Time = 30 And fc.Keys(1).Value = 1 Then
-                                If Abs(fc.Eval(15) - 0.5) < 0.002 Then ks = "id"
-                            End If
+                        t0 = fc.Keys(0).Time
+                        t1 = fc.Keys(fc.Keys.Count - 1).Time
+                        v0 = fc.Keys(0).Value
+                        v1 = fc.Keys(fc.Keys.Count - 1).Value
+                        If t1 <= t0 Then t1 = t0 + 1
+                        If fc.Keys.Count = 2 And v0 = 0 And v1 = 1 Then
+                            If Abs(fc.Eval((t0 + t1) / 2) - 0.5) < 0.002 Then ks = "id"
                         End If
                         If ks = "" Then
                             For j = 0 To 63
-                                ks = ks & Replace(CStr(CDbl(fc.Eval(j * 30 / 63))), ",", ".")
+                                ks = ks & Replace(CStr(CDbl(fc.Eval(t0 + (t1 - t0) * j / 63))), ",", ".")
                                 If j < 63 Then ks = ks & ","
                             Next
                         End If
                         On Error GoTo 0
                         line = line & name & "=@" & ks & ";"
+                        line = line & name & "@t0=" & Replace(CStr(CDbl(t0)), ",", ".") & ";" & name & "@t1=" & Replace(CStr(CDbl(t1)), ",", ".") & ";" & name & "@v0=" & Replace(CStr(CDbl(v0)), ",", ".") & ";" & name & "@v1=" & Replace(CStr(CDbl(v1)), ",", ".") & ";"
                     End If
                 End If
             End If
@@ -219,7 +223,17 @@ const fx::Graph* FxTreeGraph(unsigned long long& version) {
     return g_have ? &g_graph : nullptr;
 }
 
+static DWORD g_lastUpdate = 0;
+bool FxTreeTick() {       // timer: curve edits raise no event, so while the tree is shown it is re-read a few times a second
+    if (g_tree.empty() || GetTickCount() - g_lastUpdate > 3000) return false;
+    const unsigned long long before = g_version;
+    g_dirty = true;
+    FxTreeUpdate(g_tree, g_output);
+    return g_version != before;
+}
+
 void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
+    g_lastUpdate = GetTickCount();
     if (tree != g_tree || output != g_output) { g_tree = tree; g_output = output; g_dirty = true; }
     const DWORD now = GetTickCount();
     const bool poll = now - g_lastPoll > 400;      // the events catch most changes; this catches the rest (and an undo)

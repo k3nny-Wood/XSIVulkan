@@ -2137,7 +2137,8 @@ void MirrorPostEffects(PostEffects& post) {
         };
         FxTreeUpdate(text(L"FxTreeName", L"FxTree"), text(L"FxOutput", L""));
         post.fxGraph = FxTreeGraph(post.fxVersion);
-        if (post.fxGraph && !on(L"FxToneMap", true)) { post.toneMap = 2; post.colourCorrect = 0; }   // the tree's result as it is (clipped)
+        post.fxDisplay = on(L"FxDisplay", true);
+        if (post.fxGraph && !post.fxDisplay && !on(L"FxToneMap", true)) { post.toneMap = 2; post.colourCorrect = 0; }   // the tree's result as it is (clipped)
     }
 }
 
