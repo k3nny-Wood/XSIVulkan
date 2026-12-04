@@ -670,6 +670,48 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
             g.output = g.Add("Invert", {gr}); ++f.post.fxVersion; draw(walls);
             Check(at(-0.5f, 0.0f).c[0] > 200, "Invert after it: white");
             f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+            {   // step 3: the generated program of the colour operators matches the CPU reference (the same pictures through the same effects)
+                auto run = [&](fx::Graph& gr) { f.post.fxGraph = &gr; ++f.post.fxVersion; draw(walls); return at(-0.5f, 0.0f); };
+                fx::Graph a, b;
+                {
+                    const int v = a.Add("Viewport");
+                    a.output = a.Add("ColorCorrect", {v}, {{"MasterSatLevel", 0.0f}});
+                    const int v2 = b.Add("Viewport");
+                    b.output = b.Add("Grayscale", {v2}, {{"RWeight", 0.3f}, {"GWeight", 0.59f}, {"BWeight", 0.11f}});
+                }
+                const Px cc = run(a), gray = run(b);
+                Check(abs(int(cc.c[0]) - int(gray.c[0])) <= 2 && abs(int(cc.c[1]) - int(gray.c[1])) <= 2 && abs(int(cc.c[2]) - int(gray.c[2])) <= 2, "GPU Color Correct without saturation equals Grayscale");
+                fx::Graph sw;
+                sw.output = sw.Add("ColorCorrect", {sw.Add("Viewport")}, {{"MasterRtoR", 0.0f}, {"MasterRtoG", 1.0f}, {"MasterGtoG", 0.0f}, {"MasterGtoR", 1.0f}});
+                const Px swapped = run(sw);
+                Check(swapped.c[1] > 40 && swapped.c[0] <= 3 && swapped.c[2] <= 3, "GPU Color Correct: the channel mix moves the red wall into green");
+                fx::Graph hs;
+                hs.output = hs.Add("HSVAdjust", {hs.Add("Viewport")}, {{"RGain", 0.0f}, {"GGain", 0.0f}, {"BGain", 0.0f}});
+                Check(run(hs).c[0] <= 3, "GPU HSV Adjust: no gain, black");
+                fx::Graph tn;
+                tn.output = tn.Add("Tint", {tn.Add("Viewport")}, {{"R", 0.0f}, {"G", 1.0f}, {"B", 0.0f}});
+                const Px tinted = run(tn);
+                Check(tinted.c[0] <= 3 && tinted.c[1] > 5 && tinted.c[2] <= 3, "GPU Tint: the luminance in green");
+                fx::Graph ov;
+                {
+                    const int v = ov.Add("Viewport");
+                    ov.output = ov.Add("Over", {v, v}, {{"FGType", 0.0f}, {"R", 0.0f}, {"G", 0.0f}, {"B", 1.0f}, {"Opacity", 1.0f}});
+                }
+                const Px blue = run(ov);
+                Check(blue.c[2] > 40 && blue.c[0] <= 3 && blue.c[1] <= 3, "GPU Over: a constant colour over the picture");
+                fx::Graph ch;      // two fused nodes and a second input: tint of the viewport over an inverted viewport
+                {
+                    const int v = ch.Add("Viewport");
+                    const int i = ch.Add("Invert", {v});
+                    const int e = ch.Add("Exposure", {v}, {{"stops", 0.0f}});
+                    ch.output = ch.Add("Over", {i, e}, {{"Opacity", 1.0f}});
+                }
+                const Px two = run(ch);
+                f.post.fxGraph = nullptr;
+                const Px plain = [&]() { reset(); draw(walls); return at(-0.5f, 0.0f); }();
+                Check(abs(int(two.c[0]) - int(plain.c[0])) <= 3 && abs(int(two.c[1]) - int(plain.c[1])) <= 3, "GPU Over of two branches of the same picture (opaque foreground) gives the picture");
+                f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+            }
         }
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);

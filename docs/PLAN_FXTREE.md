@@ -229,3 +229,24 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
   check in a Softimage where the viewport already draws (open the post effects page, FX Tree tab, switch it on).
 - Not done: matte ("Obey Matte") ports are read but not applied; operators' parameter animation is read as the value at the current frame
   only when the tree is read again (a frame change does not mark the tree dirty yet).
+
+## 11. Step 3 done (2026-12-04): fused colour operators, with a model instead of a reference
+
+- **No glslang.** The fallback of section 4 was taken: one interpreter shader (`shaders/fx_pixel.frag`) runs a *program* that the host writes
+  per run into a storage buffer (`t.fxProgram`, binding 9 of the scene set, 4096 vec4s, filled during recording and reused each frame).
+  A run is up to 4 pictures in and 11 nodes (16 registers); each node is a step (kind, destination, sources) and its settings.
+  Slider drags only rewrite the buffer; nothing is compiled. `PlanLimits` for the viewport are `kFxLimits` in `interop.cpp`.
+- `fx::GpuProgramStep(node, out, capacity)` (in `fx_graph.cpp`) is the one place that turns a node into program vec4s, so the C++ reference
+  (`EvalPixel`) and the shader read the same numbers. A run that wants several outputs is drawn once per output.
+- New operators (Softimage's parameter names, real defaults read from 2015 SP2 with `AddFxOp`): `Tint` (mode 0), `HSVAdjust`,
+  `ColorCorrect` (251 parameters: four sets Master/Shadow/Midtone/Highlight, each with a channel mix, hue shift, saturation, gain,
+  offset, per-channel and luminance gamma/gain/offset/contrast and levels; sets at their defaults cost nothing), `Over` revised
+  (coverage is the alpha, with the +2 "plain colour" marker decoded; `FGType` 0 = constant colour; the background's alpha stays).
+  `OpDef::supported` lets an operator refuse settings it cannot show (Tint in modes other than 0 passes through and is reported).
+- **What is a model, not a copy:** the order of operations inside a Color Correct set, the tonal weights of the three ranges (smoothstep
+  of the luminance, since the region curves are not read), what `TintMode` 0 does, the order gain / offset / gamma in HSV Adjust.
+  There is still no way to get one rendered frame out of the real FX Tree (`RenderFxOp` unsolved) to compare with, so these are the
+  likeliest to differ from Softimage when compared side by side. FCurve parameters (curves, regions) are not read; "Obey Matte" is not applied.
+- Checked: `fx_test` (identity, saturation, channel swap, hue shift, packing sizes, HSV, Tint, Over) and `interop_test.exe` on the GPU
+  (Color Correct without saturation equals Grayscale, channel mix, HSV, Tint, Over, two fused branches). A real tree read by
+  `XsiVkFxTree` in xsibatch: three connected operators come out as one fused run. Still not seen in a Softimage viewport.

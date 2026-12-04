@@ -37,6 +37,7 @@ struct OpDef {
     Kind kind;
     int inputs;
     void (*eval)(const float* const* in, const Node& node, float* out);
+    bool (*supported)(const Node& node);     // null: always; false: this node's settings are not shown (it passes its first input through)
 };
 const OpDef* FindOp(const std::string& type);
 
@@ -56,6 +57,11 @@ struct Plan {
     std::vector<std::string> notes;              // smaller things (an unused matte)
     std::string error;                           // set when the graph cannot run (a loop, a bad index)
 };
+
+// The program the viewport's GPU interpreter (shaders/fx_pixel.frag) runs for one node: a stream of vec4s, the first of which is
+// (kind, destination register, input register A, input register B) and is left for the caller to fill, the rest the settings.
+// Returns the number of vec4s written (the head included), 0 when there is no GPU form of this operator or it does not fit.
+int GpuProgramStep(const Node& node, float* out, int capacity);
 
 struct PlanLimits { int maxRunInputs = 8; int maxRunNodes = 64; };
 Plan Compile(const Graph& graph, const PlanLimits& limits = PlanLimits());

@@ -130,6 +130,7 @@ struct Target {
     unsigned long long lastUse = 0;
     Buffer lightBuffer;
     VkDescriptorSet lightSet{};
+    Buffer fxProgram;               // the FX graph's programs for this frame (binding 9 of lightSet), made with the first FX run
 };
 
 struct Mesh { Buffer vertices, indices; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
@@ -405,14 +406,15 @@ bool InitVulkan(std::string& err) {
     sceneSlots[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[7] = {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    sl.bindingCount = 9; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections
+    sceneSlots[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    sl.bindingCount = 10; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.lightLayout));
     for (uint32_t i = 0; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sl.bindingCount = kPostSlots;   // depth, raw occlusion, lit, reflect, normals, host depth; six of the see-through surfaces
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.postLayout));
     std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 2400 + 16 * kRayTextures}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
-    poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32});
+    poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64});
     if (S.rays) poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16});
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 256; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
@@ -588,6 +590,7 @@ void DestroyTarget(Target& t) {
     for (Shared& s : t.img) { if (s.view) vkDestroyImageView(S.device, s.view, nullptr); if (s.image) vkDestroyImage(S.device, s.image, nullptr); if (s.memory) vkFreeMemory(S.device, s.memory, nullptr); }
     if (t.lightSet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.lightSet);
     DestroyBuffer(t.lightBuffer);
+    DestroyBuffer(t.fxProgram);
     if (t.cmd) vkFreeCommandBuffers(S.device, S.pool, 1, &t.cmd);
     if (t.fence) vkDestroyFence(S.device, t.fence, nullptr);
     if (t.vkDone) vkDestroySemaphore(S.device, t.vkDone, nullptr);
@@ -1438,6 +1441,9 @@ void FxPass(Target& t, VkRenderPass render, VkFramebuffer fb, uint32_t pw, uint3
     vkCmdEndRenderPass(t.cmd);
 }
 
+// what one pass can hold (fx_pixel.frag keeps 16 registers: the inputs, one per node, one for black)
+const fx::PlanLimits kFxLimits{4, 11};
+
 struct FxImage { Shared img; VkFramebuffer fb{}; VkDescriptorSet set{}; uint32_t w = 0, h = 0; bool own = true; };
 
 // The Backend of the evaluator: images are RGBA16F, an operation is a pass over the full picture. Step 1 knows one program,
@@ -1491,29 +1497,69 @@ struct FxState : fx::Backend {
         BeginPass(t->cmd, S.scatterPass, images[i].fb, images[i].w, images[i].h, &clear, 1);
         vkCmdEndRenderPass(t->cmd);
     }
+    // The program of a run (fx_graph.cpp GpuProgramStep, shaders/fx_pixel.frag): registers 0.. are the inputs, then one per node.
+    std::vector<VkDescriptorSet> runSets;      // for runs with several inputs, reused frame after frame
+    size_t runCursor = 0;
+    uint32_t programAt = 0;                    // vec4s of the buffer used so far this frame
+    static constexpr uint32_t kProgramVec4 = 4096;
+
     void Run(const fx::Graph& g, const fx::Operation& op, const std::vector<int>& in, const std::vector<int>& out) override {
-        if (failed || out.empty() || out[0] <= 0 || in.empty()) return;
-        FxValues v{};
-        v.p[0][0] = float(w); v.p[0][1] = float(h);
-        bool known = op.outputs.size() == 1 && op.inputs.size() == 1 && op.nodes.size() <= 5;
-        for (size_t k = 0; known && k < op.nodes.size(); ++k) {
-            const fx::Node& n = g.nodes[op.nodes[k]];
-            known = (k == 0 ? op.nodeInputs[k][0] == op.inputs[0] : op.nodeInputs[k][0] == op.nodes[k - 1]);
-            if (n.type == "Exposure") { v.p[1 + k][0] = 1; v.p[1 + k][1] = n.Get("stops", 0.0f); }
-            else if (n.type == "Gamma") { v.p[1 + k][0] = 2; v.p[1 + k][1] = n.Get("gamma", 1.0f); }
-            else if (n.type == "ClipOutOp") { /* the tree's output: nothing to do */ }
-            else if (n.type == "Invert") { v.p[1 + k][0] = 3; v.p[1 + k][1] = n.Get("InvertRGB", 1.0f); }
-            else if (n.type == "Grayscale") { v.p[1 + k][0] = 4; v.p[1 + k][1] = n.Get("RWeight", 0.3f); v.p[1 + k][2] = n.Get("GWeight", 0.59f); v.p[1 + k][3] = n.Get("BWeight", 0.11f); }
-            else known = false;
+        if (failed || out.empty() || out[0] <= 0 || in.empty() || !t->fxProgram.mapped) return;
+        std::vector<float> program(4, 0.0f);       // the first vec4: steps, inputs
+        const int nIn = int(op.inputs.size()), count = int(op.nodes.size());
+        bool known = nIn <= 6 && nIn + count <= 15;
+        auto reg = [&](int node) {
+            if (node >= 0) for (int k = 0; k < count; ++k) if (op.nodes[k] == node) return nIn + k;
+            for (int i = 0; i < nIn; ++i) if (op.inputs[i] == node) return i;
+            return 0;
+        };
+        int steps = 0;
+        for (int k = 0; known && k < count; ++k) {
+            float step[4 * 60] = {};
+            const int vec4s = fx::GpuProgramStep(g.nodes[op.nodes[k]], step, 60);
+            if (vec4s <= 0) { known = false; break; }
+            const std::vector<int>& ports = op.nodeInputs[k];
+            step[1] = float(nIn + k);
+            step[2] = float(ports.size() > 0 ? reg(ports[0]) : 0);
+            step[3] = float(ports.size() > 1 ? reg(ports[1]) : 0);
+            program.insert(program.end(), step, step + 4 * vec4s);
+            ++steps;
         }
-        if (!known) { note = "an FX operation the viewport cannot run yet was left out"; std::memset(&v.p[1], 0, sizeof v.p - sizeof v.p[0]); }
-        FxPass(*t, S.scatterPass, images[out[0]].fb, uint32_t(w), uint32_t(h), S.fxPixelPipeline, images[in[0]].set, v);
+        if (!known) {      // not an operation the viewport can run: the first input stands in
+            note = "an FX operation the viewport cannot run yet was left out";
+            program.assign(4, 0.0f);
+            steps = 0;
+        }
+        program[0] = float(steps); program[1] = float(nIn);
+        const uint32_t vec4s = uint32_t(program.size() / 4);
+        if (programAt + vec4s > kProgramVec4) { note = "FX programs too large for one frame"; return; }
+        std::memcpy(static_cast<float*>(t->fxProgram.mapped) + 4 * programAt, program.data(), program.size() * sizeof(float));
+        VkDescriptorSet inputs = images[in[0]].set;
+        if (in.size() > 1) {
+            if (runCursor >= runSets.size()) {
+                VkDescriptorSet set{};
+                if (!AllocSet(set, images[in[0]].img.view)) { failed = true; note = "no descriptor set for an FX run"; return; }
+                runSets.push_back(set);
+            }
+            inputs = runSets[runCursor++];
+            for (size_t i = 0; i < in.size() && i < kFxInputs; ++i) SetInput(inputs, uint32_t(i), S.linearClamp, images[in[i]].img.view);
+        }
+        for (size_t o = 0; o < out.size(); ++o) {
+            if (out[o] <= 0) continue;
+            FxValues v{};
+            v.p[0][0] = float(w); v.p[0][1] = float(h); v.p[0][2] = float(programAt);
+            v.p[0][3] = float(known ? reg(op.outputs[o]) : 0);
+            FxPass(*t, S.scatterPass, images[out[o]].fb, uint32_t(w), uint32_t(h), S.fxPixelPipeline, inputs, v);
+        }
+        programAt += vec4s;
     }
     void Shutdown() {
         if (evaluator) evaluator->Trim();
         evaluator.reset();
         for (FxImage& im : images) Free(im);
         images.clear();
+        for (VkDescriptorSet set : runSets) vkFreeDescriptorSets(S.device, S.descriptors, 1, &set);
+        runSets.clear();
     }
 };
 
@@ -1538,11 +1584,21 @@ VkImageView FxRun(Target& t, const PostEffects& p) {
         n.evaluator.reset(new fx::Evaluator(n));
     }
     FxState& s = *t.fx;
+    if (!t.fxProgram.mapped) {
+        std::vector<float> zero(4 * FxState::kProgramVec4, 0.0f);
+        std::string e;
+        if (!Fill(t.fxProgram, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zero.data(), zero.size() * sizeof(float), e)) return t.hdr.view;
+        const VkDescriptorBufferInfo info{t.fxProgram.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = t.lightSet; write.dstBinding = 9; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &info;
+        vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
+    }
+    s.runCursor = 0; s.programAt = 0;
     if (p.fxGraph) {       // the caller's graph (the FX Tree): compiled again when its version moves
         if (s.fromGraph != p.fxGraph || s.version != p.fxVersion) {
             s.fromGraph = p.fxGraph; s.version = p.fxVersion; s.stops = s.gamma = 1e9f;
             s.graph = *p.fxGraph;
-            s.plan = fx::Compile(s.graph);
+            s.plan = fx::Compile(s.graph, kFxLimits);
         }
     } else {
         const float stops = p.fxExposure, gamma = p.fxGamma > 0 ? p.fxGamma : 1.0f;
@@ -1552,7 +1608,7 @@ VkImageView FxRun(Target& t, const PostEffects& p) {
             const int vp = s.graph.Add("Viewport");
             const int e = s.graph.Add("Exposure", {vp}, {{"stops", stops}});
             s.graph.output = s.graph.Add("Gamma", {e}, {{"gamma", gamma}});
-            s.plan = fx::Compile(s.graph);
+            s.plan = fx::Compile(s.graph, kFxLimits);
         }
     }
     std::map<int, int> sources;

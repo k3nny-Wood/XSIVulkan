@@ -303,6 +303,68 @@ int main() {
         Check(r2.image >= 0 && Near(be2.images[r2.image], be2.images[s2].px, 1e-6f), "an unprocessed viewport through the output operator is unchanged");
         ev2.Release(r2);
     }
+    {   // step 3: the colour operators
+        auto one = [&](fx::Graph& g, const float rgba[4], float* out) {      // one pixel through the whole graph
+            fx::Plan plan = fx::Compile(g);
+            const fx::Operation& op = plan.operations[0];
+            const float* in[1] = {rgba};
+            float* outs[1] = {out};
+            fx::EvalPixel(g, op, in, outs);
+        };
+        const float px[4] = {0.8f, 0.4f, 0.1f, 1.0f};
+        float o[4];
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("ColorCorrect", {v});
+            one(g, px, o);
+            Check(o[0] == px[0] && o[1] == px[1] && o[2] == px[2] && o[3] == 1.0f, "Color Correct with its defaults changes nothing");
+            float prog[4 * 80];
+            Check(fx::GpuProgramStep(g.nodes[g.output], prog, 80) == 2, "Color Correct at its defaults is a head and the set mask");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("ColorCorrect", {v}, {{"MasterSatLevel", 0.0f}});
+            one(g, px, o);
+            const float l = 0.8f * 0.3f + 0.4f * 0.59f + 0.1f * 0.11f;
+            Check(std::fabs(o[0] - l) < 1e-5f && std::fabs(o[1] - l) < 1e-5f && std::fabs(o[2] - l) < 1e-5f, "Color Correct: no saturation gives the luminance");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("ColorCorrect", {v}, {{"MasterRtoR", 0.0f}, {"MasterGtoR", 1.0f}, {"MasterGtoG", 0.0f}, {"MasterRtoG", 1.0f}});
+            one(g, px, o);
+            Check(std::fabs(o[0] - 0.4f) < 1e-5f && std::fabs(o[1] - 0.8f) < 1e-5f && std::fabs(o[2] - 0.1f) < 1e-5f, "Color Correct: the channel mix can swap red and green");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("ColorCorrect", {v}, {{"MasterHueShift", 120.0f}});
+            one(g, px, o);
+            Check(std::fabs(o[0] - 0.1f) < 1e-4f && std::fabs(o[1] - 0.8f) < 1e-4f && std::fabs(o[2] - 0.4f) < 1e-4f, "Color Correct: a hue shift of 120 degrees turns the channels around");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("ColorCorrect", {v}, {{"MasterGain", 1.0f}, {"ShadowOffset", 0.1f}});
+            float prog[4 * 80];
+            Check(fx::GpuProgramStep(g.nodes[g.output], prog, 80) == 2 + 24 && prog[4] == 3.0f, "Color Correct: two sets are 24 vec4s and the mask names them");
+            Check(fx::GpuProgramStep(g.nodes[g.output], prog, 20) == 0, "Color Correct: too big for the room it has gives nothing");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("HSVAdjust", {v}, {{"RGain", 2.0f}, {"GOffset", 0.1f}, {"BGamma", 2.0f}});
+            one(g, px, o);
+            Check(std::fabs(o[0] - 1.6f) < 1e-5f && std::fabs(o[1] - 0.5f) < 1e-5f && std::fabs(o[2] - std::sqrt(0.1f)) < 1e-5f, "HSV Adjust: gain, offset and gamma per channel");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("Tint", {v}, {{"R", 0.0f}, {"G", 1.0f}, {"B", 0.0f}, {"MixLevel", 1.0f}});
+            one(g, px, o);
+            const float l = 0.8f * 0.3f + 0.4f * 0.59f + 0.1f * 0.11f;
+            Check(o[0] == 0.0f && std::fabs(o[1] - l) < 1e-5f && o[2] == 0.0f, "Tint: the luminance in the tint colour");
+            g.nodes[g.output].params["TintMode"] = 1.0f;
+            fx::Plan plan = fx::Compile(g);
+            Check(plan.skipped.size() == 1 && plan.skipped[0] == "Tint" && plan.operations.empty(), "Tint in another mode is passed over and reported");
+        }
+        {
+            fx::Graph g; const int v = g.Add("Viewport"); const int w2 = g.Add("Viewport"); g.output = g.Add("Over", {v, w2}, {{"FGType", 0.0f}, {"R", 1.0f}, {"G", 0.0f}, {"B", 0.0f}, {"Opacity", 0.5f}});
+            fx::Plan plan = fx::Compile(g);
+            const float* in[2] = {px, px};
+            float* outs[1] = {o};
+            fx::EvalPixel(g, plan.operations[0], in, outs);
+            Check(std::fabs(o[0] - 0.9f) < 1e-5f && std::fabs(o[1] - 0.2f) < 1e-5f, "Over with a constant colour as the foreground");
+        }
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

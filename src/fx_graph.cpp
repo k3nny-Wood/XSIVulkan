@@ -4,6 +4,7 @@
 #include <cmath>
 #include <functional>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 namespace fx {
@@ -43,30 +44,179 @@ static void EvalGrayscale(const float* const* in, const Node& n, float* out) {
     out[3] = in[0][3];
 }
 
-// Background, Foreground: the foreground over the background, scaled by Opacity.
+// Background, Foreground: the foreground over the background, scaled by Opacity. The picture's alpha is its coverage (the viewport
+// adds 2 to it for colours that are shown as they are, see fx_half.frag); FGType 0 takes the constant colour R, G, B, fully covering,
+// instead of the foreground picture. The alpha of the background stays (the effects after the tree read it as coverage).
+static float Cover(float a) { return a > 1.5f ? a - 2.0f : a; }
 static void EvalOver(const float* const* in, const Node& n, float* out) {
-    const float k = n.Get("Opacity", 1.0f), a = in[1][3] * k;
-    for (int c = 0; c < 3; ++c) out[c] = in[1][c] * a + in[0][c] * (1.0f - a);
-    out[3] = a + in[0][3] * (1.0f - a);
+    const float k = n.Get("Opacity", 1.0f);
+    const bool image = n.Get("FGType", 1.0f) != 0.0f;
+    const float fg[3] = {image ? in[1][0] : n.Get("R", 0.0f), image ? in[1][1] : n.Get("G", 0.0f), image ? in[1][2] : n.Get("B", 0.0f)};
+    const float a = k * (image ? Cover(in[1][3]) : 1.0f);
+    for (int c = 0; c < 3; ++c) out[c] = fg[c] * a + in[0][c] * (1.0f - a);
+    out[3] = in[0][3];
+}
+
+// The settings of the colour operators below follow Softimage's parameter names; the arithmetic is a model of what they do (the
+// FX Tree cannot be asked for a single frame, so there is no reference to compare with): see docs/PLAN_FXTREE.md section 11.
+static const float kLuma[3] = {0.3f, 0.59f, 0.11f};
+static float Luma(const float* c) { return c[0] * kLuma[0] + c[1] * kLuma[1] + c[2] * kLuma[2]; }
+
+// Tint, mode 0: the picture's luminance in the tint colour, mixed with the picture by MixLevel.
+static void EvalTint(const float* const* in, const Node& n, float* out) {
+    const float tint[3] = {n.Get("R", 1.0f), n.Get("G", 0.0f), n.Get("B", 0.0f)}, mix = n.Get("MixLevel", 1.0f), l = Luma(in[0]);
+    for (int c = 0; c < 3; ++c) out[c] = in[0][c] + (l * tint[c] - in[0][c]) * mix;
+    out[3] = in[0][3];
+}
+static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
+
+// HSV Adjust's three-channel part: per channel c * gain + offset, then the gamma. (Its curves are not read.)
+static void EvalHsvAdjust(const float* const* in, const Node& n, float* out) {
+    static const char* const gam[3] = {"RGamma", "GGamma", "BGamma"}, *const gai[3] = {"RGain", "GGain", "BGain"}, *const off[3] = {"ROffset", "GOffset", "BOffset"};
+    for (int c = 0; c < 3; ++c) {
+        const float v = in[0][c] * n.Get(gai[c], 1.0f) + n.Get(off[c], 0.0f);
+        out[c] = std::pow((std::max)(v, 0.0f), 1.0f / (std::max)(n.Get(gam[c], 1.0f), 1e-4f));
+    }
+    out[3] = in[0][3];
+}
+
+// ---- Color Correct --------------------------------------------------------------------------------------------------------------
+// Four sets of settings: Master, and Shadow / Midtone / Highlight which weigh in by the pixel's luminance. Each set packs into 12 vec4s
+// (48 floats, below) that the GPU reads as they are. One set does, in order: the 3x3 channel mix, the hue shift (degrees) and the
+// saturation, Gain (c * (1 + Gain)) and Offset (+), then per channel gamma / gain / offset / contrast, the same for L on all three
+// channels, and last the levels (min in, max in, min out, max out) of each channel and of L. (Their curves are not read.)
+static const char* const kCcSuffix[48] = {
+    "RtoR", "RtoG", "RtoB", "HueShift", "GtoR", "GtoG", "GtoB", "SatLevel", "BtoR", "BtoG", "BtoB", "Offset",
+    "Gain", "LGamma", "LGain", "LOffset", "LContrast", "RGamma", "GGamma", "BGamma", "RGain", "GGain", "BGain", nullptr,
+    "ROffset", "GOffset", "BOffset", nullptr, "RContrast", "GContrast", "BContrast", nullptr,
+    "RMinInput", "RMaxInput", "RMinOutput", "RMaxOutput", "GMinInput", "GMaxInput", "GMinOutput", "GMaxOutput",
+    "BMinInput", "BMaxInput", "BMinOutput", "BMaxOutput", "LMinInput", "LMaxInput", "LMinOutput", "LMaxOutput"};
+static const float kCcDefault[48] = {
+    1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0,
+    0, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+static const char* const kCcSets[4] = {"Master", "Shadow", "Midtone", "Highlight"};
+
+// Packs the set into out[48]; false when every setting is at its default (the set does nothing).
+static bool PackCcSet(const Node& n, int set, float* out) {
+    bool changed = false;
+    for (int i = 0; i < 48; ++i) {
+        out[i] = kCcDefault[i];
+        if (!kCcSuffix[i]) continue;
+        out[i] = n.Get((std::string(kCcSets[set]) + kCcSuffix[i]).c_str(), kCcDefault[i]);
+        if (out[i] != kCcDefault[i]) changed = true;
+    }
+    return changed;
+}
+
+static float Smooth(float a, float b, float x) {
+    const float t = (std::min)((std::max)((x - a) / (b - a), 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+// One set on one colour (the model above; the GLSL in shaders/fx_pixel.frag is the same arithmetic).
+static void ApplyCcSet(const float* s, const float* in, float* out) {
+    float c[3] = {in[0] * s[0] + in[1] * s[4] + in[2] * s[8], in[0] * s[1] + in[1] * s[5] + in[2] * s[9], in[0] * s[2] + in[1] * s[6] + in[2] * s[10]};
+    const float angle = s[3] * 3.14159265f / 180.0f, ca = std::cos(angle), sa = std::sin(angle), k = (1.0f - ca) / 3.0f, r3 = 0.57735027f * sa;
+    const float h[3] = {c[0] * (ca + k) + c[1] * (k - r3) + c[2] * (k + r3), c[0] * (k + r3) + c[1] * (ca + k) + c[2] * (k - r3), c[0] * (k - r3) + c[1] * (k + r3) + c[2] * (ca + k)};
+    const float l = Luma(h);
+    for (int i = 0; i < 3; ++i) {
+        float v = l + (h[i] - l) * s[7];
+        v = v * (1.0f + s[12]) + s[11];
+        v = std::pow((std::max)(v * s[20 + i] + s[24 + i], 0.0f), 1.0f / (std::max)(s[17 + i], 1e-4f));
+        v = (v - 0.5f) * (1.0f + s[28 + i]) + 0.5f;
+        v = std::pow((std::max)(v * s[14] + s[15], 0.0f), 1.0f / (std::max)(s[13], 1e-4f));
+        v = (v - 0.5f) * (1.0f + s[16]) + 0.5f;
+        const float* lv = s + 32 + 4 * i;
+        v = lv[2] + (v - lv[0]) / (std::max)(lv[1] - lv[0], 1e-6f) * (lv[3] - lv[2]);
+        const float* ll = s + 44;
+        v = ll[2] + (v - ll[0]) / (std::max)(ll[1] - ll[0], 1e-6f) * (ll[3] - ll[2]);
+        out[i] = v;
+    }
+}
+
+static void EvalColorCorrect(const float* const* in, const Node& n, float* out) {
+    float set[4][48];
+    bool on[4];
+    for (int i = 0; i < 4; ++i) on[i] = PackCcSet(n, i, set[i]);
+    const float l = Luma(in[0]), ws = 1.0f - Smooth(0.0f, 0.5f, l), wh = Smooth(0.5f, 1.0f, l), w[3] = {ws, (std::max)(1.0f - ws - wh, 0.0f), wh};
+    float acc[3] = {in[0][0], in[0][1], in[0][2]};
+    for (int i = 1; i < 4; ++i) {
+        if (!on[i]) continue;
+        float t[3];
+        ApplyCcSet(set[i], in[0], t);
+        for (int c = 0; c < 3; ++c) acc[c] += w[i - 1] * (t[c] - in[0][c]);
+    }
+    if (on[0]) ApplyCcSet(set[0], acc, out);
+    else for (int c = 0; c < 3; ++c) out[c] = acc[c];
+    out[3] = in[0][3];
 }
 
 // The FX Tree's own output operator: the picture goes through.
 static void EvalCopy(const float* const* in, const Node&, float* out) { for (int c = 0; c < 4; ++c) out[c] = in[0][c]; }
 
 static const OpDef kOps[] = {
-    {"ClipOutOp", Kind::Pixel, 1, EvalCopy},
-    {"Viewport", Kind::Source, 0, nullptr},
-    {"Exposure", Kind::Pixel, 1, EvalExposure},     // not a Softimage type: a plain exposure in stops (parameter "stops")
-    {"Gamma", Kind::Pixel, 1, EvalGamma},           // likewise ("gamma")
-    {"Invert", Kind::Pixel, 1, EvalInvert},
-    {"Grayscale", Kind::Pixel, 1, EvalGrayscale},
-    {"Over", Kind::Pixel, 2, EvalOver},
-    {"GaussianBlur", Kind::Neighbourhood, 1, nullptr},
+    {"ClipOutOp", Kind::Pixel, 1, EvalCopy, nullptr},
+    {"Viewport", Kind::Source, 0, nullptr, nullptr},
+    {"Exposure", Kind::Pixel, 1, EvalExposure, nullptr},     // not a Softimage type: a plain exposure in stops (parameter "stops")
+    {"Gamma", Kind::Pixel, 1, EvalGamma, nullptr},           // likewise ("gamma")
+    {"Invert", Kind::Pixel, 1, EvalInvert, nullptr},
+    {"Grayscale", Kind::Pixel, 1, EvalGrayscale, nullptr},
+    {"Over", Kind::Pixel, 2, EvalOver, nullptr},
+    {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
+    {"HSVAdjust", Kind::Pixel, 1, EvalHsvAdjust, nullptr},
+    {"ColorCorrect", Kind::Pixel, 1, EvalColorCorrect, nullptr},
+    {"GaussianBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
 };
 
 const OpDef* FindOp(const std::string& type) {
     for (const OpDef& d : kOps) if (type == d.type) return &d;
     return nullptr;
+}
+
+// The GPU form (shaders/fx_pixel.frag): kinds 0 copy, 1 exposure, 2 gamma, 3 invert, 4 grayscale, 5 over, 6 tint, 7 HSV adjust,
+// 8 Color Correct (a vec4 of which sets follow as bits: 1 master, 2 shadow, 4 midtone, 8 highlight; then 12 vec4s for each).
+int GpuProgramStep(const Node& n, float* out, int cap) {
+    auto v4 = [&](int i, float a, float b, float c, float d) { out[4 * i] = a; out[4 * i + 1] = b; out[4 * i + 2] = c; out[4 * i + 3] = d; };
+    if (cap < 1) return 0;
+    v4(0, 0, 0, 0, 0);
+    int count = 1;
+    auto need = [&](int extra) { count = 1 + extra; return cap >= count; };
+    const std::string& t = n.type;
+    if (t == "ClipOutOp") return 1;
+    if (t == "Exposure") { if (!need(1)) return 0; out[0] = 1; v4(1, n.Get("stops", 0.0f), 0, 0, 0); return count; }
+    if (t == "Gamma") { if (!need(1)) return 0; out[0] = 2; v4(1, n.Get("gamma", 1.0f), 0, 0, 0); return count; }
+    if (t == "Invert") { if (!need(1)) return 0; out[0] = 3; v4(1, n.Get("InvertRGB", 1.0f), 0, 0, 0); return count; }
+    if (t == "Grayscale") { if (!need(1)) return 0; out[0] = 4; v4(1, n.Get("RWeight", 0.3f), n.Get("GWeight", 0.59f), n.Get("BWeight", 0.11f), 0); return count; }
+    if (t == "Over") {
+        if (!need(2)) return 0;
+        out[0] = 5;
+        v4(1, n.Get("Opacity", 1.0f), n.Get("FGType", 1.0f) != 0.0f ? 1.0f : 0.0f, 0, 0);
+        v4(2, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), 0);
+        return count;
+    }
+    if (t == "Tint") { if (!need(1)) return 0; out[0] = 6; v4(1, n.Get("R", 1.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("MixLevel", 1.0f)); return count; }
+    if (t == "HSVAdjust") {
+        if (!need(3)) return 0;
+        out[0] = 7;
+        v4(1, n.Get("RGamma", 1.0f), n.Get("GGamma", 1.0f), n.Get("BGamma", 1.0f), 0);
+        v4(2, n.Get("RGain", 1.0f), n.Get("GGain", 1.0f), n.Get("BGain", 1.0f), 0);
+        v4(3, n.Get("ROffset", 0.0f), n.Get("GOffset", 0.0f), n.Get("BOffset", 0.0f), 0);
+        return count;
+    }
+    if (t == "ColorCorrect") {
+        float sets[4][48];
+        int mask = 0, used = 0;
+        for (int i = 0; i < 4; ++i) if (PackCcSet(n, i, sets[i])) { mask |= 1 << i; ++used; }
+        if (!need(1 + 12 * used)) return 0;
+        out[0] = 8;
+        v4(1, float(mask), 0, 0, 0);
+        int at = 2;
+        for (int i = 0; i < 4; ++i) if (mask & (1 << i)) { std::memcpy(out + 4 * at, sets[i], sizeof sets[i]); at += 12; }
+        return count;
+    }
+    return 0;
 }
 
 // ---- compiling ------------------------------------------------------------------------------------------------------------------
@@ -85,8 +235,9 @@ Plan Compile(const Graph& g, const PlanLimits& limits) {
             if (id >= n) { p.error = "a link points at a node that does not exist"; return false; }
             const Node& nd = g.nodes[id];
             const OpDef* d = FindOp(nd.type);
-            if (nd.active && d) break;
-            if (nd.active && !d && reported.insert(id).second) p.skipped.push_back(nd.type);
+            const bool known = d && (!d->supported || d->supported(nd));
+            if (nd.active && known) break;
+            if (nd.active && !known && reported.insert(id).second) p.skipped.push_back(nd.type);
             id = nd.inputs.empty() ? -1 : nd.inputs[0];
             if (++steps > n) { p.error = "the graph has a loop"; return false; }
         }

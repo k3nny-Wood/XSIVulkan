@@ -213,8 +213,10 @@ correction come after, unless *Tone map and color correction after the tree* is 
 
 - An input operator (an image clip) whose name contains **viewport** stands for the viewport's picture. The tree's output operator
   (`ClipOutOp`) is what is shown; with none, the last operator nothing else uses.
-- Running now: `Invert` and `Grayscale` (chains of them), and the output operator. Every other operator is passed over (its first input
-  goes through) and the add-on logs which ones. More come as the plan in `docs/PLAN_FXTREE.md` advances.
+- Running now (on the GPU, runs of them in one pass): `Invert`, `Grayscale`, `Over`, `Tint` (mode 0), `HSVAdjust` (gamma, gain, offset per
+  channel), `ColorCorrect` (master and the shadow / midtone / highlight sets), and the output operator. The maths of the last four is a
+  model of Softimage's, not a copy (see section 11 of `docs/PLAN_FXTREE.md`); their curves and the "Obey Matte" inputs are not read.
+  Every other operator is passed over (its first input goes through) and the add-on logs which ones. Blurs and the like come next.
 - The tree is read again when it changes (parameter edits, connections, operators added or removed).
 - **Application.XsiVkFxTree(Tree, Output)** returns how a tree reads: the operators, what is connected to what, what the viewport can run.
 
