@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <set>
 #include <sstream>
+#include <cstdio>
 
 using namespace XSI;
 
@@ -174,6 +175,16 @@ std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output)
     if (!Run(L"VkFxRead", tree, text)) return "the script that reads the tree failed";
     const std::string t = Narrow(text.GetAsText());
     if (t.empty()) return "no FX tree named " + Narrow(CString(tree.c_str()));
+    if (output == L"?dump") {      // every numeric parameter of every operator, appended to a file: to find what the FX viewer's V button changes
+        char path[MAX_PATH] = {};
+        GetTempPathA(MAX_PATH, path);
+        const std::string file = std::string(path) + "xsivk_fxdump.txt";
+        FILE* f = fopen(file.c_str(), "ab");
+        if (!f) return "cannot write " + file;
+        fprintf(f, "=== %lu\n%s\n", (unsigned long)GetTickCount(), t.c_str());
+        fclose(f);
+        return "appended the tree to " + file;
+    }
     fx::Graph graph;
     std::string error;
     if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error)) return error;

@@ -365,6 +365,16 @@ int main() {
             Check(std::fabs(o[0] - 0.9f) < 1e-5f && std::fabs(o[1] - 0.2f) < 1e-5f, "Over with a constant colour as the foreground");
         }
     }
+    {   // a new operator that is not connected yet does not take over as the output
+        const std::string text =
+            "N\t0\tClipInOp\tVulkanViewport\t\tActive=1;\n"
+            "N\t1\tInvert\tInvert\t0,-1\tActive=1;\n"
+            "N\t2\tGrayscale\tGrayscale\t1\tActive=1;\n"
+            "N\t3\tTint\tTint\t-1,-1\tActive=1;\n";
+        fx::Graph g;
+        std::string err;
+        Check(fx::ParseTreeText(text, "", g, err) && g.output == 2, "an unconnected new operator is not the output: the end of the chain from the viewport is");
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

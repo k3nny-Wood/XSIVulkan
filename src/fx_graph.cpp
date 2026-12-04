@@ -526,11 +526,33 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         for (size_t i = 0; i < names.size(); ++i) if (names[i] == output) out = int(i);
         if (out < 0) { error = "no operator named " + output + " in the tree"; return false; }
     } else {
-        for (size_t i = 0; i < graph.nodes.size() && out < 0; ++i) if (graph.nodes[i].type == "ClipOutOp") out = int(i);   // the tree's own output
-        if (out < 0) {
-            std::vector<char> used(graph.nodes.size(), 0);
-            for (const fx::Node& n : graph.nodes) for (int u : n.inputs) if (u >= 0 && u < int(used.size())) used[u] = 1;
-            for (size_t i = 0; i < used.size(); ++i) if (!used[i]) out = int(i);
+        // how many operators lie between a node and the viewport picture (-1: it is not connected to it); loops count as not connected
+        const int n = int(graph.nodes.size());
+        std::vector<int> depth(n, -2);
+        std::function<int(int)> dist = [&](int i) -> int {
+            if (i < 0 || i >= n) return -1;
+            if (depth[i] == -3) return -1;
+            if (depth[i] != -2) return depth[i];
+            depth[i] = -3;
+            int best = -1;
+            if (graph.nodes[i].type == "Viewport") best = 0;
+            else for (int u : graph.nodes[i].inputs) { const int d = dist(u); if (d >= 0) best = (std::max)(best, d + 1); }
+            return depth[i] = best;
+        };
+        std::vector<char> used(n, 0);
+        for (const fx::Node& nd : graph.nodes) for (int u : nd.inputs) if (u >= 0 && u < n) used[u] = 1;
+        int bestDepth = 0;
+        for (int i = 0; i < n; ++i) {       // the end of the longest chain that starts at the viewport; on a tie the tree's own output operator, else the later one
+            if (used[i]) continue;
+            const int d = dist(i);
+            if (d <= 0) continue;
+            const bool tie = d == bestDepth && out >= 0;
+            if (d > bestDepth || (tie && !(graph.nodes[out].type == "ClipOutOp" && graph.nodes[i].type != "ClipOutOp"))) { bestDepth = d; out = i; }
+        }
+        if (out < 0) {                      // nothing is connected to the viewport: the old rule
+            for (int i = 0; i < n && out < 0; ++i) if (graph.nodes[i].type == "ClipOutOp") out = i;
+            for (int i = 0; i < n && out < 0; ++i) if (!used[i]) out = i;
+            for (int i = n - 1; i >= 0 && out < 0; --i) if (!used[i]) out = i;
         }
     }
     graph.output = out;
