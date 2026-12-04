@@ -3,6 +3,7 @@
 #include "gl_api.h"
 #include <vulkan/vulkan.h>
 #include "interop.h"
+#include "fx_graph.h"
 #include "color_lut.h"
 #include "spirv.h"
 #include <cmath>
@@ -85,7 +86,10 @@ struct History {
 };
 
 // everything tied to one viewport size in one GL context
+struct FxState;   // the FX graph of the view (see RecordPost)
+
 struct Target {
+    FxState* fx = nullptr;
     std::map<unsigned long long, History> histories;   // by view
     VkFramebuffer fbResolve{};
     HGLRC context{};
@@ -155,7 +159,7 @@ struct State {
     VkDescriptorSetLayout fxLayout{};
     VkPipelineLayout fxPipelineLayout{};
     VkSampler linearClamp{};
-    VkPipeline finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
+    VkPipeline fxPixelPipeline{}, finalHdrPipeline{}, tracedFinalHdrPipeline{}, halfPipeline{}, brightPipeline{}, acrossPipeline{}, glowPipeline{}, compositePipeline{}, presentPipeline{};
     VkDescriptorSetLayout rayLayout{};
     VkPipelineLayout rayPipelineLayout{};
     VkPipeline bouncePipeline{}, blurPipeline1{}, blurPipeline2{}, tracedFinalPipeline{};
@@ -489,14 +493,15 @@ bool InitVulkan(std::string& err) {
         VkPipelineLayoutCreateInfo fl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         fl.setLayoutCount = 2; fl.pSetLayouts = sets; fl.pushConstantRangeCount = 1; fl.pPushConstantRanges = &values;
         VKCHECK(vkCreatePipelineLayout(S.device, &fl, nullptr, &S.fxPipelineLayout));
-        const PipelineSpec effects[7] = {
+        const PipelineSpec effects[8] = {
             {Code(k_fullscreen_vert), Code(k_final_frag),        S.postPipelineLayout, S.hdrPass,     false, 2, DepthNone, false, &S.finalHdrPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_half_frag),      S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.halfPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_bright_frag),    S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.brightPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_blur_frag),      S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.acrossPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_bloom_frag),     S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.glowPipeline},
             {Code(k_fullscreen_vert), Code(k_fx_composite_frag), S.fxPipelineLayout,   S.ldrPass,     false, 1, DepthNone, false, &S.compositePipeline},
-            {Code(k_fullscreen_vert), Code(k_fx_present_frag),   S.fxPipelineLayout,   S.presentPass, false, 1, DepthNone, false, &S.presentPipeline}};
+            {Code(k_fullscreen_vert), Code(k_fx_present_frag),   S.fxPipelineLayout,   S.presentPass, false, 1, DepthNone, false, &S.presentPipeline},
+            {Code(k_fullscreen_vert), Code(k_fx_pixel_frag),     S.fxPipelineLayout,   S.scatterPass, false, 1, DepthNone, false, &S.fxPixelPipeline}};
         for (const PipelineSpec& spec : effects) if (!BuildPipeline(spec, err)) return false;
         if (S.rays && !BuildPipeline({Code(k_fullscreen_vert), Code(k_final_rt_frag), S.rayPipelineLayout, S.hdrPass, false, 2, DepthNone, false, &S.tracedFinalHdrPipeline}, err)) return false;
         const VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -542,8 +547,11 @@ void DestroyHistory(History& h) {
     h = History{};
 }
 
+void FxDestroy(Target& t);
+
 void DestroyTarget(Target& t) {
     vkDeviceWaitIdle(S.device);
+    FxDestroy(t);
     for (auto& h : t.histories) DestroyHistory(h.second);
     t.histories.clear();
     if (t.fbResolve) vkDestroyFramebuffer(S.device, t.fbResolve, nullptr);
@@ -1032,7 +1040,7 @@ void SetGlassInputs(Target& t, VkDescriptorSet set, bool glass) {
 }
 
 bool PostOn(const PostEffects& p) {
-    return p.antiAliasing || p.toneMap || p.bloom > 0 || p.flare > 0 || p.depthOfField > 0 || p.vignette > 0 || p.chromaticAberration > 0 || p.colourCorrect;
+    return p.fxTest || p.antiAliasing || p.toneMap || p.bloom > 0 || p.flare > 0 || p.depthOfField > 0 || p.vignette > 0 || p.chromaticAberration > 0 || p.colourCorrect;
 }
 
 void SetInput(VkDescriptorSet set, uint32_t place, VkSampler sampler, VkImageView view, VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -1417,20 +1425,141 @@ void BeginPass(VkCommandBuffer c, VkRenderPass pass, VkFramebuffer framebuffer, 
     vkCmdSetScissor(c, 0, 1, &sc);
 }
 
+// ---- the FX graph in the viewport (docs/PLAN_FXTREE.md): images and passes for fx_graph.cpp -------------------------------------
+
+void FxPass(Target& t, VkRenderPass render, VkFramebuffer fb, uint32_t pw, uint32_t ph, VkPipeline pipeline, VkDescriptorSet inputs, const FxValues& values) {
+    const VkClearValue clear{};
+    BeginPass(t.cmd, render, fb, pw, ph, &clear, 1);
+    vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkDescriptorSet sets[2] = {inputs, t.lightSet};
+    vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.fxPipelineLayout, 0, 2, sets, 0, nullptr);
+    vkCmdPushConstants(t.cmd, S.fxPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof values, &values);
+    vkCmdDraw(t.cmd, 3, 1, 0, 0);
+    vkCmdEndRenderPass(t.cmd);
+}
+
+struct FxImage { Shared img; VkFramebuffer fb{}; VkDescriptorSet set{}; uint32_t w = 0, h = 0; bool own = true; };
+
+// The Backend of the evaluator: images are RGBA16F, an operation is a pass over the full picture. Step 1 knows one program,
+// a chain of Exposure and Gamma steps (fx_pixel.frag); anything else is left as the first input (and noted in `note`).
+struct FxState : fx::Backend {
+    Target* t = nullptr;
+    int w = 0, h = 0;
+    std::vector<FxImage> images;      // by handle; 0 is the viewport's own picture (not owned)
+    std::unique_ptr<fx::Evaluator> evaluator;
+    fx::Graph graph;
+    fx::Plan plan;
+    int viewportNode = -1;
+    float stops = 1e9f, gamma = 1e9f;
+    bool failed = false;
+    std::string note;
+
+    bool AllocSet(VkDescriptorSet& out, VkImageView view) {
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.fxLayout;
+        if (vkAllocateDescriptorSets(S.device, &da, &out) != VK_SUCCESS) return false;
+        for (uint32_t i = 0; i < kFxInputs; ++i) SetInput(out, i, S.linearClamp, S.textures[0].view);
+        SetInput(out, 0, S.linearClamp, view);
+        return true;
+    }
+    void Free(FxImage& im) {
+        if (im.fb) vkDestroyFramebuffer(S.device, im.fb, nullptr);
+        if (im.set) vkFreeDescriptorSets(S.device, S.descriptors, 1, &im.set);
+        if (im.own) DestroyImage(im.img);
+        im = FxImage{};
+        im.own = false;
+    }
+    int Create(int iw, int ih) override {
+        FxImage im;
+        im.w = uint32_t(iw); im.h = uint32_t(ih);
+        std::string e;
+        if (!MakeImage(im.img, im.w, im.h, 1, VK_FORMAT_R16G16B16A16_SFLOAT, e) || !MakeFramebuffer(S.scatterPass, {im.img.view}, im.w, im.h, im.fb, e) || !AllocSet(im.set, im.img.view)) {
+            failed = true;
+            note = e.empty() ? "no memory for an FX image" : e;
+            Free(im);
+            return 0;      // the viewport's picture stands in; Run does nothing once failed
+        }
+        images.push_back(im);
+        return int(images.size()) - 1;
+    }
+    void Destroy(int i) override { if (i > 0 && i < int(images.size())) Free(images[i]); }
+    void Clear(int i, const float c[4]) override {
+        if (failed || i <= 0) return;
+        VkClearValue clear{};
+        for (int k = 0; k < 4; ++k) clear.color.float32[k] = c[k];
+        BeginPass(t->cmd, S.scatterPass, images[i].fb, images[i].w, images[i].h, &clear, 1);
+        vkCmdEndRenderPass(t->cmd);
+    }
+    void Run(const fx::Graph& g, const fx::Operation& op, const std::vector<int>& in, const std::vector<int>& out) override {
+        if (failed || out.empty() || out[0] <= 0 || in.empty()) return;
+        FxValues v{};
+        v.p[0][0] = float(w); v.p[0][1] = float(h);
+        bool known = op.outputs.size() == 1 && op.inputs.size() == 1 && op.nodes.size() <= 5;
+        for (size_t k = 0; known && k < op.nodes.size(); ++k) {
+            const fx::Node& n = g.nodes[op.nodes[k]];
+            known = (k == 0 ? op.nodeInputs[k][0] == op.inputs[0] : op.nodeInputs[k][0] == op.nodes[k - 1]);
+            if (n.type == "Exposure") { v.p[1 + k][0] = 1; v.p[1 + k][1] = n.Get("stops", 0.0f); }
+            else if (n.type == "Gamma") { v.p[1 + k][0] = 2; v.p[1 + k][1] = n.Get("gamma", 1.0f); }
+            else known = false;
+        }
+        if (!known) { note = "an FX operation the viewport cannot run yet was left out"; std::memset(&v.p[1], 0, sizeof v.p - sizeof v.p[0]); }
+        FxPass(*t, S.scatterPass, images[out[0]].fb, uint32_t(w), uint32_t(h), S.fxPixelPipeline, images[in[0]].set, v);
+    }
+    void Shutdown() {
+        if (evaluator) evaluator->Trim();
+        evaluator.reset();
+        for (FxImage& im : images) Free(im);
+        images.clear();
+    }
+};
+
+void FxDestroy(Target& t) {
+    if (!t.fx) return;
+    t.fx->Shutdown();
+    delete t.fx;
+    t.fx = nullptr;
+}
+
+// Runs the graph on the finished picture; returns the view of the result (the picture itself when something is wrong).
+VkImageView FxRun(Target& t, const PostEffects& p) {
+    if (t.fx && (t.fx->w != t.w || t.fx->h != t.h)) FxDestroy(t);
+    if (!t.fx) {
+        t.fx = new FxState();
+        FxState& n = *t.fx;
+        n.t = &t; n.w = t.w; n.h = t.h;
+        FxImage own;
+        own.own = false; own.img = t.hdr; own.fb = VK_NULL_HANDLE; own.w = uint32_t(t.w); own.h = uint32_t(t.h);
+        if (!n.AllocSet(own.set, t.hdr.view)) return t.hdr.view;
+        n.images.push_back(own);
+        n.evaluator.reset(new fx::Evaluator(n));
+    }
+    FxState& s = *t.fx;
+    const float stops = p.fxExposure, gamma = p.fxGamma > 0 ? p.fxGamma : 1.0f;
+    if (stops != s.stops || gamma != s.gamma) {
+        s.stops = stops; s.gamma = gamma;
+        s.graph = fx::Graph();
+        s.viewportNode = s.graph.Add("Viewport");
+        const int e = s.graph.Add("Exposure", {s.viewportNode}, {{"stops", stops}});
+        s.graph.output = s.graph.Add("Gamma", {e}, {{"gamma", gamma}});
+        s.plan = fx::Compile(s.graph);
+    }
+    const fx::Result r = s.evaluator->Run(s.graph, s.plan, {{s.viewportNode, 0}}, t.w, t.h);
+    if (r.image < 0 || s.failed) return t.hdr.view;
+    const VkImageView view = s.images[r.image].img.view;
+    s.evaluator->Release(r);
+    return view;
+}
+
 // The effect passes: from the linear picture to the shared one.
 void RecordPost(Target& t, const ViewFrame& f, bool glass) {
     const PostEffects& p = f.post;
     const uint32_t w = uint32_t(t.w), h = uint32_t(t.h), bw = (std::max)(w / 2, 1u), bh = (std::max)(h / 2, 1u);
     auto pass = [&](VkRenderPass render, VkFramebuffer fb, uint32_t pw, uint32_t ph, VkPipeline pipeline, VkDescriptorSet inputs, const FxValues& values) {
-        const VkClearValue clear{};
-        BeginPass(t.cmd, render, fb, pw, ph, &clear, 1);
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        const VkDescriptorSet sets[2] = {inputs, t.lightSet};
-        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.fxPipelineLayout, 0, 2, sets, 0, nullptr);
-        vkCmdPushConstants(t.cmd, S.fxPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof values, &values);
-        vkCmdDraw(t.cmd, 3, 1, 0, 0);
-        vkCmdEndRenderPass(t.cmd);
+        FxPass(t, render, fb, pw, ph, pipeline, inputs, values);
     };
+    // the FX graph, when there is one, makes the picture the effects below work on
+    const VkImageView picture = p.fxTest ? FxRun(t, p) : t.hdr.view;
+    for (VkDescriptorSet set : {t.halfSet, t.brightSet, t.compositeSet}) SetInput(set, 0, S.linearClamp, picture);
     const bool glow = p.bloom > 0 || p.flare > 0, depth = p.depthOfField > 0 && !(f.projection[15] > 0.5f);   // no depth of field in orthographic views
     if (glow) {
         const FxValues bright{{{float(bw), float(bh), 1.0f / w, 1.0f / h}, {p.bloom > 0 ? p.bloomThreshold : p.flareThreshold, 0, 0, 0}}};
@@ -1916,7 +2045,7 @@ void InteropShutdown() {
         if (S.scatterPipeline) vkDestroyPipeline(S.device, S.scatterPipeline, nullptr);
         if (S.meshScatterPipeline) vkDestroyPipeline(S.device, S.meshScatterPipeline, nullptr);
         if (S.backPipeline) vkDestroyPipeline(S.device, S.backPipeline, nullptr);
-        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass, S.accumulatePass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         if (S.fxPipelineLayout) vkDestroyPipelineLayout(S.device, S.fxPipelineLayout, nullptr);

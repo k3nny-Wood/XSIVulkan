@@ -186,3 +186,23 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
 4. **Parity checks** (step 5) are against the real FX Tree and need the correct render call (not found yet), or against files the user renders from the tree.
 5. **Viewport source node**: how the user says "this is the viewport picture" is open. Proposal: an `ImageClip` named `VulkanViewport` (any placeholder image), and the add-on substitutes the live picture for every `ClipInOp` fed from that clip.
 6. Step 6 (GPU nodes for real renders) is dropped from the plan for now (section 8, last row of the first table).
+
+## 9. Step 1 done (2026-12-04): the evaluator skeleton
+
+- `src/fx_graph.h/.cpp` (no Vulkan, no Softimage): `Graph` / `Node` (Softimage operator type, `active`, input node per port, parameters by script name),
+  `Compile` (depth-first schedule from the output, bypass of inactive and unknown operators with a list of what was skipped, runs of
+  `Kind::Pixel` nodes fused into one `Operation` with its outside inputs and the outputs that leave it, split at `PlanLimits`, loops and bad
+  links reported, an unused matte port noted), `Evaluator` (reference-counted results, a pool of images by size, `Stats`), the `Backend`
+  interface and `EvalPixel` (the per-pixel reference the generated shaders will be checked against).
+- Operators so far: `Viewport` (source), `Exposure` and `Gamma` (own names, parameters `stops` / `gamma`), `Invert`, `Grayscale`, `Over`
+  (Softimage's own parameter names and defaults), `GaussianBlur` (a neighbourhood stub for the scheduler tests). Their maths is
+  provisional: parity with the real operators is step 3.
+- `src/fx_test.cpp` (built and run by `build.bat`): order, fusing, bypass, black inputs, loops, the input limit, image counts (three steps
+  with a blur need two images), pool reuse, and pixel values against formulas written out again in the test. All pass.
+- Vulkan: `FxState` in `interop.cpp` is the backend (RGBA16F images with their own framebuffer and descriptor set, handle 0 is the
+  viewport's `hdr`); `shaders/fx_pixel.frag` runs a chain of up to five Exposure/Gamma steps; `RecordPost` runs the graph first when
+  `PostEffects::fxTest` is set (`fxExposure`, `fxGamma`) and points the bloom, depth of field and composite passes at its result (mode A of
+  section 4: the tree first, then tone map and colour correction). `interop_test.exe` checks it on the GPU (neutral changes nothing,
+  exposure darkens, gamma lightens, back to unchanged).
+- Not yet: any other fused program (step 3 generates the shaders), a way to switch it on from Softimage (step 2), the picture's alpha
+  channel carries the glass flag (see `fx_half.frag`), so blur-like operators will have to leave alpha out of their sums.

@@ -1,0 +1,269 @@
+// Checks the FX graph evaluator (fx_graph.cpp) with a backend made of plain arrays: order, fusing, bypass, black inputs, loops,
+// reference counting and the pool, and pixel values against formulas written out again here.   fx_test.exe
+#include "fx_graph.h"
+#include <cmath>
+#include <cstdio>
+#include <set>
+
+static int g_failures = 0;
+static void Check(bool ok, const char* what) {
+    if (!ok) { ++g_failures; printf("FAIL: %s\n", what); } else printf("ok   %s\n", what);
+}
+
+struct Img { int w, h; std::vector<float> px; };
+
+class CpuBackend : public fx::Backend {
+public:
+    std::vector<Img> images;
+    std::vector<char> alive;
+    int runs = 0, fusedRuns = 0;
+    int Create(int w, int h) override {
+        images.push_back({w, h, std::vector<float>(size_t(w) * h * 4, 0.0f)});
+        alive.push_back(1);
+        return int(images.size()) - 1;
+    }
+    void Destroy(int i) override { alive[i] = 0; images[i].px.clear(); }
+    void Clear(int i, const float c[4]) override { for (size_t k = 0; k < images[i].px.size(); ++k) images[i].px[k] = c[k % 4]; }
+    int living() const { int c = 0; for (char a : alive) c += a; return c; }
+    void Run(const fx::Graph& g, const fx::Operation& op, const std::vector<int>& in, const std::vector<int>& out) override {
+        ++runs;
+        if (op.fused()) ++fusedRuns;
+        const int w = images[out[0]].w, h = images[out[0]].h;
+        if (g.nodes[op.nodes[0]].type == "GaussianBlur") {     // the test's blur: 3x3 average, edges clamped
+            const Img& src = images[in[0]];
+            Img& dst = images[out[0]];
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) for (int c = 0; c < 4; ++c) {
+                float s = 0;
+                for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
+                    const int xx = (std::min)((std::max)(x + dx, 0), w - 1), yy = (std::min)((std::max)(y + dy, 0), h - 1);
+                    s += src.px[(size_t(yy) * w + xx) * 4 + c];
+                }
+                dst.px[(size_t(y) * w + x) * 4 + c] = s / 9.0f;
+            }
+            return;
+        }
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            std::vector<const float*> ip;
+            for (int i : in) ip.push_back(&images[i].px[(size_t(y) * w + x) * 4]);
+            std::vector<float*> op2;
+            for (int o : out) op2.push_back(&images[o].px[(size_t(y) * w + x) * 4]);
+            fx::EvalPixel(g, op, ip.data(), op2.data());
+        }
+    }
+};
+
+static const int W = 8, H = 6;
+static void Gradient(Img& im) {
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+        float* p = &im.px[(size_t(y) * W + x) * 4];
+        p[0] = 0.1f + x / 10.0f; p[1] = 0.05f + y / 8.0f; p[2] = 0.25f + (x + y) / 40.0f; p[3] = 1.0f;
+    }
+}
+static bool Near(const Img& a, const std::vector<float>& want, float eps = 1e-5f) {
+    if (a.px.size() != want.size()) return false;
+    for (size_t i = 0; i < want.size(); ++i) if (std::fabs(a.px[i] - want[i]) > eps) return false;
+    return true;
+}
+static std::vector<float> Map(const Img& a, float (*f)(float, int)) {
+    std::vector<float> r(a.px.size());
+    for (size_t i = 0; i < r.size(); ++i) r[i] = f(a.px[i], int(i % 4));
+    return r;
+}
+static std::vector<float> Blur3(const std::vector<float>& s) {
+    std::vector<float> d(s.size());
+    for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) for (int c = 0; c < 4; ++c) {
+        float t = 0;
+        for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx)
+            t += s[(size_t((std::min)((std::max)(y + dy, 0), H - 1)) * W + (std::min)((std::max)(x + dx, 0), W - 1)) * 4 + c];
+        d[(size_t(y) * W + x) * 4 + c] = t / 9.0f;
+    }
+    return d;
+}
+
+int main() {
+    // 1. a chain of per-pixel nodes is one fused operation, one output image
+    {
+        CpuBackend be;
+        fx::Graph g;
+        const int v = g.Add("Viewport");
+        const int e = g.Add("Exposure", {v}, {{"stops", 1.0f}});
+        const int ga = g.Add("Gamma", {e}, {{"gamma", 2.0f}});
+        g.output = g.Add("Invert", {ga}, {{"InvertAlpha", 0.0f}});
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.error.empty() && plan.operations.size() == 1 && plan.operations[0].fused(), "chain of pixel nodes: one fused operation");
+        Check(plan.operations[0].inputs.size() == 1 && plan.operations[0].outputs.size() == 1, "fused run: one input, one output");
+        const int src = be.Create(W, H);
+        Gradient(be.images[src]);
+        fx::Evaluator ev(be);
+        fx::Result r = ev.Run(g, plan, {{v, src}}, W, H);
+        Check(r.image >= 0 && r.owned, "result is an owned image");
+        const std::vector<float> want = Map(be.images[src], [](float c, int ch) { return ch == 3 ? c : 1.0f - std::sqrt(c * 2.0f); });
+        Check(Near(be.images[r.image], want), "fused chain: pixels equal the formula");
+        Check(ev.stats().peakLive == 1 && ev.stats().created == 1, "fused chain: one image at most");
+        ev.Release(r);
+        r = ev.Run(g, plan, {{v, src}}, W, H);
+        Check(ev.stats().created == 1 && ev.stats().reused == 1, "second frame: the image comes from the pool");
+        ev.Release(r);
+        ev.Trim();
+        Check(be.living() == 1, "trimmed: only the caller's source is left");
+    }
+    // 2. a blur splits the chain; images are released as soon as their last user has run
+    {
+        CpuBackend be;
+        fx::Graph g;
+        const int v = g.Add("Viewport");
+        const int e = g.Add("Exposure", {v}, {{"stops", -1.0f}});
+        const int b = g.Add("GaussianBlur", {e}, {{"Width", 2.0f}});
+        g.output = g.Add("Gamma", {b}, {{"gamma", 2.2f}});
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.operations.size() == 3 && !plan.operations[0].fused() && !plan.operations[2].fused(), "blur between pixel nodes: three operations");
+        const int src = be.Create(W, H);
+        Gradient(be.images[src]);
+        fx::Evaluator ev(be);
+        fx::Result r = ev.Run(g, plan, {{v, src}}, W, H);
+        std::vector<float> a = Map(be.images[src], [](float c, int ch) { return ch == 3 ? c : c * 0.5f; });
+        a = Blur3(a);
+        Img ai{W, H, a};
+        const std::vector<float> want = Map(ai, [](float c, int ch) { return ch == 3 ? c : std::pow(c, 1.0f / 2.2f); });
+        Check(Near(be.images[r.image], want, 1e-4f), "exposure, blur, gamma: pixels equal the formulas");
+        Check(ev.stats().peakLive == 2 && ev.stats().created == 2, "three steps need two images, not three");
+        ev.Release(r);
+    }
+    // 3. two branches of pixel nodes still fuse, and share the viewport once
+    {
+        CpuBackend be;
+        fx::Graph g;
+        const int v = g.Add("Viewport");
+        const int a = g.Add("Exposure", {v}, {{"stops", 1.0f}});
+        const int b = g.Add("Invert", {v}, {{"InvertAlpha", 0.0f}});
+        g.output = g.Add("Over", {a, b}, {{"Opacity", 0.5f}});
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.operations.size() == 1 && plan.operations[0].nodes.size() == 3 && plan.operations[0].inputs.size() == 1, "branches of pixel nodes: one run with one input");
+        const int src = be.Create(W, H);
+        Gradient(be.images[src]);
+        fx::Evaluator ev(be);
+        fx::Result r = ev.Run(g, plan, {{v, src}}, W, H);
+        bool ok = true;
+        for (int i = 0; i < W * H; ++i) {
+            const float* s = &be.images[src].px[i * 4];
+            const float* o = &be.images[r.image].px[i * 4];
+            const float al = 1.0f * 0.5f;     // the foreground's alpha (1, inverted: stays 1) times opacity
+            for (int c = 0; c < 3; ++c) {
+                const float bg = s[c] * 2.0f, fg = 1.0f - s[c];
+                ok = ok && std::fabs(o[c] - (fg * al + bg * (1.0f - al))) < 1e-5f;
+            }
+        }
+        Check(ok, "over of two branches: pixels equal the formula");
+        ev.Release(r);
+    }
+    // 4. a blur on one branch: order and image count
+    {
+        CpuBackend be;
+        fx::Graph g;
+        const int v = g.Add("Viewport");
+        const int a = g.Add("Exposure", {v}, {{"stops", 1.0f}});
+        const int b = g.Add("GaussianBlur", {v});
+        g.output = g.Add("Over", {a, b});
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.operations.size() == 3, "blur on one branch: three operations");
+        const int src = be.Create(W, H);
+        Gradient(be.images[src]);
+        fx::Evaluator ev(be);
+        fx::Result r = ev.Run(g, plan, {{v, src}}, W, H);
+        Check(ev.stats().peakLive == 3, "branches: exposure and blur results are both alive for the over");
+        ev.Release(r);
+        Check(ev.pooled() == 3, "all returned to the pool");
+    }
+    // 5. bypass, unknown operators, missing inputs
+    {
+        CpuBackend be;
+        fx::Graph g;
+        const int v = g.Add("Viewport");
+        const int off = g.Add("Exposure", {v}, {{"stops", 5.0f}});
+        g.nodes[off].active = false;
+        const int sw = g.Add("Swirl", {off});
+        g.output = g.Add("Gamma", {sw}, {{"gamma", 1.0f}});
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.skipped.size() == 1 && plan.skipped[0] == "Swirl", "unknown operator is reported");
+        Check(plan.operations.size() == 1 && plan.operations[0].nodes.size() == 1 && plan.operations[0].inputs[0] == v, "inactive and unknown nodes are passed through");
+        const int src = be.Create(W, H);
+        Gradient(be.images[src]);
+        fx::Evaluator ev(be);
+        fx::Result r = ev.Run(g, plan, {{v, src}}, W, H);
+        Check(Near(be.images[r.image], be.images[src].px, 1e-5f), "bypassed chain gives the picture back");
+        ev.Release(r);
+
+        fx::Graph m;
+        const int mv = m.Add("Viewport");
+        m.output = m.Add("Over", {mv, -1});
+        plan = fx::Compile(m);
+        r = ev.Run(m, plan, {{mv, src}}, W, H);
+        Check(Near(be.images[r.image], be.images[src].px, 1e-5f), "over with no foreground: the background");
+        ev.Release(r);
+
+        fx::Graph e;
+        e.output = -1;
+        plan = fx::Compile(e);
+        r = ev.Run(e, plan, {}, W, H);
+        bool zero = r.owned;
+        for (float f : be.images[r.image].px) zero = zero && f == 0.0f;
+        Check(zero, "no output: black");
+        ev.Release(r);
+
+        fx::Graph d;
+        const int dv = d.Add("Viewport");
+        d.output = dv;
+        plan = fx::Compile(d);
+        r = ev.Run(d, plan, {{dv, src}}, W, H);
+        Check(r.image == src && !r.owned, "output is the viewport itself: its image, not owned");
+    }
+    // 6. loops and bad links
+    {
+        fx::Graph g;
+        const int a = g.Add("Invert", {1});
+        g.Add("Invert", {a});
+        g.output = 1;
+        Check(!fx::Compile(g).error.empty(), "a loop is an error");
+        fx::Graph b;
+        b.Add("Invert", {7});
+        b.output = 0;
+        Check(!fx::Compile(b).error.empty(), "a link to a missing node is an error");
+        CpuBackend be;
+        fx::Evaluator ev(be);
+        Check(ev.Run(g, fx::Compile(g), {}, W, H).image == -1, "running a failed plan returns nothing");
+    }
+    // 7. a run with too many inputs is split
+    {
+        CpuBackend be;
+        fx::Graph g;
+        const int v0 = g.Add("Viewport"), v1 = g.Add("Viewport"), v2 = g.Add("Viewport");
+        const int o1 = g.Add("Over", {v0, v1});
+        g.output = g.Add("Over", {o1, v2});
+        fx::PlanLimits lim;
+        lim.maxRunInputs = 2;
+        fx::Plan plan = fx::Compile(g, lim);
+        Check(plan.operations.size() == 2, "input limit: the run is split in two");
+        fx::Plan whole = fx::Compile(g);
+        Check(whole.operations.size() == 1 && whole.operations[0].inputs.size() == 3, "without the limit: one run, three inputs");
+        const int s0 = be.Create(W, H), s1 = be.Create(W, H), s2 = be.Create(W, H);
+        Gradient(be.images[s0]); Gradient(be.images[s1]); Gradient(be.images[s2]);
+        fx::Evaluator ev(be);
+        fx::Result a = ev.Run(g, plan, {{v0, s0}, {v1, s1}, {v2, s2}}, W, H);
+        std::vector<float> keep = be.images[a.image].px;
+        fx::Result b = ev.Run(g, whole, {{v0, s0}, {v1, s1}, {v2, s2}}, W, H);
+        Check(Near(be.images[b.image], keep, 1e-6f), "split and whole runs give the same picture");
+        ev.Release(a);
+        ev.Release(b);
+    }
+    // 8. a matte input is reported, not applied
+    {
+        fx::Graph g;
+        const int v = g.Add("Viewport");
+        const int m = g.Add("Viewport");
+        g.output = g.Add("Exposure", {v, m});
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.notes.size() == 1, "a connected matte port is noted");
+    }
+    printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
+    return g_failures ? 1 : 0;
+}

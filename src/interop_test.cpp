@@ -648,6 +648,14 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         Check(abs(int(at(-0.5f, 0.0f).c[0]) - int(at(-0.5f, 0.0f).c[1])) <= 2, "no saturation turns red grey");
         f.post.saturation = 1; f.post.brightness = -0.5f; draw({grey, greens});
         Check(at(-0.5f, 0.0f).c[0] < 90, "brightness darkens");
+        reset(); f.post.fxTest = 1; draw({grey, greens});
+        Check(same(at(-0.5f, 0.0f), 200, 200, 200) && same(at(0.5f, 0.0f), 0, 255, 0), "the FX graph with nothing set leaves the picture as it was");
+        f.post.fxExposure = -1.0f; draw({grey, greens});
+        Check(at(-0.5f, 0.0f).c[0] < 190 && at(-0.5f, 0.0f).c[0] > 60, "the FX graph's exposure darkens");
+        f.post.fxExposure = 0.0f; f.post.fxGamma = 2.0f; draw({grey, greens});
+        Check(at(-0.5f, 0.0f).c[0] > 205, "the FX graph's gamma lightens");
+        f.post.fxExposure = 0.0f; f.post.fxGamma = 1.0f; draw({grey, greens});
+        Check(same(at(-0.5f, 0.0f), 200, 200, 200), "and back to unchanged when set back (the graph is rebuilt)");
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);
         DrawItem wide = Item(84, 200, 200, 200); wide.color[3] = 0.0f; wide.model[0] = wide.model[5] = 1.2f;

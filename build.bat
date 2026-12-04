@@ -11,7 +11,7 @@ if not defined PLUGDIR set "PLUGDIR=workgroup\Addons\XsiVulkanViewport\Applicati
 if not exist "%PLUGDIR%" mkdir "%PLUGDIR%"
 rem (a package builds the Microsoft runtime into the add-on: CRT=/MT)
 if not defined CRT set "CRT=/MD"
-set "COMMON=src\gl_api.cpp src\interop.cpp src\environment.cpp src\color_lut.cpp src\match_cycles.cpp"
+set "COMMON=src\gl_api.cpp src\interop.cpp src\environment.cpp src\color_lut.cpp src\match_cycles.cpp src\fx_graph.cpp"
 
 cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /wd4100 /I third_party\vulkan /I src /Fo:build\test\ src\interop_test.cpp %COMMON% /Fe:build\interop_test.exe /link opengl32.lib user32.lib gdi32.lib
 if errorlevel 1 goto fail
@@ -21,6 +21,10 @@ if not exist "%XSISDK_ROOT%\include\xsi_application.h" (
   goto fail
 )
 cl /nologo /W3 /EHsc /std:c++17 /O2 %CRT% /LD /D_WINDOWS /DWIN64 /I third_party\vulkan /I src /I "%XSISDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_definitions.cpp src\scene_mirror.cpp src\instance_place.cpp src\scene_timing.cpp src\megascans.cpp src\render_stall.cpp src\image_file.cpp src\isolation.cpp src\color_mix.cpp %COMMON% /Fe:"%PLUGDIR%\XsiVulkanViewport.64.dll" /link /IMPLIB:build\plugin\XsiVulkanViewport.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib opengl32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib
+if errorlevel 1 goto fail
+cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /wd4100 /I src /Fo:build\test\ src\fx_test.cpp src\fx_graph.cpp /Fe:build\fx_test.exe
+if errorlevel 1 goto fail
+build\fx_test.exe
 if errorlevel 1 goto fail
 rem (calls the installed render core: see "Softimage freeze during imports" in README.md)
 cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /I src /Fo:build\test\ src\render_stall_test.cpp src\render_stall.cpp /Fe:build\render_stall_test.exe

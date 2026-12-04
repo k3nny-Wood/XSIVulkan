@@ -1,0 +1,112 @@
+// FX Tree effects for the viewport (see docs/PLAN_FXTREE.md): the graph, its schedule and the evaluator.
+// No Vulkan and no Softimage in here. A Backend (Vulkan in the viewport, plain C++ arrays in fx_test) makes the images and
+// runs the operations; everything else (order, fusing of per-pixel nodes, bypass, reference counting, the image pool) is
+// decided here, the way Blender's compositor does (compositor/intern/node_tree_evaluator.cc).
+#pragma once
+#include <map>
+#include <string>
+#include <vector>
+
+namespace fx {
+
+// A node is one FX Tree operator (its Softimage type name, e.g. "GaussianBlur") or the picture of the viewport ("Viewport").
+struct Node {
+    std::string type;
+    bool active = true;               // an inactive node passes its first input through
+    std::vector<int> inputs;          // by port: the upstream node's index, -1 not connected
+    std::map<std::string, float> params;
+    float Get(const char* name, float fallback) const { auto i = params.find(name); return i == params.end() ? fallback : i->second; }
+};
+
+struct Graph {
+    std::vector<Node> nodes;
+    int output = -1;                  // the node whose picture is the result
+    int Add(const std::string& type, std::vector<int> inputs = {}, std::map<std::string, float> params = {});
+};
+
+enum class Kind {
+    Source,           // a picture that comes from outside (the viewport): no operation
+    Pixel,            // each output pixel depends on the same pixel of the inputs: neighbouring nodes of this kind are fused
+    Neighbourhood,    // looks at other pixels: an operation of its own
+};
+
+// What the evaluator knows of an operator type. `inputs` is how many input ports count (an "Obey Matte" port after them is
+// not applied yet and is reported). eval: one pixel, RGBA premultiplied, linear; in[port] -> out.
+struct OpDef {
+    const char* type;
+    Kind kind;
+    int inputs;
+    void (*eval)(const float* const* in, const Node& node, float* out);
+};
+const OpDef* FindOp(const std::string& type);
+
+// A step of the plan: a run of fused Pixel nodes, or one other node.
+struct Operation {
+    std::vector<int> nodes;                      // in evaluation order
+    std::vector<std::vector<int>> nodeInputs;    // per node, the resolved upstream node per used port (-1: black)
+    std::vector<int> inputs;                     // pictures that come from outside the run (node indices; -1: black), each once
+    std::vector<int> outputs;                    // nodes of the run whose pictures are used outside it
+    bool fused() const { return nodes.size() > 1; }
+};
+
+struct Plan {
+    std::vector<Operation> operations;
+    int result = -1;                             // node whose picture is the output (after bypass), -1: black
+    std::vector<std::string> skipped;            // operators the viewport does not show (their input passes through)
+    std::vector<std::string> notes;              // smaller things (an unused matte)
+    std::string error;                           // set when the graph cannot run (a loop, a bad index)
+};
+
+struct PlanLimits { int maxRunInputs = 8; int maxRunNodes = 64; };
+Plan Compile(const Graph& graph, const PlanLimits& limits = PlanLimits());
+
+// Runs a Pixel operation on one pixel: in[i] is the RGBA of op.inputs[i]; out[i] gets the RGBA of op.outputs[i].
+// (The reference the generated shaders are checked against.)
+void EvalPixel(const Graph& graph, const Operation& op, const float* const* in, float* const* out);
+
+// ---- running a plan ---------------------------------------------------------------------------------------------------------
+
+class Backend {
+public:
+    virtual ~Backend() {}
+    virtual int Create(int width, int height) = 0;                  // a new image; its handle is >= 0
+    virtual void Destroy(int image) = 0;
+    virtual void Clear(int image, const float rgba[4]) = 0;
+    // inputs parallel to op.inputs, outputs parallel to op.outputs (all of the one size)
+    virtual void Run(const Graph& graph, const Operation& op, const std::vector<int>& inputs, const std::vector<int>& outputs) = 0;
+};
+
+struct Stats {
+    int created = 0;       // images the backend was asked for
+    int reused = 0;        // images taken from the pool instead
+    int peakLive = 0;      // most images held at once (inputs and outputs of an operation together)
+    int operations = 0;
+};
+
+struct Result {
+    int image = -1;        // -1: nothing (an error)
+    bool owned = false;    // false: it is a source picture, not to be released
+};
+
+class Evaluator {
+public:
+    explicit Evaluator(Backend& backend) : backend_(backend) {}
+    ~Evaluator();
+    // sources: node index -> image (made by the caller, still the caller's afterwards).
+    Result Run(const Graph& graph, const Plan& plan, const std::map<int, int>& sources, int width, int height);
+    void Release(const Result& result);          // returns an owned result to the pool
+    void Trim();                                 // destroys the pooled images
+    const Stats& stats() const { return stats_; }
+    int pooled() const;
+
+private:
+    int Acquire(int width, int height);
+    void Give(int image);
+    Backend& backend_;
+    std::map<std::pair<int, int>, std::vector<int>> free_;
+    std::map<int, std::pair<int, int>> size_;    // every image made here
+    int live_ = 0;
+    Stats stats_;
+};
+
+}  // namespace fx

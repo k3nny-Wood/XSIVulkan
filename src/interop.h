@@ -36,6 +36,8 @@ struct PostEffects {
     float chromaticAberration;
     int colourCorrect;           // the values below apply
     float brightness, contrast, gamma, saturation, vibrance, hue, temperature, tint, gain[3];   // hue in degrees
+    int fxTest;                  // 1: the picture goes through a small FX graph first (Exposure then Gamma, docs/PLAN_FXTREE.md step 1)
+    float fxExposure, fxGamma;   // stops; gamma (0: 1)
 };
 
 struct ViewFrame {
