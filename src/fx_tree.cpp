@@ -216,7 +216,7 @@ std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output)
         if (!f) return "cannot write " + file;
         CValue selection;
         const std::string sel = Run(L"VkFxSel", tree, selection) ? Narrow(selection.GetAsText()) : "(selection script failed)";
-        fprintf(f, "=== %lu\n%s\n", (unsigned long)GetTickCount(), t.c_str());
+        fprintf(f, "=== %lu\n%s\n# %s\n", (unsigned long)GetTickCount(), t.c_str(), sel.c_str());
         fclose(f);
         return "appended the tree to " + file + "; " + sel;
     }
