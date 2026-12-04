@@ -712,6 +712,30 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 Check(abs(int(two.c[0]) - int(plain.c[0])) <= 3 && abs(int(two.c[1]) - int(plain.c[1])) <= 3, "GPU Over of two branches of the same picture (opaque foreground) gives the picture");
                 f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
             }
+            {   // step 4: neighbourhood operators on the edge between the red and the green wall
+                auto run = [&](fx::Graph& gr, float x) { f.post.fxGraph = &gr; ++f.post.fxVersion; draw(walls); return at(x, 0.0f); };
+                f.post.fxGraph = nullptr; reset(); draw(walls);
+                const Px edgePlain = at(-0.03f, 0.0f), flatPlain = at(-0.5f, 0.0f);
+                for (const char* type : {"GaussianBlur", "BoxBlur", "QuarticBlur"}) {
+                    fx::Graph b;
+                    b.output = b.Add(type, {b.Add("Viewport")}, {{"Width", 120.0f}, {"Height", 0.0f}});
+                    const Px edge = run(b, -0.03f);
+                    Check(edge.c[1] > edgePlain.c[1] + 8, (std::string(type) + ": the green wall bleeds over the edge").c_str());
+                    const Px flat = run(b, -0.9f);
+                    Check(abs(int(flat.c[0]) - int(at(-0.9f, 0.0f).c[0])) <= 3 && flat.c[0] > 30, (std::string(type) + ": away from the edge the red stays").c_str());
+                }
+                fx::Graph d;
+                d.output = d.Add("DirBlur", {d.Add("Viewport")}, {{"Direction", 0.0f}, {"Length", 200.0f}});
+                Check(run(d, -0.03f).c[1] > edgePlain.c[1] + 8, "DirBlur along x blurs across the edge");
+                fx::Graph sh;
+                sh.output = sh.Add("SharpenFilter", {sh.Add("Viewport")}, {{"Radius", 6.0f}, {"EffectScale", 1.0f}});
+                const Px sharpFlat = run(sh, -0.5f);
+                Check(abs(int(sharpFlat.c[0]) - int(flatPlain.c[0])) <= 3, "SharpenFilter leaves a flat area alone");
+                fx::Graph sh0;
+                sh0.output = sh0.Add("SharpenFilter", {sh0.Add("Viewport")}, {{"Radius", 6.0f}, {"EffectScale", 0.0f}});
+                Check(abs(int(run(sh0, -0.03f).c[1]) - int(edgePlain.c[1])) <= 3, "SharpenFilter with no amount changes nothing");
+                f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+            }
         }
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);

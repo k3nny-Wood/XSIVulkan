@@ -250,3 +250,15 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
 - Checked: `fx_test` (identity, saturation, channel swap, hue shift, packing sizes, HSV, Tint, Over) and `interop_test.exe` on the GPU
   (Color Correct without saturation equals Grayscale, channel mix, HSV, Tint, Over, two fused branches). A real tree read by
   `XsiVkFxTree` in xsibatch: three connected operators come out as one fused run. Still not seen in a Softimage viewport.
+
+## 12. Step 4, first part (2026-12-04): filters
+
+- `shaders/fx_filter.frag` is one line filter (gaussian / box / quartic taps along a direction, at most 65 taps with a stride for big sizes,
+  linear filtering fills the gaps); `fx::GpuFilter` (`fx_graph.cpp`) turns a node into one or two passes (+ an "add the original back"
+  amount for `SharpenFilter`). The backend keeps one temp image between the two passes. The alpha (coverage) is never blurred.
+- Operators: `GaussianBlur`, `BoxBlur`, `QuarticBlur` (Width, Height), `FastBlur` (Size), `DirBlur` (Direction, Length), `SharpenFilter`
+  (Radius, EffectScale). A model again: gaussian sigma = size / 2, box radius = size / 2, quartic radius = size; sizes are viewport pixels
+  (a render at 1080 and a viewport at 600 high will blur different amounts). Accuracy, filter types of `FastBlur` and `BlurMode` are not read.
+- Not done: `RadialBlur`, `DepthOfField` (needs the viewport's depth as a second source), `Transform3D` / `Resize` / `Crop` (change the
+  picture's geometry or size), `LensFlare`. Checked on the GPU in `interop_test` (blur bleeds across the red/green edge, flat areas stay,
+  sharpen of nothing changes nothing); not yet seen in a Softimage viewport.

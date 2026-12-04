@@ -168,11 +168,50 @@ static const OpDef kOps[] = {
     {"HSVAdjust", Kind::Pixel, 1, EvalHsvAdjust, nullptr},
     {"ColorCorrect", Kind::Pixel, 1, EvalColorCorrect, nullptr},
     {"GaussianBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"BoxBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"FastBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"QuarticBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"DirBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"SharpenFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
 };
 
 const OpDef* FindOp(const std::string& type) {
     for (const OpDef& d : kOps) if (type == d.type) return &d;
     return nullptr;
+}
+
+// A blur's strength is its size in pixels: gaussian sigma = size / 2, box radius = size / 2, quartic radius = size (a model of Softimage's).
+static FilterPass Line(int kind, float dx, float dy, float size) {
+    FilterPass f;
+    f.kind = kind; f.dx = dx; f.dy = dy;
+    const float s = (std::max)(size, 0.0f);
+    f.sigma = (std::max)(s * 0.5f, 1e-3f);
+    f.radius = kind == 0 ? std::ceil(3.0f * f.sigma) : kind == 1 ? s * 0.5f : s;
+    f.stride = (std::max)(1.0f, std::ceil(f.radius / 32.0f));
+    return f;
+}
+
+bool GpuFilter(const Node& n, FilterPlan& p) {
+    p = FilterPlan();
+    const std::string& t = n.type;
+    if (t == "GaussianBlur") { p.pass[0] = Line(0, 1, 0, n.Get("Width", 2.0f)); p.pass[1] = Line(0, 0, 1, n.Get("Height", 2.0f)); p.passes = 2; return true; }
+    if (t == "BoxBlur") { p.pass[0] = Line(1, 1, 0, n.Get("Width", 3.0f)); p.pass[1] = Line(1, 0, 1, n.Get("Height", 3.0f)); p.passes = 2; return true; }
+    if (t == "QuarticBlur") { p.pass[0] = Line(2, 1, 0, n.Get("Width", 3.0f)); p.pass[1] = Line(2, 0, 1, n.Get("Height", 3.0f)); p.passes = 2; return true; }
+    if (t == "FastBlur") { const float s = n.Get("Size", 3.0f); p.pass[0] = Line(0, 1, 0, s); p.pass[1] = Line(0, 0, 1, s); p.passes = 2; return true; }
+    if (t == "SharpenFilter") {
+        const float s = n.Get("Radius", 2.0f);
+        p.pass[0] = Line(0, 1, 0, s); p.pass[1] = Line(0, 0, 1, s); p.passes = 2;
+        p.sharpen = n.Get("EffectScale", 1.0f);
+        if (p.sharpen == 0.0f) p.passes = 0;
+        return true;
+    }
+    if (t == "DirBlur") {
+        const float a = n.Get("Direction", 0.0f) * 3.14159265f / 180.0f;
+        p.pass[0] = Line(1, std::cos(a), std::sin(a), n.Get("Length", 10.0f));
+        p.passes = 1;
+        return true;
+    }
+    return false;
 }
 
 // The GPU form (shaders/fx_pixel.frag): kinds 0 copy, 1 exposure, 2 gamma, 3 invert, 4 grayscale, 5 over, 6 tint, 7 HSV adjust,
