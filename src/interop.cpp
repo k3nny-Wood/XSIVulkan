@@ -1459,6 +1459,7 @@ struct FxState : fx::Backend {
     unsigned long long version = 0;
     float stops = 1e9f, gamma = 1e9f;
     bool failed = false;
+    bool usesViewport = true;         // false: the plan never reads the viewport picture (the picture then stays as it is)
     std::string note;
 
     bool AllocSet(VkDescriptorSet& out, VkImageView view) {
@@ -1599,7 +1600,12 @@ VkImageView FxRun(Target& t, const PostEffects& p) {
             s.fromGraph = p.fxGraph; s.version = p.fxVersion; s.stops = s.gamma = 1e9f;
             s.graph = *p.fxGraph;
             s.plan = fx::Compile(s.graph, kFxLimits);
+            s.usesViewport = false;
+            auto isViewport = [&](int n) { return n >= 0 && s.graph.nodes[n].type == "Viewport"; };
+            if (isViewport(s.plan.result)) s.usesViewport = true;
+            for (const fx::Operation& op : s.plan.operations) for (int u : op.inputs) if (isViewport(u)) s.usesViewport = true;
         }
+        if (!s.usesViewport || !s.plan.error.empty()) return t.hdr.view;    // nothing of the scene reaches the result: do not blank the view
     } else {
         const float stops = p.fxExposure, gamma = p.fxGamma > 0 ? p.fxGamma : 1.0f;
         if (s.fromGraph || stops != s.stops || gamma != s.gamma) {
