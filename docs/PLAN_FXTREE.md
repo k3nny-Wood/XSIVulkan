@@ -1,0 +1,188 @@
+# Plan: FX Tree effects live in the Vulkan viewport
+
+Goal: the way Blender shows the compositor over the Eevee viewport, the Softimage FX Tree (the compositor the user already
+knows) can be shown over the Vulkan viewport, in real time. Written 2026-12-04 after reading Blender's source
+(projects.blender.org/blender/blender, `main`, 2026-12-04). Paths below are in that repository.
+
+## 1. How Blender does it (what we copy)
+
+| Idea | Where | What it means for us |
+|---|---|---|
+| The compositor is a library that only needs a **Context**: where to get passes, how big the picture is, where to write the result. The viewport is one Context, a final render another. | `compositor/COM_context.hh`, `draw/engines/compositor/compositor_engine.cc` | Keep the tree evaluator separate from Vulkan. A small `FxContext` interface (get pass, write viewer, shader cache) is all it needs. |
+| The viewport **shares its own GPU textures** as the render-layer inputs: the engine's pass textures, or its colour texture as "Combined" (`get_pass_result`, `share_data`). No copy, no file, no CPU. | `compositor_engine.cc` lines ~258-340 | Our `hdr` image (RGBA16F) is the Combined/Image pass, `depth` is Z. We already have both on the GPU. |
+| The node tree is **compiled into a stream of operations, evaluated eagerly** in schedule order. Results are **reference counted** and released when their last user has run. | `COM_node_tree_evaluator.hh`, `COM_result.hh`, `intern/scheduler.cc` | A small topological schedule plus a pool of temporary images with reference counts. The pool is what keeps memory flat. |
+| **Pixel nodes are fused.** A contiguous run of per-pixel nodes (colour correction, exposure, gamma, invert, hue/sat, curves, mix, set alpha...) is compiled into one shader and run in one pass. A node that has to look at neighbours (blur, glow, lens distortion, filter) is its own operation with its own passes. | `COM_pixel_operation.hh`, `COM_shader_operation.hh`, `intern/node_tree_evaluator.cc` (`is_pixel_node`, `should_compile_pixel_compile_unit`) | Cheap nodes cost almost nothing. We do the fusing by **generating GLSL text** per fused run and compiling it to SPIR-V (see 4). Blender's list of fusable nodes: alpha convert, alpha over, brightness/contrast, channel/chroma/colour/difference/distance/luminance key, colour balance, colour correction, colour spill, combine/separate colour, exposure, hue correct, hue/sat/value, invert, normal, posterize, RGB curves, RGB to BW, set alpha. |
+| Everything else is an **operation class** with hand-written compute shaders. | `nodes/composite/nodes/node_composite_*.cc`, `compositor/shaders/*.glsl`, `compositor/algorithms/` | Our "non-pixel" nodes: blur, glow, lens distortion, filter, tone map, defocus, etc. |
+| Heavy stuff is **cached** (blur weight tables, bokeh kernels, LUT-like resources) per context. | `compositor/cached_resources/` | Cache by parameter hash; rebuild only when a parameter changes. |
+| **Intermediate precision is half float** in the viewport (full only if the scene asks), which is what makes it cheap. | `compositor_engine.cc` `get_precision` | Our images are already RGBA16F. Keep it. |
+| Effects that need data the viewport does not draw (a pass that is missing) **return an "invalid pass"** instead of failing; unsupported nodes are skipped. | `get_pass` / `get_invalid_pass` | Same rule: a missing pass becomes a black image, an unsupported operator passes its main input through, and we tell the user which. |
+| Bloom = progressive **half-size down-sample chain, then up-sample and add** (not one big blur). Gaussian blur has several algorithms by size: separable weights, recursive (Deriche / van Vliet) for large radii, a down-sampled blur for very large. | `nodes/composite/nodes/node_composite_glare.cc` (`execute_bloom`), `shaders/compositor_glare_bloom_*.glsl`, `compositor_symmetric_separable_blur.glsl`, `algorithms/*gaussian*` | Reuse the same shapes. Our `fx_half`, `fx_blur`, `fx_bloom` passes are the beginnings of it. |
+| Blender's **"scene compositor effects"** (a short list of effects on the scene, no node tree) is evaluated by the same engine. | `COM_scene_compositor_effects_operation.hh` | Our existing **XsiVkPostSettings** (bloom, flare, DOF, vignette, CA, FXAA, tone map, colour correction) is the same idea. It stays; the FX Tree is added next to it. |
+
+Not copied: Blender's GPU-material compiler (it builds the fused shader out of Blender's own node graph); we write a small
+generator instead. The CPU fallbacks (we have none; the GPU path only). Anything needing OpenColorIO at run time (we
+already bake a colour table, `color_lut.cpp`).
+
+## 2. What the Vulkan viewport already has
+
+- Scene passes: `hdr` (RGBA16F), `depth` (R32F, also the D32 depth for the test), a G-buffer of RGBA16F attachments, glass depth.
+- A fixed post chain: `fx_bright` -> `fx_half` -> `fx_blur` (5 levels, across/down) -> `fx_bloom` -> `fx_composite` (DOF, flare,
+  vignette, CA, FXAA, tone map, colour table) -> `fx_present` (`src/interop.cpp` ~480-505, ~1450-1470, shaders `fx_*.frag`).
+- A render-pass/pipeline builder (`MakePass`, `BuildPipeline`, `FullScreen`) that draws a full-screen triangle with a fragment
+  shader. Fragment passes are enough for everything in the first steps; compute can be added later for the big blurs.
+- Shaders are compiled offline to SPIR-V and embedded (`Code(k_*_frag)`, `spirv.h`).
+
+So the missing pieces are: reading the FX Tree, a way to run a *variable* chain instead of the fixed one, and generated
+shaders for fused nodes.
+
+## 3. The Softimage side (unknown, to be checked first)
+
+Everything depends on this; it is step 0 (section 6):
+
+1. Can an FX Tree be walked from the object model? Expected: `Application.ActiveProject.ActiveScene.FxTrees`, each an
+   `FxTree` with `FxOperators`, each operator with `Parameters`, `InputPorts`, and the ports' `Source`. Print the list and
+   every operator's `Type` / `ProgID` / parameters for a tree that uses the operators we care about.
+2. How does an operator say "I am the viewer / output"? Which operators are *inputs* (image clip, render pass, scene)?
+3. Which operator types exist in 2015 SP2 and which are worth supporting (the list in section 5 is from memory).
+4. Can a change be detected cheaply (a timer comparing a hash of all parameters, or a siOnValueChange event on the tree)?
+5. Can we add our own operator type? (Only matters for the "GPU FX nodes" idea; not needed here.)
+
+The viewport plugin runs inside Softimage's process, so it can read the object model on the main thread (as the scene
+mirror, `scene_mirror.cpp`, already does for meshes and materials). The tree is **snapshotted** (a flat list of nodes with
+types, parameter values and links) into the plugin's own structure whenever it changes; the render thread never touches the
+object model.
+
+## 4. Design
+
+```
+Softimage FX Tree --(main thread, on change)--> FxGraph snapshot (plain data)
+                                                     |
+                      render thread, every frame:    v
+   hdr + depth --> [ scheduler: topological order, ref counts ] --> operations --> result image --> fx_composite/present
+```
+
+- **FxGraph**: nodes `{id, type, params, inputs[(node, output)]}`. A `Source` node kinds: `Scene` (the viewport picture:
+  `hdr` colour + `depth`), `Image clip` (a file, loaded once as a texture), `Constant`.
+- **Evaluator** (renderer side, no Softimage calls): schedule -> walk -> for each operation take or allocate output images
+  from a **pool** keyed by (size, format), run, and release inputs when their reference count reaches zero. Same as Blender.
+- **Pixel fusion**: consecutive pixel nodes whose inputs come from outside the run or from each other are merged. For a run
+  we **emit one GLSL fragment shader** (each node contributes a small function body, parameters in a uniform buffer so a
+  slider drag does not recompile), compile it (see below) and cache the pipeline by the run's structure hash.
+- **Neighbourhood nodes** are hand-written passes: blur (separable weights up to a radius, down-sample chain beyond it),
+  glow/bloom (the down/up chain), lens distortion, filter (3x3 kernels), tone map, defocus (reuse our DOF), crop/transform/scale
+  (a sampling matrix, can usually be fused into the next sampler).
+- **Output**: where the tree's final operator output goes. Mode A: replace the picture before the existing `fx_composite`
+  (tone map etc. then apply on top, which is what a Blender user expects: tree first, then the view transform). Mode B: the
+  tree result is final (a switch for people who put their own tone map in the tree).
+- **Missing data**: an operator that needs a pass we do not make (cryptomatte, motion vectors, Z of other layers...)
+  returns black/passes through, and the viewport shows a one-line note listing skipped operators (log + a read-only text
+  parameter on the property).
+
+### Compiling generated shaders
+
+The plugin currently embeds precompiled SPIR-V. A generated shader needs a compiler at run time. Options, in order of
+preference:
+
+1. Ship **glslang** (or **shaderc**) as a small DLL next to the plugin; license is permissive; generating GLSL text and
+   compiling takes milliseconds. It is the least work.
+2. Write a tiny **SPIR-V emitter** for the fused subset (arithmetic, a few functions). More work, no dependency; only if (1)
+   is unwelcome.
+3. Avoid generation: one **uber-shader** with an array of node records interpreted per pixel (loops over a small program in a
+   storage buffer). Slower per pixel and harder to keep in registers, but no compiler needed. Fallback only.
+
+Recommendation: (1). The rest of the plan does not depend on the choice.
+
+## 5. Operator coverage (first version)
+
+The Softimage list is **to be confirmed in step 0**; names from memory. Mapped to Blender's equivalents and our shaders.
+
+| FX Tree operator (likely) | Kind | Blender reference | Notes |
+|---|---|---|---|
+| Color Correct / Color Balance / Hue-Sat / Brightness-Contrast / Gamma / Invert / Posterize / Levels | pixel (fused) | `color_correction`, `color_balance`, `hue_saturation_value`, `brightness_contrast`, `gamma_correct`, `invert`, `posterize` | First step, all fusable. |
+| Color Curves | pixel + 1D LUT texture | `rgb_curves` | Bake the curve to a 256-entry texture. |
+| Mix / Composite / Add / Multiply / Over (alpha) | pixel, two inputs | `alpha_over`, `mix` | Needs the alpha convention decided once (premultiplied). |
+| Blur (Gaussian, box, directional) | neighbourhood | `blur`, `directional_blur`, `compositor_symmetric_separable_blur.glsl` | Separable passes; down-sample chain for big radii. |
+| Glow / Bloom | neighbourhood | `glare` (bloom), `compositor_glare_*.glsl` | Our existing chain, parameterised. |
+| Lens Flare / Star / Streaks | neighbourhood | `glare` modes | Our flare, later. |
+| Vignette-like masks (ellipse, box) | pixel | `ellipse_mask`, `box_mask` | Fusable. |
+| Sharpen / Filter / Edge | neighbourhood | `filter` | 3x3 kernel pass. |
+| Tone map / Exposure | pixel | `tone_map`, `exposure` | Overlaps with our tone map: decide ownership (mode A/B above). |
+| Transform / Scale / Crop / Flip / Translate | geometry | `transform`, `scale`, `crop`, `flip`, `translate` | Fold into the next sampler where possible. |
+| Defocus / Depth of field (needs Z) | neighbourhood | `defocus`, `bokeh_blur` | Reuse our DOF; uses the viewport depth. |
+| Fog (Z-based), Depth combine | pixel + Z | `depth_combine`, our fog | Needs depth. |
+| Anything else | passes through; listed as "not shown in the viewport" | | |
+
+## 6. Steps
+
+0. **Probe the FX Tree** (half a day). With the XSI MCP: list FxTrees, walk one with a typical chain (clip -> colour correct
+   -> blur -> glow -> output), dump operator types, parameters, ports. Time one frame of the real FX Tree for comparison. Decide
+   the Softimage-side snapshot format. Finish the operator table above from the real list.
+1. **Evaluator skeleton, no Softimage** (1-2 days). `FxGraph` data + scheduler + image pool + one operator (exposure/gamma),
+   run between `hdr` and `fx_composite` with a hard-coded two-node graph. Test with the existing viewport test harness
+   (`interop_test.cpp`): compare against a CPU reference on a gradient image.
+2. **Snapshot + live link** (1 day). Read an FX Tree through the object model into `FxGraph`, change detection, a toggle on
+   the Vulkan view options ("FX Tree: <tree name>, on/off", mode A/B).
+3. **Pixel fusion + generated shaders** (2-3 days). glslang, shader generator, pipeline cache, uniform-buffer parameters.
+   The colour-type operators work.
+4. **Neighbourhood operators** (2-4 days): blur, glow (re-parameterise ours), filter, transform, defocus.
+5. **Polish**: skipped-operator report, a size guard (viewport smaller than the tree's expected resolution), timing log per
+   operation, a handful of presets.
+6. (Optional, later) **GPU nodes for real renders**: the same shaders behind a Softimage custom operator, if step 0 item 5
+   says the SDK allows it. Separate project; shares the shader code.
+
+Each step ends with a visual check in Softimage with a screenshot of the viewport (PrintWindow of the app only), as with the
+rest of this add-on, and a side-by-side against the real FX Tree output for the supported operators.
+
+## 7. Risks
+
+- **The FX Tree object model may be thin** (step 0). Fallback: read the tree from its saved/exported form, or restrict the tree
+  to what a script can reach.
+- **Parity.** The real FX Tree is 8-bit/float CPU with its own filter shapes. Blurs and glows will match in character, not
+  pixel-for-pixel. Colour operators can be made to match closely; test each against the real result and note the gaps.
+- **Runtime shader compilation** adds a dependency (glslang). Acceptable; fallback is the uber-shader.
+- **Memory**: a long tree with many full-size temporaries. The reference-counted pool bounds it to the widest cut of the graph.
+- **Viewport-only data.** Grid, wireframe, manipulators are not in `hdr`; effects will not touch them (same as our current
+  post effects).
+
+## 8. Step 0 results (2026-12-04, Softimage 2015 SP2, probed through the XSI MCP; data in `fx_operators_2015sp2.json`)
+
+The FX Tree object model is enough. Everything the snapshot needs can be read from a script, on the main thread.
+
+| Question | Answer |
+|---|---|
+| Create / find a tree | `Application.CreateFxTree()` makes one named `FxTree`; find it with `Application.Dictionary.GetObject("FxTree")`. It is **not** a child of the scene root's `NestedObjects` (that list had no FxTree), so trees are found by name; listing every tree in a scene still needs a way (to try: `Application.FindObjects`, or the `Update FxTrees` command's data). |
+| Walk the operators | `tree.FxOperators` (a collection). Each operator: `.Name`, `.Type` (the operator type, e.g. `GaussianBlur`, `ColorCorrect`), `.EffectID`, `.PositionX/.PositionY`, `.Parameters` (every parameter readable by `ScriptName`), `.Parameters("Active")`. |
+| Read the links | `op.ConnectionCount`; for each index `op.GetConnectionName(i)` ("Input", "Background", "Foreground", "Matte", "Z Depth", "Obey Matte", "Output"), `op.IsInputConnection(i)`, `op.IsMaskConnection(i)`, `op.IsConnected(i)`, `op.GetConnectedOperator(i)` (an error when not connected). The **Output** port's `GetConnectedOperator` returned the *downstream* operator in the test (one of possibly several). So read links from the **input** side: for each operator's input ports, take `GetConnectedOperator`, and you have every edge. |
+| Make a link | `Application.ConnectFxOp(upstream, downstream, 1)`; the port index argument picked "Input" of the downstream operator. |
+| Make an operator | `Application.AddFxOp(tree, "<Type>")`; the type names are the 92 `*_IllFx.spdl` files in `Application\spdl` (listed in `fx_operators_2015sp2.json`; 85 of them were creatable by name, the 7 that were not are `Peel, Expression, FieldReverse, Push, ConvolutionFilter, CompositeKeyer, MatteExtractKeyer`). |
+| Inputs | `Application.AddImageClipFxOp(tree, clip)` makes a `ClipInOp` ("FromClip_<name>"), one `Output` port. `Application.AddPassInputFxOp(tree, pass, "Main")` makes a `FileInputOp` ("Default_Pass_Main"): it reads the pass's rendered file, not the viewport. The viewport source will be a **new, virtual node** in our snapshot: any `ClipInOp`/`FileInputOp` that the user marks (a naming convention, or a property on the tree) is replaced by the viewport picture. |
+| Change detection | `tree.HierarchicalEvaluationID` changed (2 -> 3) when one operator parameter was edited, and when operators or links change it should too. Polling it each timer tick is the cheap trigger; only re-snapshot when it moves. (`EvaluationID` stayed 0, do not use it.) Operator moves (`PositionX`) are irrelevant and do not matter to us. |
+| Run the real tree for one frame | **Not solved.** `RenderFxOp` rejected every argument shape I tried (tree, operator, interactive true/false), `op.Render(...)` said "Invalid argument". It probably needs an output (file) operator and a particular call form. `op.EvaluateAt(frame)` returns an evaluation object immediately (0 ms, so it is lazy). Not needed for the live viewport (we compute on the GPU), only for the later parity comparison; find the right call when we get to step 5. |
+| Custom FX operators | `FxOperator` has `AddCustomOp` / `AddScriptedOp` (these add ordinary custom operators to the operator object, not new FX types); I found no way to register a new FX operator *type*. So GPU-accelerated real FX nodes (step 6) look **unlikely** in 2015 SP2. Not pursued. |
+
+### The real operator set (92 types) and what it changes in the plan
+
+There is **no** Glow, Bloom or Tone Map operator. The FX Tree's own way to glow is blur + composite (`MathComposite`, `Over`, `Composite`); the viewport tree will do the same. So the glow/bloom in the plan's table is not a node; Blender's `glare` is only a reference for the *efficient* blur chain. The nodes that matter, with their ports and parameters as read from Softimage:
+
+| Group | Operators (ports) | Kind |
+|---|---|---|
+| Colour | `ColorCorrect` (Input, Comparison, Obey Matte; shadows/midtones/highlights/master: gain, gamma, offset, contrast, hue shift, saturation, channel mixing matrix, curves, regions), `HSVAdjust`, `RGBAdjust` (curves), `CMYAdjust`, `ChromaAdjust`, `LumaAdjust`, `CompAdjust`, `Tint` (R,G,B, mode, mix), `FadeColor`, `Grayscale` (RWeight, GWeight, BWeight), `Invert`, `Lin2Log`, `Log2Lin`, `BitDepth`, `SwapComponent`, `PreMultiply` | pixel (fusable). `ColorCorrect` is the big one: ~200 parameters, but they are all per-pixel arithmetic and curves. |
+| Compositing | `Over`, `Composite`, `MathComposite` (math op + mix), `ColorPaste`, `Dissolve`, `ZComp` (BG/FG + their Z) | pixel, two or four inputs |
+| Blur | `GaussianBlur` (Width, Height in pixels, Accuracy %), `BoxBlur`, `FastBlur` (Size, type), `DirBlur` (direction, length), `RadialBlur` (centre, zoom, angle), `QuarticBlur`, `LowPassFilter`, `HighPassFilter`, `BandPassFilter`, `SharpenFilter`, `MedianFilter`, `RankFilter`, `MinMaxFilter`, `EdgeDetect`, `DespeckleFilter` | neighbourhood |
+| Depth | `DepthOfField` (Input, **Z Depth**; flength, nearfocus, farfocus, scale, maxcoc, filter, maxz), `ZComp`, `Grad` | needs Z: our depth image (R32F) |
+| Geometry | `Transform3D` (26 parameters), `Resize`, `Crop`, `Push`, `Pinch`, `Spherize`, `Swirl`, `Twist`, `TurbDistort`, `BumpDistort`, `Warper` | sampling |
+| Generators | `Grad` (gradient with many stops), `Noise`, `NewGrain`, `GrainComp`, `LensFlare` (38 parameters), `FlareRing` | pixel / procedural |
+| Time and fields | `LinearTimeBlur`, `GaussTimeBlur`, `LinearRetime`, `RetimingFilter`, `Interlace`, `Deinterlace`, `PullDown`, `FieldFilter`, `FieldReverse` | need frame history: **not supported** in the viewport |
+| Keying/mattes | `Keyer`, `ChromaExtract`, `ColorExtract`, `HueExtract`, `LumaExtract`, `DifferenceExtract`, `CompExtract`, `MatteExtractKeyer`, `Cutout`, `ShapeCutter`, `ShapePaste` | later, per-pixel |
+| Other | `Tracking`, `Morpher`, `Wipe`, `SmpteWipe`, `Peel`, `Expression`, `PixelParser`, `ComponentParser` | not supported at first |
+
+The "Obey Matte" port exists on almost every operator (a mask input that limits where the effect applies, by the matte's channel: `Cnx*Select` / `Cnx*Invert` parameters pick which channels of which input). It must be honoured, because it is how people restrict a grade to a region; in the shader it is `mix(input, effect, mask)`.
+
+### Consequences for the plan
+
+1. **Step 1-2 stand** as written. The snapshot (`FxGraph`) is read exactly as described: operators by `Type`, parameters by `ScriptName`, input edges from `GetConnectedOperator` on each input port, plus `Active`.
+2. The **operator table in section 5** is replaced by the table above. First implementation order: `ColorCorrect`, `HSVAdjust`, `Grayscale`, `Invert`, `Tint`, `FadeColor`, `Lin2Log`/`Log2Lin`, `Over`/`Composite`/`MathComposite` (fused pixel set); then `GaussianBlur`, `BoxBlur`, `FastBlur`, `DirBlur`, `RadialBlur`, `SharpenFilter`, `EdgeDetect`; then `DepthOfField`, `Transform3D`/`Resize`/`Crop`, `LensFlare`.
+3. **Glow** is not a node, so a tree that wants a glow builds it the Softimage way (blur the bright parts, add back). It will then run as written. The efficient half-size chain from Blender is still the right way to implement the *big* Gaussian blurs.
+4. **Parity checks** (step 5) are against the real FX Tree and need the correct render call (not found yet), or against files the user renders from the tree.
+5. **Viewport source node**: how the user says "this is the viewport picture" is open. Proposal: an `ImageClip` named `VulkanViewport` (any placeholder image), and the add-on substitutes the live picture for every `ClipInOp` fed from that clip.
+6. Step 6 (GPU nodes for real renders) is dropped from the plan for now (section 8, last row of the first table).

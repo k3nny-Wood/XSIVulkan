@@ -1,0 +1,4580 @@
+{
+ "trees_under_root": [], 
+ "passinput": "ERR (-2147024809, 'The parameter is incorrect.', None, None)", 
+ "ops": {
+  "FieldFilter": {
+   "params": [
+    [
+     "FilterType", 
+     0
+    ], 
+    [
+     "Field", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "MinMaxFilter": {
+   "params": [
+    [
+     "Width", 
+     3
+    ], 
+    [
+     "Height", 
+     3
+    ], 
+    [
+     "Tolerance", 
+     0.0
+    ], 
+    [
+     "MinMax", 
+     0
+    ], 
+    [
+     "SearchMode", 
+     4
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "CompAdjust": {
+   "params": [
+    [
+     "CompGraph", 
+     "<obj>"
+    ], 
+    [
+     "Component", 
+     2
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "Peel": "ERR (-2147024809, 'The parameter is incorrec", 
+  "Expression": "ERR (-2147024809, 'The parameter is incorrec", 
+  "Grayscale": {
+   "params": [
+    [
+     "RWeight", 
+     0.3
+    ], 
+    [
+     "GWeight", 
+     0.59
+    ], 
+    [
+     "BWeight", 
+     0.11
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "ColorCorrect": {
+   "params": [
+    [
+     "ShadowRtoR", 
+     1.0
+    ], 
+    [
+     "ShadowRtoG", 
+     0.0
+    ], 
+    [
+     "ShadowRtoB", 
+     0.0
+    ], 
+    [
+     "ShadowGtoR", 
+     0.0
+    ], 
+    [
+     "ShadowGtoG", 
+     1.0
+    ], 
+    [
+     "ShadowGtoB", 
+     0.0
+    ], 
+    [
+     "ShadowBtoR", 
+     0.0
+    ], 
+    [
+     "ShadowBtoG", 
+     0.0
+    ], 
+    [
+     "ShadowBtoB", 
+     1.0
+    ], 
+    [
+     "ShadowHueShift", 
+     0.0
+    ], 
+    [
+     "ShadowSatLevel", 
+     1.0
+    ], 
+    [
+     "ShadowOffset", 
+     0.0
+    ], 
+    [
+     "ShadowGain", 
+     0.0
+    ], 
+    [
+     "ShadowRGamma", 
+     1.0
+    ], 
+    [
+     "ShadowRGain", 
+     1.0
+    ], 
+    [
+     "ShadowROffset", 
+     0.0
+    ], 
+    [
+     "ShadowRContrast", 
+     0.0
+    ], 
+    [
+     "ShadowGGamma", 
+     1.0
+    ], 
+    [
+     "ShadowGGain", 
+     1.0
+    ], 
+    [
+     "ShadowGOffset", 
+     0.0
+    ], 
+    [
+     "ShadowGContrast", 
+     0.0
+    ], 
+    [
+     "ShadowBGamma", 
+     1.0
+    ], 
+    [
+     "ShadowBGain", 
+     1.0
+    ], 
+    [
+     "ShadowBOffset", 
+     0.0
+    ], 
+    [
+     "ShadowBContrast", 
+     0.0
+    ], 
+    [
+     "ShadowLGamma", 
+     1.0
+    ], 
+    [
+     "ShadowLGain", 
+     1.0
+    ], 
+    [
+     "ShadowLOffset", 
+     0.0
+    ], 
+    [
+     "ShadowLContrast", 
+     0.0
+    ], 
+    [
+     "ShadowRCurve", 
+     "<obj>"
+    ], 
+    [
+     "ShadowGCurve", 
+     "<obj>"
+    ], 
+    [
+     "ShadowBCurve", 
+     "<obj>"
+    ], 
+    [
+     "ShadowLCurve", 
+     "<obj>"
+    ], 
+    [
+     "ShadowRMinInput", 
+     0.0
+    ], 
+    [
+     "ShadowRMaxInput", 
+     1.0
+    ], 
+    [
+     "ShadowRMinOutput", 
+     0.0
+    ], 
+    [
+     "ShadowRMaxOutput", 
+     1.0
+    ], 
+    [
+     "ShadowGMinInput", 
+     0.0
+    ], 
+    [
+     "ShadowGMaxInput", 
+     1.0
+    ], 
+    [
+     "ShadowGMinOutput", 
+     0.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Comparison", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 200
+  }, 
+  "Transform3D": {
+   "params": [
+    [
+     "posx", 
+     0.0
+    ], 
+    [
+     "posy", 
+     0.0
+    ], 
+    [
+     "posz", 
+     0.0
+    ], 
+    [
+     "posx", 
+     0.0
+    ], 
+    [
+     "posy", 
+     0.0
+    ], 
+    [
+     "posz", 
+     0.0
+    ], 
+    [
+     "sclx", 
+     1.0
+    ], 
+    [
+     "scly", 
+     1.0
+    ], 
+    [
+     "sclz", 
+     1.0
+    ], 
+    [
+     "rotx", 
+     0.0
+    ], 
+    [
+     "roty", 
+     0.0
+    ], 
+    [
+     "rotz", 
+     0.0
+    ], 
+    [
+     "FOV", 
+     30.0
+    ], 
+    [
+     "ResampleType", 
+     1
+    ], 
+    [
+     "Left", 
+     0.0
+    ], 
+    [
+     "Bottom", 
+     0.0
+    ], 
+    [
+     "Right", 
+     1920.0
+    ], 
+    [
+     "Top", 
+     1080.0
+    ], 
+    [
+     "SourceRectangleCrop", 
+     false
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "Left", 
+     0.0
+    ], 
+    [
+     "Bottom", 
+     0.0
+    ], 
+    [
+     "Right", 
+     1920.0
+    ], 
+    [
+     "Top", 
+     1080.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 26
+  }, 
+  "FlareRing": {
+   "params": [
+    [
+     "Brightness", 
+     1.0
+    ], 
+    [
+     "Radius", 
+     0.5
+    ], 
+    [
+     "Width", 
+     0.1
+    ], 
+    [
+     "CenterX", 
+     0.5
+    ], 
+    [
+     "CenterY", 
+     0.5
+    ], 
+    [
+     "Jitter", 
+     0.1
+    ], 
+    [
+     "Seed", 
+     171
+    ], 
+    [
+     "CompMode", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 8
+  }, 
+  "ChromaAdjust": {
+   "params": [
+    [
+     "ChromaGraph", 
+     "<obj>"
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 1
+  }, 
+  "Keyer": {
+   "params": [
+    [
+     "BackingType", 
+     4
+    ], 
+    [
+     "BackRed", 
+     0.5
+    ], 
+    [
+     "BackGreen", 
+     0.5
+    ], 
+    [
+     "BackBlue", 
+     0.5
+    ], 
+    [
+     "BackHue", 
+     0.5
+    ], 
+    [
+     "BackSat", 
+     0.5
+    ], 
+    [
+     "BackVal", 
+     0.5
+    ], 
+    [
+     "RedChannelOn", 
+     1
+    ], 
+    [
+     "GreenChannelOn", 
+     1
+    ], 
+    [
+     "BlueChannelOn", 
+     1
+    ], 
+    [
+     "InnerleftRed", 
+     0.0
+    ], 
+    [
+     "InnerleftGreen", 
+     0.0
+    ], 
+    [
+     "InnerleftBlue", 
+     0.0
+    ], 
+    [
+     "RangeleftRed", 
+     0.5
+    ], 
+    [
+     "RangeleftGreen", 
+     0.5
+    ], 
+    [
+     "RangeleftBlue", 
+     0.5
+    ], 
+    [
+     "InnerrightRed", 
+     0.0
+    ], 
+    [
+     "InnerrightGreen", 
+     0.0
+    ], 
+    [
+     "InnerrightBlue", 
+     0.0
+    ], 
+    [
+     "RangerightRed", 
+     0.5
+    ], 
+    [
+     "RangerightGreen", 
+     0.5
+    ], 
+    [
+     "RangerightBlue", 
+     0.5
+    ], 
+    [
+     "HueChannelOn", 
+     1
+    ], 
+    [
+     "SatChannelOn", 
+     1
+    ], 
+    [
+     "ValChannelOn", 
+     1
+    ], 
+    [
+     "InnerleftHue", 
+     0.0
+    ], 
+    [
+     "InnerleftSat", 
+     0.0
+    ], 
+    [
+     "InnerleftVal", 
+     0.0
+    ], 
+    [
+     "RangeleftHue", 
+     0.5
+    ], 
+    [
+     "RangeleftSat", 
+     0.5
+    ], 
+    [
+     "RangeleftVal", 
+     0.5
+    ], 
+    [
+     "InnerrightHue", 
+     0.0
+    ], 
+    [
+     "InnerrightSat", 
+     0.0
+    ], 
+    [
+     "InnerrightVal", 
+     0.0
+    ], 
+    [
+     "RangerightHue", 
+     0.5
+    ], 
+    [
+     "RangerightSat", 
+     0.5
+    ], 
+    [
+     "RangerightVal", 
+     0.5
+    ], 
+    [
+     "ColorDiffLutMin", 
+     0.0
+    ], 
+    [
+     "ColorDiffLutMax", 
+     1.0
+    ], 
+    [
+     "LumaLutMin", 
+     0.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "Matte Source", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 185
+  }, 
+  "LumaAdjust": {
+   "params": [
+    [
+     "LumaGraph", 
+     "<obj>"
+    ], 
+    [
+     "Mode", 
+     1
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "LinearTimeBlur": {
+   "params": [
+    [
+     "Radius", 
+     2.0
+    ], 
+    [
+     "Period", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "VideoNoiseRem": {
+   "params": [
+    [
+     "Mode", 
+     0
+    ], 
+    [
+     "EdgeThreshold", 
+     0.8
+    ], 
+    [
+     "Scale", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "Over": {
+   "params": [
+    [
+     "Opacity", 
+     1.0
+    ], 
+    [
+     "FGType", 
+     1
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "AlphaOutput", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "BumpShade": {
+   "params": [
+    [
+     "BumpScale", 
+     1.0
+    ], 
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "LightDirection", 
+     70.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Bump Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "Tint": {
+   "params": [
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "TintMode", 
+     0
+    ], 
+    [
+     "MixLevel", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "Invert": {
+   "params": [
+    [
+     "InvertRGB", 
+     true
+    ], 
+    [
+     "InvertAlpha", 
+     true
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "LinearRetime": {
+   "params": [
+    [
+     "DestPercentage", 
+     100.0
+    ], 
+    [
+     "Graph", 
+     "<obj>"
+    ], 
+    [
+     "GraphType", 
+     0
+    ], 
+    [
+     "FramesBefore", 
+     0.0
+    ], 
+    [
+     "FramesAfter", 
+     0.0
+    ], 
+    [
+     "SubframeBlend", 
+     true
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "ColorPaste": {
+   "params": [
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "Opacity", 
+     1.0
+    ], 
+    [
+     "AlphaOutput", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "LensFlare": {
+   "params": [
+    [
+     "Flare", 
+     true
+    ], 
+    [
+     "Preset", 
+     "$SI_HOME/Application/phenolib/Shader_Lib/FLARES/FLARE_big_reflection/FLARE_bright_reflection.pic"
+    ], 
+    [
+     "Intensity", 
+     1.0
+    ], 
+    [
+     "FlareScale", 
+     1.0
+    ], 
+    [
+     "FlareAspect", 
+     1.0
+    ], 
+    [
+     "CompMode", 
+     1
+    ], 
+    [
+     "Star", 
+     false
+    ], 
+    [
+     "StarRays", 
+     4
+    ], 
+    [
+     "StarRaysLen", 
+     0.4
+    ], 
+    [
+     "StarRaysLenJit", 
+     0.0
+    ], 
+    [
+     "StarRaysThick", 
+     0.1
+    ], 
+    [
+     "StarRaysThickJit", 
+     0.0
+    ], 
+    [
+     "StarRot", 
+     0.0
+    ], 
+    [
+     "StarAutoRot", 
+     false
+    ], 
+    [
+     "StarBri", 
+     1.0
+    ], 
+    [
+     "StarTwinkle", 
+     0.0
+    ], 
+    [
+     "Glow", 
+     false
+    ], 
+    [
+     "GlowSize", 
+     0.5
+    ], 
+    [
+     "GlowBri", 
+     1.0
+    ], 
+    [
+     "GlowFallOff", 
+     1.0
+    ], 
+    [
+     "Light1", 
+     true
+    ], 
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "posx", 
+     480.0
+    ], 
+    [
+     "posy", 
+     324.0
+    ], 
+    [
+     "Light2", 
+     false
+    ], 
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     0.8
+    ], 
+    [
+     "posx", 
+     240.0
+    ], 
+    [
+     "posy", 
+     162.0
+    ], 
+    [
+     "Light3", 
+     false
+    ], 
+    [
+     "R", 
+     0.8
+    ], 
+    [
+     "G", 
+     0.8
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "posx", 
+     360.0
+    ], 
+    [
+     "posy", 
+     243.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 38
+  }, 
+  "PreMultiply": {
+   "params": [
+    [
+     "Operation", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 1
+  }, 
+  "ShapePaste": {
+   "params": [
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "Opacity", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "Noise": {
+   "params": [
+    [
+     "NoiseType", 
+     0
+    ], 
+    [
+     "NoiseScale", 
+     0.0
+    ], 
+    [
+     "NoiseSize", 
+     1.0
+    ], 
+    [
+     "NoiseRedScale", 
+     1.0
+    ], 
+    [
+     "NoiseGreenScale", 
+     1.0
+    ], 
+    [
+     "NoiseBlueScale", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "BitDepth": {
+   "params": [
+    [
+     "Destination", 
+     0
+    ], 
+    [
+     "Channels", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "BumpDistort": {
+   "params": [
+    [
+     "BumpScale", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Bump Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 1
+  }, 
+  "BandPassFilter": {
+   "params": [
+    [
+     "InnerRadius", 
+     2.0
+    ], 
+    [
+     "OuterRadius", 
+     3.0
+    ], 
+    [
+     "Bias", 
+     1.0
+    ], 
+    [
+     "EffectScale", 
+     1.0
+    ], 
+    [
+     "Accuracy", 
+     97.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "DepthOfField": {
+   "params": [
+    [
+     "flength", 
+     80.0
+    ], 
+    [
+     "nearfocus", 
+     10.0
+    ], 
+    [
+     "farfocus", 
+     20.0
+    ], 
+    [
+     "scale", 
+     1.0
+    ], 
+    [
+     "maxcoc", 
+     0
+    ], 
+    [
+     "filter", 
+     0
+    ], 
+    [
+     "maxz", 
+     100000.0
+    ], 
+    [
+     "preview", 
+     true
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Z Depth", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 8
+  }, 
+  "HSVAdjust": {
+   "params": [
+    [
+     "RGamma", 
+     1.0
+    ], 
+    [
+     "GGamma", 
+     1.0
+    ], 
+    [
+     "BGamma", 
+     1.0
+    ], 
+    [
+     "RGain", 
+     1.0
+    ], 
+    [
+     "GGain", 
+     1.0
+    ], 
+    [
+     "BGain", 
+     1.0
+    ], 
+    [
+     "ROffset", 
+     0.0
+    ], 
+    [
+     "GOffset", 
+     0.0
+    ], 
+    [
+     "BOffset", 
+     0.0
+    ], 
+    [
+     "RGraph", 
+     "<obj>"
+    ], 
+    [
+     "GGraph", 
+     "<obj>"
+    ], 
+    [
+     "BGraph", 
+     "<obj>"
+    ], 
+    [
+     "LGraph", 
+     "<obj>"
+    ], 
+    [
+     "HueGraph", 
+     "<obj>"
+    ], 
+    [
+     "SuppressGraph", 
+     "<obj>"
+    ], 
+    [
+     "SaturationGraph", 
+     "<obj>"
+    ], 
+    [
+     "HRGraph", 
+     "<obj>"
+    ], 
+    [
+     "HGGraph", 
+     "<obj>"
+    ], 
+    [
+     "HBGraph", 
+     "<obj>"
+    ], 
+    [
+     "LRGraph", 
+     "<obj>"
+    ], 
+    [
+     "LGGraph", 
+     "<obj>"
+    ], 
+    [
+     "LBGraph", 
+     "<obj>"
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 22
+  }, 
+  "Wipe": {
+   "params": [
+    [
+     "WipeTrans", 
+     0.0
+    ], 
+    [
+     "Softness", 
+     10.0
+    ], 
+    [
+     "Direction", 
+     0
+    ], 
+    [
+     "Angle", 
+     30.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input 1", 
+     true, 
+     false
+    ], 
+    [
+     "Input 2", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "LowPassFilter": {
+   "params": [
+    [
+     "Radius", 
+     2.0
+    ], 
+    [
+     "Accuracy", 
+     97.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "RetimingFilter": {
+   "params": [
+    [
+     "DestPercentage", 
+     100.0
+    ], 
+    [
+     "Graph", 
+     "<obj>"
+    ], 
+    [
+     "GraphType", 
+     0
+    ], 
+    [
+     "Averaging", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "RankFilter": {
+   "params": [
+    [
+     "Width", 
+     3
+    ], 
+    [
+     "Height", 
+     3
+    ], 
+    [
+     "Tolerance", 
+     0.0
+    ], 
+    [
+     "Level", 
+     0.0
+    ], 
+    [
+     "SearchMode", 
+     4
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "Grad": {
+   "params": [
+    [
+     "InterpType", 
+     1
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos0", 
+     0.0
+    ], 
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos1", 
+     1.0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos2", 
+     -1.0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos3", 
+     -1.0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos4", 
+     -1.0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos5", 
+     -1.0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ], 
+    [
+     "Pos6", 
+     -1.0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "A", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 97
+  }, 
+  "CompBackExtract": {
+   "params": [
+    [
+     "CompGraph", 
+     "<obj>"
+    ], 
+    [
+     "Component", 
+     2
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "CMYAdjust": {
+   "params": [
+    [
+     "CyanGraph", 
+     "<obj>"
+    ], 
+    [
+     "MagentaGraph", 
+     "<obj>"
+    ], 
+    [
+     "YellowGraph", 
+     "<obj>"
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "FastBlur": {
+   "params": [
+    [
+     "Size", 
+     3.0
+    ], 
+    [
+     "BlurType", 
+     6
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "Log2Lin": {
+   "params": [
+    [
+     "Gamma", 
+     1.7
+    ], 
+    [
+     "FilmGamma", 
+     0.6
+    ], 
+    [
+     "refblack", 
+     95
+    ], 
+    [
+     "refwhite", 
+     685
+    ], 
+    [
+     "softclip", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "ColorExtract": {
+   "params": [
+    [
+     "Graph", 
+     "<obj>"
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "HighPassFilter": {
+   "params": [
+    [
+     "Radius", 
+     2.0
+    ], 
+    [
+     "Bias", 
+     1.0
+    ], 
+    [
+     "EffectScale", 
+     1.0
+    ], 
+    [
+     "Accuracy", 
+     97.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "TurbDistort": {
+   "params": [
+    [
+     "LatXSize", 
+     50.0
+    ], 
+    [
+     "LatYSize", 
+     50.0
+    ], 
+    [
+     "LatXOff", 
+     0.0
+    ], 
+    [
+     "LatYOff", 
+     0.0
+    ], 
+    [
+     "LatZOff", 
+     0.0
+    ], 
+    [
+     "XScale", 
+     1.0
+    ], 
+    [
+     "YScale", 
+     1.0
+    ], 
+    [
+     "XYSwirl", 
+     1.0
+    ], 
+    [
+     "ZSwirl", 
+     1.0
+    ], 
+    [
+     "ApproxStep", 
+     4
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Atten. Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 10
+  }, 
+  "SharpenFilter": {
+   "params": [
+    [
+     "Radius", 
+     2.0
+    ], 
+    [
+     "EffectScale", 
+     1.0
+    ], 
+    [
+     "Accuracy", 
+     97.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "QuarticBlur": {
+   "params": [
+    [
+     "Width", 
+     3
+    ], 
+    [
+     "Height", 
+     3
+    ], 
+    [
+     "BlurMode", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "Interlace": {
+   "params": [
+    [
+     "Field", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 1
+  }, 
+  "Cutout": {
+   "params": [
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Image", 
+     true, 
+     false
+    ], 
+    [
+     "Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 1
+  }, 
+  "HueExtract": {
+   "params": [
+    [
+     "Graph", 
+     "<obj>"
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "SwapComponent": {
+   "params": [
+    [
+     "Red", 
+     1
+    ], 
+    [
+     "Green", 
+     2
+    ], 
+    [
+     "Blue", 
+     4
+    ], 
+    [
+     "Alpha", 
+     8
+    ], 
+    [
+     "Mode", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "Composite": {
+   "params": [
+    [
+     "Opacity", 
+     1.0
+    ], 
+    [
+     "FGType", 
+     0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "AlphaOutput", 
+     6
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "DifferenceExtract": {
+   "params": [
+    [
+     "DifferenceGraph", 
+     "<obj>"
+    ], 
+    [
+     "DifferenceType", 
+     0
+    ], 
+    [
+     "Gain", 
+     1.0
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input 1", 
+     true, 
+     false
+    ], 
+    [
+     "Input 2", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "CompExtract": {
+   "params": [
+    [
+     "CompGraph", 
+     "<obj>"
+    ], 
+    [
+     "Component", 
+     2
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "ChromaExtract": {
+   "params": [
+    [
+     "ChromaGraph", 
+     "<obj>"
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "MathComposite": {
+   "params": [
+    [
+     "MathOp", 
+     3
+    ], 
+    [
+     "MixLevel", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "DespeckleFilter": {
+   "params": [
+    [
+     "Mode", 
+     0
+    ], 
+    [
+     "Radius", 
+     2.0
+    ], 
+    [
+     "DetectType", 
+     0
+    ], 
+    [
+     "MinLevel", 
+     0.0
+    ], 
+    [
+     "Scaling", 
+     1.0
+    ], 
+    [
+     "Accuracy", 
+     97.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 6
+  }, 
+  "Pinch": {
+   "params": [
+    [
+     "Amount", 
+     0.0
+    ], 
+    [
+     "CenterX", 
+     0.5
+    ], 
+    [
+     "CenterY", 
+     0.5
+    ], 
+    [
+     "Diameter", 
+     1.0
+    ], 
+    [
+     "Interpolate", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "CompositeDev": {
+   "params": [
+    [
+     "Opacity", 
+     1.0
+    ], 
+    [
+     "BackSuppress", 
+     0
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "Spherize": {
+   "params": [
+    [
+     "Amount", 
+     0.0
+    ], 
+    [
+     "CenterX", 
+     0.5
+    ], 
+    [
+     "CenterY", 
+     0.5
+    ], 
+    [
+     "Diameter", 
+     1.0
+    ], 
+    [
+     "Interpolate", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "FieldReverse": "ERR (-2147024809, 'The parameter is incorrec", 
+  "ComponentParser": {
+   "params": [
+    [
+     "Red", 
+     "r"
+    ], 
+    [
+     "Green", 
+     "g"
+    ], 
+    [
+     "Blue", 
+     "b"
+    ], 
+    [
+     "Alpha", 
+     "a"
+    ], 
+    [
+     "Optimize", 
+     false
+    ], 
+    [
+     "a1", 
+     0.0
+    ], 
+    [
+     "a2", 
+     0.0
+    ], 
+    [
+     "a3", 
+     0.0
+    ], 
+    [
+     "b1", 
+     0.0
+    ], 
+    [
+     "b2", 
+     0.0
+    ], 
+    [
+     "b3", 
+     0.0
+    ], 
+    [
+     "c1", 
+     0
+    ], 
+    [
+     "c2", 
+     0
+    ], 
+    [
+     "c3", 
+     0
+    ], 
+    [
+     "Graph", 
+     "<obj>"
+    ]
+   ], 
+   "ports": [
+    [
+     "Input 1", 
+     true, 
+     false
+    ], 
+    [
+     "Input 2", 
+     true, 
+     false
+    ], 
+    [
+     "Input 3", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 15
+  }, 
+  "LumaExtract": {
+   "params": [
+    [
+     "LumaGraph", 
+     "<obj>"
+    ], 
+    [
+     "MakeCutout", 
+     false
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Combine Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "Push": "ERR (-2147024809, 'The parameter is incorrec", 
+  "Morpher": {
+   "params": [
+    [
+     "Quality", 
+     1
+    ], 
+    [
+     "SlidingOn", 
+     false
+    ], 
+    [
+     "ExtendOn", 
+     false
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "CutShapes", 
+     false
+    ], 
+    [
+     "UseZBuffer", 
+     false
+    ], 
+    [
+     "Left", 
+     0.0
+    ], 
+    [
+     "Bottom", 
+     0.0
+    ], 
+    [
+     "Right", 
+     1920.0
+    ], 
+    [
+     "Top", 
+     1080.0
+    ], 
+    [
+     "Blend", 
+     0.0
+    ], 
+    [
+     "Dissolve", 
+     0.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Source", 
+     true, 
+     false
+    ], 
+    [
+     "Destination", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 14
+  }, 
+  "Warper": {
+   "params": [
+    [
+     "Quality", 
+     1
+    ], 
+    [
+     "SlidingOn", 
+     false
+    ], 
+    [
+     "ExtendOn", 
+     false
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "CutShapes", 
+     false
+    ], 
+    [
+     "UseZBuffer", 
+     false
+    ], 
+    [
+     "Left", 
+     0.0
+    ], 
+    [
+     "Bottom", 
+     0.0
+    ], 
+    [
+     "Right", 
+     1920.0
+    ], 
+    [
+     "Top", 
+     1080.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 12
+  }, 
+  "ConvolutionFilter": "ERR (-2147024809, 'The parameter is incorrec", 
+  "Twist": {
+   "params": [
+    [
+     "Amount", 
+     0.0
+    ], 
+    [
+     "Axis", 
+     0
+    ], 
+    [
+     "CenterX", 
+     0.5
+    ], 
+    [
+     "CenterY", 
+     0.5
+    ], 
+    [
+     "Interpolate", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "NewGrain": {
+   "params": [
+    [
+     "RWindowSize", 
+     1.0
+    ], 
+    [
+     "GWindowSize", 
+     3.0
+    ], 
+    [
+     "BWindowSize", 
+     5.0
+    ], 
+    [
+     "RScale", 
+     0.02
+    ], 
+    [
+     "GScale", 
+     0.05
+    ], 
+    [
+     "BScale", 
+     0.12
+    ], 
+    [
+     "FilmSpeed", 
+     1
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 7
+  }, 
+  "Lin2Log": {
+   "params": [
+    [
+     "Gamma", 
+     1.7
+    ], 
+    [
+     "FilmGamma", 
+     0.6
+    ], 
+    [
+     "refblack", 
+     95
+    ], 
+    [
+     "refwhite", 
+     685
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "BoxBlur": {
+   "params": [
+    [
+     "Width", 
+     3
+    ], 
+    [
+     "Height", 
+     3
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "ColorPasteDev": {
+   "params": [
+    [
+     "R", 
+     1.0
+    ], 
+    [
+     "G", 
+     1.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "Opacity", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "Matte", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "Tracking": {
+   "params": [
+    [
+     "Left", 
+     40.0
+    ], 
+    [
+     "Bottom", 
+     40.0
+    ], 
+    [
+     "Right", 
+     60.0
+    ], 
+    [
+     "Top", 
+     60.0
+    ], 
+    [
+     "Left", 
+     440.0
+    ], 
+    [
+     "Bottom", 
+     40.0
+    ], 
+    [
+     "Right", 
+     460.0
+    ], 
+    [
+     "Top", 
+     60.0
+    ], 
+    [
+     "Left", 
+     440.0
+    ], 
+    [
+     "Bottom", 
+     440.0
+    ], 
+    [
+     "Right", 
+     460.0
+    ], 
+    [
+     "Top", 
+     460.0
+    ], 
+    [
+     "Left", 
+     40.0
+    ], 
+    [
+     "Bottom", 
+     440.0
+    ], 
+    [
+     "Right", 
+     60.0
+    ], 
+    [
+     "Top", 
+     460.0
+    ], 
+    [
+     "posx", 
+     50.0
+    ], 
+    [
+     "posy", 
+     50.0
+    ], 
+    [
+     "posx", 
+     450.0
+    ], 
+    [
+     "posy", 
+     50.0
+    ], 
+    [
+     "posx", 
+     450.0
+    ], 
+    [
+     "posy", 
+     450.0
+    ], 
+    [
+     "posx", 
+     50.0
+    ], 
+    [
+     "posy", 
+     450.0
+    ], 
+    [
+     "Left", 
+     -20.0
+    ], 
+    [
+     "Bottom", 
+     -20.0
+    ], 
+    [
+     "Right", 
+     20.0
+    ], 
+    [
+     "Top", 
+     20.0
+    ], 
+    [
+     "Left", 
+     -20.0
+    ], 
+    [
+     "Bottom", 
+     -20.0
+    ], 
+    [
+     "Right", 
+     20.0
+    ], 
+    [
+     "Top", 
+     20.0
+    ], 
+    [
+     "Left", 
+     -20.0
+    ], 
+    [
+     "Bottom", 
+     -20.0
+    ], 
+    [
+     "Right", 
+     20.0
+    ], 
+    [
+     "Top", 
+     20.0
+    ], 
+    [
+     "Left", 
+     -20.0
+    ], 
+    [
+     "Bottom", 
+     -20.0
+    ], 
+    [
+     "Right", 
+     20.0
+    ], 
+    [
+     "Top", 
+     20.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 134
+  }, 
+  "Degrain": {
+   "params": [
+    [
+     "Mode", 
+     0
+    ], 
+    [
+     "Red", 
+     3
+    ], 
+    [
+     "Green", 
+     3
+    ], 
+    [
+     "Blue", 
+     3
+    ], 
+    [
+     "RedMinLevel", 
+     0.0
+    ], 
+    [
+     "GreenMinLevel", 
+     0.0
+    ], 
+    [
+     "BlueMinLevel", 
+     0.0
+    ], 
+    [
+     "RedScale", 
+     1.0
+    ], 
+    [
+     "GreenScale", 
+     1.0
+    ], 
+    [
+     "BlueScale", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 10
+  }, 
+  "Swirl": {
+   "params": [
+    [
+     "Amount", 
+     0.0
+    ], 
+    [
+     "CenterX", 
+     0.5
+    ], 
+    [
+     "CenterY", 
+     0.5
+    ], 
+    [
+     "Diameter", 
+     1.0
+    ], 
+    [
+     "Interpolate", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "RadialBlur": {
+   "params": [
+    [
+     "CenterX", 
+     0.5
+    ], 
+    [
+     "CenterY", 
+     0.5
+    ], 
+    [
+     "Zoom", 
+     1.0
+    ], 
+    [
+     "Angle", 
+     0.0
+    ], 
+    [
+     "Mode", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "SmpteWipe": {
+   "params": [
+    [
+     "SmpteWipeTrans", 
+     0.0
+    ], 
+    [
+     "Type", 
+     1
+    ], 
+    [
+     "Softness", 
+     10.0
+    ], 
+    [
+     "BorderWidth", 
+     0.1
+    ], 
+    [
+     "Reverse", 
+     false
+    ], 
+    [
+     "SoftEdge", 
+     false
+    ], 
+    [
+     "Border", 
+     false
+    ], 
+    [
+     "Modulate", 
+     false
+    ], 
+    [
+     "Shadow", 
+     false
+    ], 
+    [
+     "Spotlight", 
+     false
+    ], 
+    [
+     "Checkerboard", 
+     false
+    ], 
+    [
+     "R", 
+     0.5
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     1.0
+    ], 
+    [
+     "ShadowXOffset", 
+     -25.0
+    ], 
+    [
+     "ShadowYOffset", 
+     -25.0
+    ], 
+    [
+     "ShadowBrightness", 
+     0.5
+    ], 
+    [
+     "SpotlightBrightness", 
+     0.5
+    ], 
+    [
+     "XReplication", 
+     1
+    ], 
+    [
+     "YReplication", 
+     1
+    ], 
+    [
+     "ModulateXFreq", 
+     3.0
+    ], 
+    [
+     "ModulateYFreq", 
+     3.0
+    ], 
+    [
+     "ModulateXWavelength", 
+     40.0
+    ], 
+    [
+     "ModulateYWavelength", 
+     40.0
+    ], 
+    [
+     "ModulateXAmp", 
+     40.0
+    ], 
+    [
+     "ModulateYAmp", 
+     40.0
+    ], 
+    [
+     "XGridSize", 
+     16
+    ], 
+    [
+     "YGridSize", 
+     12
+    ], 
+    [
+     "XPosOffset", 
+     0.0
+    ], 
+    [
+     "YPosOffset", 
+     0.0
+    ], 
+    [
+     "RotationAngle", 
+     0.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input 1", 
+     true, 
+     false
+    ], 
+    [
+     "Input 2", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 31
+  }, 
+  "GaussTimeBlur": {
+   "params": [
+    [
+     "Radius", 
+     2.0
+    ], 
+    [
+     "Accuracy", 
+     60.0
+    ], 
+    [
+     "Period", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "CompositeKeyer": "ERR (-2147024809, 'The parameter is incorrec", 
+  "FadeColor": {
+   "params": [
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "FadeLevel", 
+     0.0
+    ], 
+    [
+     "FadeUpDown", 
+     1
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "EdgeDetect": {
+   "params": [
+    [
+     "DetectType", 
+     0
+    ], 
+    [
+     "MinLevel", 
+     0.0
+    ], 
+    [
+     "Scaling", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "RGBAdjust": {
+   "params": [
+    [
+     "RedGraph", 
+     "<obj>"
+    ], 
+    [
+     "GreenGraph", 
+     "<obj>"
+    ], 
+    [
+     "BlueGraph", 
+     "<obj>"
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "PixelParser": {
+   "params": [
+    [
+     "Pixel", 
+     "pixel"
+    ], 
+    [
+     "Optimize", 
+     false
+    ], 
+    [
+     "a1", 
+     0.0
+    ], 
+    [
+     "a2", 
+     0.0
+    ], 
+    [
+     "a3", 
+     0.0
+    ], 
+    [
+     "b1", 
+     0.0
+    ], 
+    [
+     "b2", 
+     0.0
+    ], 
+    [
+     "b3", 
+     0.0
+    ], 
+    [
+     "c1", 
+     0
+    ], 
+    [
+     "c2", 
+     0
+    ], 
+    [
+     "c3", 
+     0
+    ], 
+    [
+     "Graph", 
+     "<obj>"
+    ]
+   ], 
+   "ports": [
+    [
+     "Input 1", 
+     true, 
+     false
+    ], 
+    [
+     "Input 2", 
+     true, 
+     false
+    ], 
+    [
+     "Input 3", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 12
+  }, 
+  "MatteExtractKeyer": "ERR (-2147024809, 'The parameter is incorrec", 
+  "MinMaxChanFilter": {
+   "params": [
+    [
+     "Width", 
+     3
+    ], 
+    [
+     "Height", 
+     3
+    ], 
+    [
+     "MinMax", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "Resize": {
+   "params": [
+    [
+     "UsePixelSize", 
+     false
+    ], 
+    [
+     "PixWidth", 
+     720
+    ], 
+    [
+     "PixHeight", 
+     486
+    ], 
+    [
+     "PixOffX", 
+     0
+    ], 
+    [
+     "PixOffY", 
+     0
+    ], 
+    [
+     "SclWidth", 
+     100.0
+    ], 
+    [
+     "SclHeight", 
+     100.0
+    ], 
+    [
+     "SclOffX", 
+     0.0
+    ], 
+    [
+     "SclOffY", 
+     0.0
+    ], 
+    [
+     "Filtering", 
+     1
+    ], 
+    [
+     "R", 
+     0.0
+    ], 
+    [
+     "G", 
+     0.0
+    ], 
+    [
+     "B", 
+     0.0
+    ], 
+    [
+     "FlipHorz", 
+     false
+    ], 
+    [
+     "FlipVert", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 15
+  }, 
+  "GrainComp": {
+   "params": [
+    [
+     "Mix", 
+     1.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Image", 
+     true, 
+     false
+    ], 
+    [
+     "Grain", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 1
+  }, 
+  "DirBlur": {
+   "params": [
+    [
+     "Direction", 
+     0.0
+    ], 
+    [
+     "Length", 
+     10.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "ShapeCutter": {
+   "params": [
+    [
+     "Opacity", 
+     1.0
+    ], 
+    [
+     "PreMultiplyRGB", 
+     false
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "Deinterlace": {
+   "params": [
+    [
+     "FilterType", 
+     0
+    ], 
+    [
+     "FieldDominance", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "Dissolve": {
+   "params": [
+    [
+     "DissolveLevel", 
+     0.0
+    ], 
+    [
+     "DissolveInOut", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input 1", 
+     true, 
+     false
+    ], 
+    [
+     "Input 2", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 2
+  }, 
+  "GaussianBlur": {
+   "params": [
+    [
+     "Width", 
+     2.0
+    ], 
+    [
+     "Height", 
+     2.0
+    ], 
+    [
+     "Accuracy", 
+     97.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "Crop": {
+   "params": [
+    [
+     "Left", 
+     0.0
+    ], 
+    [
+     "Bottom", 
+     0.0
+    ], 
+    [
+     "Right", 
+     1920.0
+    ], 
+    [
+     "Top", 
+     1080.0
+    ], 
+    [
+     "MoveToOrigin", 
+     true
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 5
+  }, 
+  "PullDown": {
+   "params": [
+    [
+     "Operation", 
+     0
+    ], 
+    [
+     "A_Frame", 
+     0
+    ], 
+    [
+     "Field_Dominance", 
+     0
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 3
+  }, 
+  "MedianFilter": {
+   "params": [
+    [
+     "Width", 
+     3
+    ], 
+    [
+     "Height", 
+     3
+    ], 
+    [
+     "Tolerance", 
+     0.0
+    ], 
+    [
+     "SearchMode", 
+     4
+    ]
+   ], 
+   "ports": [
+    [
+     "Input", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }, 
+  "ZComp": {
+   "params": [
+    [
+     "FGType", 
+     0
+    ], 
+    [
+     "InvertInputs", 
+     false
+    ], 
+    [
+     "Tolerance", 
+     0.0
+    ], 
+    [
+     "maxz", 
+     100000.0
+    ]
+   ], 
+   "ports": [
+    [
+     "Background", 
+     true, 
+     false
+    ], 
+    [
+     "BG Z Depth", 
+     true, 
+     false
+    ], 
+    [
+     "Foreground", 
+     true, 
+     false
+    ], 
+    [
+     "FG Z Depth", 
+     true, 
+     false
+    ], 
+    [
+     "Obey Matte", 
+     true, 
+     true
+    ], 
+    [
+     "Output", 
+     false, 
+     false
+    ]
+   ], 
+   "n_params": 4
+  }
+ }
+}
