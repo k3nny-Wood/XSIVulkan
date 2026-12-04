@@ -339,7 +339,7 @@ int main() {
         {
             fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("ColorCorrect", {v}, {{"MasterGain", 1.0f}, {"ShadowOffset", 0.1f}});
             float prog[4 * 80];
-            Check(fx::GpuProgramStep(g.nodes[g.output], prog, 80) == 2 + 24 && prog[4] == 3.0f, "Color Correct: two sets are 24 vec4s and the mask names them");
+            Check(fx::GpuProgramStep(g.nodes[g.output], prog, 80) == 2 + 26 && prog[4] == 3.0f, "Color Correct: two sets are 26 vec4s (12 and a curve mask each) and the mask names them");
             Check(fx::GpuProgramStep(g.nodes[g.output], prog, 20) == 0, "Color Correct: too big for the room it has gives nothing");
         }
         {
@@ -387,6 +387,47 @@ int main() {
         Check(fx::ParseTreeText(text, "", g, err, "Tint") && g.output == 2, "a clicked operator the viewport does not reach is ignored");
         Check(fx::ParseTreeText(text, "", g, err, "Gone") && g.output == 2, "a clicked operator that is gone is ignored");
         Check(fx::ParseTreeText(text, "Grayscale", g, err, "Invert") && g.output == 2, "an output named in the settings wins over the click");
+    }
+    {   // curves: FCurve parameters as 64 samples
+        std::string ramp, flip;
+        for (int i = 0; i < 64; ++i) { ramp += std::to_string(i / 63.0f) + (i < 63 ? "," : ""); flip += std::to_string(1.0f - i / 63.0f) + (i < 63 ? "," : ""); }
+        const std::string text =
+            "N\t0\tClipInOp\tVulkanViewport\t\tActive=1;\n"
+            "N\t1\tRGBAdjust\tRGBAdjust\t0,-1\tRedGraph=@id;GreenGraph=@" + flip + ";BlueGraph=@" + ramp + ";\n";
+        fx::Graph g;
+        std::string err;
+        Check(fx::ParseTreeText(text, "", g, err) && g.nodes[1].curves.size() == 2 && !g.nodes[1].curves.count("RedGraph") && g.nodes[1].curves["GreenGraph"].size() == 64, "tree text: curves are read, the default one is left out");
+        const float px[4] = {0.8f, 0.3f, 0.6f, 1.0f};
+        const float* in[1] = {px};
+        float o[4];
+        float* outs[1] = {o};
+        fx::Plan plan = fx::Compile(g);
+        fx::EvalPixel(g, plan.operations[0], in, outs);
+        Check(std::fabs(o[0] - 0.8f) < 1e-5f && std::fabs(o[1] - 0.7f) < 1e-4f && std::fabs(o[2] - 0.6f) < 1e-4f, "RGB Adjust: each channel through its own curve");
+        float prog[4 * 80];
+        Check(fx::GpuProgramStep(g.nodes[1], prog, 80) == 2 + 32 && prog[4] == 6.0f, "RGB Adjust: two curves are 32 vec4s and the mask names them");
+        fx::Graph l;
+        l.Add("Viewport");
+        std::map<std::string, float> none;
+        const int ln = l.Add("LumaAdjust", {0});
+        std::vector<float> dbl;
+        for (int i = 0; i < 64; ++i) dbl.push_back((std::min)(2.0f * i / 63.0f, 1.0f));
+        l.nodes[ln].curves["LumaGraph"] = dbl;
+        l.output = ln;
+        const float dark[4] = {0.1f, 0.2f, 0.1f, 1.0f};
+        const float* in2[1] = {dark};
+        fx::Plan lp = fx::Compile(l);
+        fx::EvalPixel(l, lp.operations[0], in2, outs);
+        Check(std::fabs(o[1] - 0.4f) < 2e-3f && std::fabs(o[0] - 0.2f) < 2e-3f, "Luma Adjust: the luminance doubles and the colour keeps its proportions");
+        fx::Graph h;
+        h.Add("Viewport");
+        const int hn = h.Add("HSVAdjust", {0});
+        std::vector<float> zero(64, 0.0f);
+        h.nodes[hn].curves["SaturationGraph"] = zero;
+        h.output = hn;
+        fx::Plan hp = fx::Compile(h);
+        fx::EvalPixel(h, hp.operations[0], in, outs);
+        Check(std::fabs(o[0] - o[1]) < 1e-4f && std::fabs(o[1] - o[2]) < 1e-4f && std::fabs(o[0] - 0.8f) < 1e-4f, "HSV Adjust: a saturation graph of zero leaves the value (grey)");
     }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;

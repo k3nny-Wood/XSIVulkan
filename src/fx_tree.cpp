@@ -86,7 +86,7 @@ Function VkFxSel(treeName)
 End Function
 
 Function VkFxRead(treeName)
-    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s
+    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks
     Set t = Nothing
     On Error Resume Next
     Set t = Application.Dictionary.GetObject(treeName, False)
@@ -128,6 +128,32 @@ Function VkFxRead(treeName)
             v = p.Value
             On Error GoTo 0
             k = VarType(v)
+            If Not (k = 2 Or k = 3 Or k = 4 Or k = 5 Or k = 11) Then
+                Set fc = Nothing
+                On Error Resume Next
+                Set fc = p.Value
+                On Error GoTo 0
+                If Not (fc Is Nothing) Then
+                    If TypeName(fc) = "FCurve" Then
+                        name = p.ScriptName
+                        ks = ""
+                        On Error Resume Next
+                        If fc.Keys.Count = 2 Then
+                            If fc.Keys(0).Time = 0 And fc.Keys(0).Value = 0 And fc.Keys(1).Time = 30 And fc.Keys(1).Value = 1 Then
+                                If Abs(fc.Eval(15) - 0.5) < 0.002 Then ks = "id"
+                            End If
+                        End If
+                        If ks = "" Then
+                            For j = 0 To 63
+                                ks = ks & Replace(CStr(CDbl(fc.Eval(j * 30 / 63))), ",", ".")
+                                If j < 63 Then ks = ks & ","
+                            Next
+                        End If
+                        On Error GoTo 0
+                        line = line & name & "=@" & ks & ";"
+                    End If
+                End If
+            End If
             If k = 2 Or k = 3 Or k = 4 Or k = 5 Or k = 11 Then
                 name = p.ScriptName
                 If seen.Exists(name) Then
@@ -278,7 +304,7 @@ std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output)
         const fx::Node& n = graph.nodes[i];
         o << i << ": " << n.type << (n.active ? "" : " (inactive)") << " <-";
         for (int u : n.inputs) o << ' ' << u;
-        o << "  [" << n.params.size() << " parameters]\n";
+        o << "  [" << n.params.size() << " parameters, " << n.curves.size() << " curves]\n";
     }
     o << "output: " << graph.output << "\n";
     const fx::Plan plan = fx::Compile(graph);

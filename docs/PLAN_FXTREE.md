@@ -290,3 +290,17 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
   a size in pixels (UsePixelSize) is not shown. The temporary selection log line and the views listing are gone from the selection poll.
 - Open: LensFlare, curve parameters (RGBAdjust, LumaAdjust, CMYAdjust, the graphs of HSVAdjust and the curves of ColorCorrect: an FCurve can be baked
   into a 1D table), "Obey Matte" inputs, FadeColor, a way to compare with the real FX Tree's output.
+
+## 16. Step 5, second part (2026-12-04): curves
+
+- An FCurve parameter is read through the object model (`FCurve.Eval`, time 0..30 is input 0..1, values 0..1) as 64 samples: `name=@v0,v1,...` in the
+  tree text; the untouched default straight line is sent as `@id` and left out. `Node::curves` holds them.
+- GPU: a curve is 16 vec4s in the program buffer after its operator's settings, in the order of the bits of a mask vec4 (so only the curves that
+  exist cost room); `curveAt` interpolates linearly. Program room per frame is 16384 vec4s.
+- Operators: `RGBAdjust` (out = curve(in) per channel), `LumaAdjust` (the colour is scaled so its luminance becomes curve(luminance); `Mode` is not read),
+  `CMYAdjust` (the complements go through the curves), `HSVAdjust` (R/G/B graphs after gain/offset/gamma, then L, then hue -> hue and saturation ->
+  saturation in HSV), `ColorCorrect` (R/G/B curves after the contrast, L after its contrast, before the levels; the three region curves are the real
+  weights of the shadow / midtone / highlight sets, the smoothstep guess is only a fallback).
+- Still models: where in the chain a curve sits, what the L curve and the HSV graphs index. Not applied: Suppress / HR..LB graphs of HSV Adjust, Obey Matte.
+- Checked: `fx_test` (curve parsing, RGB / Luma / HSV adjust values, packing size), `interop_test` (flipping curves equal Invert, through RGB Adjust and
+  through Color Correct), and a real tree read in xsibatch (curves counted per operator).

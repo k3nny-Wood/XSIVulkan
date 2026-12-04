@@ -2,16 +2,56 @@
 // One run of fused per-pixel FX Tree nodes (src/fx_graph.cpp, GpuProgramStep): a small program read from a buffer. p[0] = (width,
 // height, where the program starts in vec4s, which register is written out). The program: (steps, inputs) first, then per step a head
 // (kind, destination register, register A, register B) and the settings. Registers 0.. are the inputs, then one per step.
-// The alpha is left alone (the picture's alpha carries the glass flag, see fx_half.frag).
+// The alpha is left alone (the picture's alpha carries the coverage, see fx_half.frag).
+// Curves are 64 samples of an input 0..1, 16 vec4s each, laid out after the settings in the order of the bits of a mask vec4.
 #include "fx.glsl"
 layout(std430, set = 1, binding = 9) readonly buffer Program { vec4 d[]; } prog;
 
 const vec3 kLuma = vec3(0.3, 0.59, 0.11);
 
-// One Color Correct set (src/fx_graph.cpp ApplyCcSet, same arithmetic): 12 vec4s at `at`.
+float curveAt(int at, float x) {
+    const float f = clamp(x, 0.0, 1.0) * 63.0;
+    const int i = min(int(f), 62), j = i + 1;
+    const float a = prog.d[at + (i >> 2)][i & 3], b = prog.d[at + (j >> 2)][j & 3];
+    return a + (b - a) * (f - float(i));
+}
+// where the curve of bit `bit` starts: after `first`, one block for each lower bit that is set in the mask
+int curveStart(int first, int mask, int bit) { return first + 16 * bitCount(mask & ((1 << bit) - 1)); }
+
+vec3 rgbToHsv(vec3 c) {
+    const float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b)), d = mx - mn;
+    float h = 0.0;
+    if (d > 1e-6) {
+        if (mx == c.r) h = mod((c.g - c.b) / d, 6.0);
+        else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+        else h = (c.r - c.g) / d + 4.0;
+        h /= 6.0;
+        if (h < 0.0) h += 1.0;
+    }
+    return vec3(h, mx > 1e-6 ? d / mx : 0.0, mx);
+}
+vec3 hsvToRgb(vec3 h) {
+    const float hh = (h.x - floor(h.x)) * 6.0, f = hh - floor(hh), p = h.z * (1.0 - h.y), q = h.z * (1.0 - h.y * f), t = h.z * (1.0 - h.y * (1.0 - f));
+    const int i = int(hh) % 6;
+    if (i == 0) return vec3(h.z, t, p);
+    if (i == 1) return vec3(q, h.z, p);
+    if (i == 2) return vec3(p, h.z, t);
+    if (i == 3) return vec3(p, q, h.z);
+    if (i == 4) return vec3(t, p, h.z);
+    return vec3(h.z, p, q);
+}
+// the luminance through a curve: the colour is scaled so that its luminance becomes the curve's value
+vec3 lumaThrough(int curve, vec3 c) {
+    const float l = dot(c, kLuma), l2 = curveAt(curve, l);
+    return l > 1e-5 ? c * (l2 / l) : vec3(l2);
+}
+
+// One Color Correct set (src/fx_graph.cpp ApplyCcSet, same arithmetic): 12 vec4s at `at`, then a mask of its curves (R, G, B, L) and the curves.
 float ccLevels(vec4 lv, float v) { return lv.z + (v - lv.x) / max(lv.y - lv.x, 1e-6) * (lv.w - lv.z); }
+int ccSize(int at) { return 13 + 16 * bitCount(int(prog.d[at + 12].x + 0.5)); }
 vec3 ccSet(int at, vec3 inC) {
     const vec4 m0 = prog.d[at], m1 = prog.d[at + 1], m2 = prog.d[at + 2], g = prog.d[at + 3], lc = prog.d[at + 4], cg = prog.d[at + 5], co = prog.d[at + 6], ct = prog.d[at + 7];
+    const int curveMask = int(prog.d[at + 12].x + 0.5), first = at + 13;
     const vec3 c = vec3(dot(inC, vec3(m0.x, m1.x, m2.x)), dot(inC, vec3(m0.y, m1.y, m2.y)), dot(inC, vec3(m0.z, m1.z, m2.z)));
     const float angle = radians(m0.w), ca = cos(angle), sa = sin(angle), k = (1.0 - ca) / 3.0, r3 = 0.57735027 * sa;
     const vec3 h = vec3(dot(c, vec3(ca + k, k - r3, k + r3)), dot(c, vec3(k + r3, ca + k, k - r3)), dot(c, vec3(k - r3, k + r3, ca + k)));
@@ -20,8 +60,10 @@ vec3 ccSet(int at, vec3 inC) {
     const vec3 gamma = vec3(lc.y, lc.z, lc.w);
     v = pow(max(v * cg.xyz + co.xyz, vec3(0.0)), 1.0 / max(gamma, vec3(1e-4)));
     v = (v - 0.5) * (1.0 + ct.xyz) + 0.5;
+    for (int i = 0; i < 3; ++i) if ((curveMask & (1 << i)) != 0) v[i] = curveAt(curveStart(first, curveMask, i), v[i]);
     v = pow(max(v * g.z + g.w, vec3(0.0)), vec3(1.0 / max(g.y, 1e-4)));
     v = (v - 0.5) * (1.0 + lc.x) + 0.5;
+    if ((curveMask & 8) != 0) { const int s = curveStart(first, curveMask, 3); v = vec3(curveAt(s, v.x), curveAt(s, v.y), curveAt(s, v.z)); }
     v = vec3(ccLevels(prog.d[at + 8], v.x), ccLevels(prog.d[at + 9], v.y), ccLevels(prog.d[at + 10], v.z));
     return vec3(ccLevels(prog.d[at + 11], v.x), ccLevels(prog.d[at + 11], v.y), ccLevels(prog.d[at + 11], v.z));
 }
@@ -47,28 +89,64 @@ void main() {
         else if (kind == 4) { o.rgb = vec3(dot(A.rgb, prog.d[at + 1].xyz)); used = 2; }
         else if (kind == 5) {
             const vec4 p1 = prog.d[at + 1];
-            const float a = p1.x * (p1.y != 0.0 ? (B.a > 1.5 ? B.a - 2.0 : B.a) : 1.0);
-            o.rgb = (p1.y != 0.0 ? B.rgb : prog.d[at + 2].xyz) * a + A.rgb * (1.0 - a);
+            const float a2 = p1.x * (p1.y != 0.0 ? (B.a > 1.5 ? B.a - 2.0 : B.a) : 1.0);
+            o.rgb = (p1.y != 0.0 ? B.rgb : prog.d[at + 2].xyz) * a2 + A.rgb * (1.0 - a2);
             used = 3;
         }
         else if (kind == 6) { const vec4 p1 = prog.d[at + 1]; o.rgb = A.rgb + (dot(A.rgb, kLuma) * p1.xyz - A.rgb) * p1.w; used = 2; }
-        else if (kind == 7) {
-            o.rgb = pow(max(A.rgb * prog.d[at + 2].xyz + prog.d[at + 3].xyz, vec3(0.0)), 1.0 / max(prog.d[at + 1].xyz, vec3(1e-4)));
-            used = 4;
+        else if (kind == 7) {      // HSV Adjust: gamma, gain, offset, then the curves R, G, B, L, hue, saturation
+            vec3 v = pow(max(A.rgb * prog.d[at + 2].xyz + prog.d[at + 3].xyz, vec3(0.0)), 1.0 / max(prog.d[at + 1].xyz, vec3(1e-4)));
+            const int mask = int(prog.d[at + 4].x + 0.5), first = at + 5;
+            for (int i = 0; i < 3; ++i) if ((mask & (1 << i)) != 0) v[i] = curveAt(curveStart(first, mask, i), v[i]);
+            if ((mask & 8) != 0) v = lumaThrough(curveStart(first, mask, 3), v);
+            if ((mask & 48) != 0) {
+                vec3 hsv = rgbToHsv(v);
+                if ((mask & 16) != 0) hsv.x = curveAt(curveStart(first, mask, 4), hsv.x);
+                if ((mask & 32) != 0) hsv.y = curveAt(curveStart(first, mask, 5), hsv.y);
+                v = hsvToRgb(hsv);
+            }
+            o.rgb = v;
+            used = 5 + 16 * bitCount(mask);
         }
         else if (kind == 8) {
             const int mask = int(prog.d[at + 1].x + 0.5);
+            const bool regions = prog.d[at + 1].y > 0.5;
             const float l = dot(A.rgb, kLuma);
-            const float ws = 1.0 - smoothstep(0.0, 0.5, l), wh = smoothstep(0.5, 1.0, l), wm = max(1.0 - ws - wh, 0.0);
             vec3 acc = A.rgb;
-            const int master = at + 2;
-            int set = master + ((mask & 1) != 0 ? 12 : 0);
-            int count = (mask & 1) != 0 ? 1 : 0;
-            if ((mask & 2) != 0) { acc += ws * (ccSet(set, A.rgb) - A.rgb); set += 12; ++count; }
-            if ((mask & 4) != 0) { acc += wm * (ccSet(set, A.rgb) - A.rgb); set += 12; ++count; }
-            if ((mask & 8) != 0) { acc += wh * (ccSet(set, A.rgb) - A.rgb); set += 12; ++count; }
+            int set = at + 2;
+            const int master = set;
+            int total = 2;
+            if ((mask & 1) != 0) { const int size = ccSize(set); set += size; total += size; }
+            float w[3];
+            w[0] = 1.0 - smoothstep(0.0, 0.5, l); w[2] = smoothstep(0.5, 1.0, l); w[1] = max(1.0 - w[0] - w[2], 0.0);
+            // the sets after the master, and where the region curves lie behind them
+            int sets = set;
+            for (int i = 1; i < 4; ++i) if ((mask & (1 << i)) != 0) sets += ccSize(sets);
+            if (regions) for (int i = 0; i < 3; ++i) w[i] = curveAt(sets + 16 * i, l);
+            for (int i = 1; i < 4; ++i) {
+                if ((mask & (1 << i)) == 0) continue;
+                acc += w[i - 1] * (ccSet(set, A.rgb) - A.rgb);
+                const int size = ccSize(set);
+                set += size; total += size;
+            }
+            if (regions) total += 48;
             o.rgb = (mask & 1) != 0 ? ccSet(master, acc) : acc;
-            used = 2 + 12 * count;
+            used = total;
+        }
+        else if (kind == 9) {      // RGB Adjust
+            const int mask = int(prog.d[at + 1].x + 0.5);
+            for (int i = 0; i < 3; ++i) if ((mask & (1 << i)) != 0) o.rgb[i] = curveAt(curveStart(at + 2, mask, i), A.rgb[i]);
+            used = 2 + 16 * bitCount(mask);
+        }
+        else if (kind == 10) {     // Luma Adjust
+            const int mask = int(prog.d[at + 1].x + 0.5);
+            if ((mask & 1) != 0) o.rgb = lumaThrough(at + 2, A.rgb);
+            used = 2 + 16 * bitCount(mask);
+        }
+        else if (kind == 11) {     // CMY Adjust: the complements go through the curves
+            const int mask = int(prog.d[at + 1].x + 0.5);
+            for (int i = 0; i < 3; ++i) if ((mask & (1 << i)) != 0) o.rgb[i] = 1.0 - curveAt(curveStart(at + 2, mask, i), 1.0 - A.rgb[i]);
+            used = 2 + 16 * bitCount(mask);
         }
         r[dst] = o;
         at += used;

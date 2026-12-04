@@ -770,6 +770,28 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 Check(mirrored.c[1] > 40 && mirrored.c[0] <= 3, "Resize with a horizontal flip: the green wall is on the left now");
                 f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
             }
+            {   // curves on the GPU: an RGB Adjust whose curves flip the picture equals Invert
+                auto run = [&](fx::Graph& gr) { f.post.fxGraph = &gr; ++f.post.fxVersion; draw(walls); return at(-0.5f, 0.0f); };
+                std::vector<float> flip;
+                for (int i = 0; i < 64; ++i) flip.push_back(1.0f - float(i) / 63.0f);
+                fx::Graph a, b;
+                {
+                    const int v = a.Add("Viewport");
+                    a.output = a.Add("RGBAdjust", {v});
+                    for (const char* name : {"RedGraph", "GreenGraph", "BlueGraph"}) a.nodes[a.output].curves[name] = flip;
+                    b.output = b.Add("Invert", {b.Add("Viewport")});
+                }
+                const Px viaCurves = run(a), inverted = run(b);
+                Check(abs(int(viaCurves.c[0]) - int(inverted.c[0])) <= 3 && abs(int(viaCurves.c[1]) - int(inverted.c[1])) <= 3 && abs(int(viaCurves.c[2]) - int(inverted.c[2])) <= 3, "GPU RGB Adjust with flipping curves equals Invert");
+                fx::Graph cc;       // the same through Color Correct's master curves: they sit before the levels, so it is the same flip
+                {
+                    cc.output = cc.Add("ColorCorrect", {cc.Add("Viewport")});
+                    for (const char* name : {"MasterRCurve", "MasterGCurve", "MasterBCurve"}) cc.nodes[cc.output].curves[name] = flip;
+                }
+                const Px viaCc = run(cc);
+                Check(abs(int(viaCc.c[0]) - int(inverted.c[0])) <= 4 && abs(int(viaCc.c[1]) - int(inverted.c[1])) <= 4 && abs(int(viaCc.c[2]) - int(inverted.c[2])) <= 4, "GPU Color Correct with flipping master curves equals Invert");
+                f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+            }
         }
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);

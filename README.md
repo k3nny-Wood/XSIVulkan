@@ -217,7 +217,10 @@ correction come after, unless *Tone map and color correction after the tree* is 
   button is not readable from scripts. Name an operator in the settings to override the click.
 - Running now (on the GPU, runs of them in one pass): `Invert`, `Grayscale`, `Over`, `Tint` (mode 0), `HSVAdjust` (gamma, gain, offset per
   channel), `ColorCorrect` (master and the shadow / midtone / highlight sets), and the output operator. The maths of the last four is a
-  model of Softimage's, not a copy (see section 11 of `docs/PLAN_FXTREE.md`); their curves and the "Obey Matte" inputs are not read.
+  model of Softimage's, not a copy (see section 11 of `docs/PLAN_FXTREE.md`). Their curves are read (a curve is baked into 64 samples): the red /
+  green / blue / luminance graphs and hue and saturation graphs of `HSVAdjust`, the curves of `ColorCorrect` and its shadow / midtone / highlight
+  region curves (the real weights), and `RGBAdjust`, `LumaAdjust` and `CMYAdjust` (all curves). HSV Adjust's hue- and luminance-indexed graphs
+  (Suppress, HR..LB) are not applied. The "Obey Matte" inputs are not applied.
   Also the neighbourhood operators `GaussianBlur`, `BoxBlur`, `FastBlur`, `QuarticBlur`, `DirBlur` and `SharpenFilter` (two line passes, or one for
   the directional blur). Sizes are pixels of the viewport picture, whatever size the tree itself is set to.
   `DepthOfField` uses the viewport's own depth (its Z Depth input is ignored): nearfocus / farfocus are the range in focus in scene units,

@@ -1505,7 +1505,7 @@ struct FxState : fx::Backend {
     std::vector<VkDescriptorSet> runSets;      // for runs with several inputs, reused frame after frame
     size_t runCursor = 0;
     uint32_t programAt = 0;                    // vec4s of the buffer used so far this frame
-    static constexpr uint32_t kProgramVec4 = 4096;
+    static constexpr uint32_t kProgramVec4 = 16384;
 
     int tempImage = 0;                         // between the two passes of a filter
 
@@ -1587,8 +1587,8 @@ struct FxState : fx::Backend {
         };
         int steps = 0;
         for (int k = 0; known && k < count; ++k) {
-            float step[4 * 60] = {};
-            const int vec4s = fx::GpuProgramStep(g.nodes[op.nodes[k]], step, 60);
+            float step[4 * 600] = {};
+            const int vec4s = fx::GpuProgramStep(g.nodes[op.nodes[k]], step, 600);
             if (vec4s <= 0) { known = false; break; }
             const std::vector<int>& ports = op.nodeInputs[k];
             step[1] = float(nIn + k);

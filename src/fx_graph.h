@@ -15,6 +15,7 @@ struct Node {
     bool active = true;               // an inactive node passes its first input through
     std::vector<int> inputs;          // by port: the upstream node's index, -1 not connected
     std::map<std::string, float> params;
+    std::map<std::string, std::vector<float>> curves;   // FCurve parameters, 64 samples of input 0..1 (an unchanged default curve is left out)
     float Get(const char* name, float fallback) const { auto i = params.find(name); return i == params.end() ? fallback : i->second; }
 };
 

@@ -70,21 +70,94 @@ static void EvalTint(const float* const* in, const Node& n, float* out) {
 }
 static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
 
-// HSV Adjust's three-channel part: per channel c * gain + offset, then the gamma. (Its curves are not read.)
+// ---- curves --------------------------------------------------------------------------------------------------------------------------
+// An FCurve parameter arrives as 64 samples of its input 0..1 (fx_tree.cpp); one that is still the default straight line is not stored.
+static const std::vector<float>* CurveOf(const Node& n, const std::string& name) {
+    auto i = n.curves.find(name);
+    return i == n.curves.end() ? nullptr : &i->second;
+}
+static float CurveAt(const std::vector<float>& c, float x) {
+    const float f = (std::min)((std::max)(x, 0.0f), 1.0f) * 63.0f;
+    const int i = (std::min)(int(f), 62);
+    return c[i] + (c[i + 1] - c[i]) * (f - float(i));
+}
+static void RgbToHsv(const float* c, float* h) {
+    const float mx = (std::max)(c[0], (std::max)(c[1], c[2])), mn = (std::min)(c[0], (std::min)(c[1], c[2])), d = mx - mn;
+    float hue = 0.0f;
+    if (d > 1e-6f) {
+        if (mx == c[0]) hue = std::fmod((c[1] - c[2]) / d, 6.0f);
+        else if (mx == c[1]) hue = (c[2] - c[0]) / d + 2.0f;
+        else hue = (c[0] - c[1]) / d + 4.0f;
+        hue /= 6.0f;
+        if (hue < 0.0f) hue += 1.0f;
+    }
+    h[0] = hue; h[1] = mx > 1e-6f ? d / mx : 0.0f; h[2] = mx;
+}
+static void HsvToRgb(const float* h, float* c) {
+    const float hh = (h[0] - std::floor(h[0])) * 6.0f, f = hh - std::floor(hh), p = h[2] * (1.0f - h[1]), q = h[2] * (1.0f - h[1] * f), t = h[2] * (1.0f - h[1] * (1.0f - f));
+    switch (int(hh) % 6) {
+        case 0: c[0] = h[2]; c[1] = t; c[2] = p; break;
+        case 1: c[0] = q; c[1] = h[2]; c[2] = p; break;
+        case 2: c[0] = p; c[1] = h[2]; c[2] = t; break;
+        case 3: c[0] = p; c[1] = q; c[2] = h[2]; break;
+        case 4: c[0] = t; c[1] = p; c[2] = h[2]; break;
+        default: c[0] = h[2]; c[1] = p; c[2] = q; break;
+    }
+}
+// luminance through a curve: the colour is scaled so its luminance becomes curve(luminance)
+static void LumaThrough(const std::vector<float>& curve, float* c) {
+    const float l = Luma(c), l2 = CurveAt(curve, l);
+    if (l > 1e-5f) { const float k = l2 / l; for (int i = 0; i < 3; ++i) c[i] *= k; }
+    else for (int i = 0; i < 3; ++i) c[i] = l2;
+}
+
+// HSV Adjust: per channel c * gain + offset, then the gamma; the red / green / blue and luminance graphs; the hue and saturation graphs
+// (hue -> hue, saturation -> saturation). Its graphs that are indexed by hue or luminance (Suppress, HR.., LR..) are not applied.
+static const char* const kHsvCurves[4] = {"RGraph", "GGraph", "BGraph", "LGraph"};
 static void EvalHsvAdjust(const float* const* in, const Node& n, float* out) {
     static const char* const gam[3] = {"RGamma", "GGamma", "BGamma"}, *const gai[3] = {"RGain", "GGain", "BGain"}, *const off[3] = {"ROffset", "GOffset", "BOffset"};
     for (int c = 0; c < 3; ++c) {
         const float v = in[0][c] * n.Get(gai[c], 1.0f) + n.Get(off[c], 0.0f);
         out[c] = std::pow((std::max)(v, 0.0f), 1.0f / (std::max)(n.Get(gam[c], 1.0f), 1e-4f));
+        if (const std::vector<float>* k = CurveOf(n, kHsvCurves[c])) out[c] = CurveAt(*k, out[c]);
+    }
+    if (const std::vector<float>* k = CurveOf(n, kHsvCurves[3])) LumaThrough(*k, out);
+    const std::vector<float>* hue = CurveOf(n, "HueGraph");
+    const std::vector<float>* sat = CurveOf(n, "SaturationGraph");
+    if (hue || sat) {
+        float h[3];
+        RgbToHsv(out, h);
+        if (hue) h[0] = CurveAt(*hue, h[0]);
+        if (sat) h[1] = CurveAt(*sat, h[1]);
+        HsvToRgb(h, out);
     }
     out[3] = in[0][3];
 }
 
+// RGB Adjust: each channel through its graph. Luma Adjust: the luminance through its graph. CMY Adjust: the complement of each channel
+// (cyan = 1 - red) through its graph. (A model: Luma Adjust's Mode is not read.)
+static void EvalRgbAdjust(const float* const* in, const Node& n, float* out) {
+    static const char* const names[3] = {"RedGraph", "GreenGraph", "BlueGraph"};
+    for (int c = 0; c < 3; ++c) { const std::vector<float>* k = CurveOf(n, names[c]); out[c] = k ? CurveAt(*k, in[0][c]) : in[0][c]; }
+    out[3] = in[0][3];
+}
+static void EvalLumaAdjust(const float* const* in, const Node& n, float* out) {
+    for (int c = 0; c < 4; ++c) out[c] = in[0][c];
+    if (const std::vector<float>* k = CurveOf(n, "LumaGraph")) LumaThrough(*k, out);
+}
+static void EvalCmyAdjust(const float* const* in, const Node& n, float* out) {
+    static const char* const names[3] = {"CyanGraph", "MagentaGraph", "YellowGraph"};
+    for (int c = 0; c < 3; ++c) { const std::vector<float>* k = CurveOf(n, names[c]); out[c] = k ? 1.0f - CurveAt(*k, 1.0f - in[0][c]) : in[0][c]; }
+    out[3] = in[0][3];
+}
+
 // ---- Color Correct --------------------------------------------------------------------------------------------------------------
-// Four sets of settings: Master, and Shadow / Midtone / Highlight which weigh in by the pixel's luminance. Each set packs into 12 vec4s
-// (48 floats, below) that the GPU reads as they are. One set does, in order: the 3x3 channel mix, the hue shift (degrees) and the
-// saturation, Gain (c * (1 + Gain)) and Offset (+), then per channel gamma / gain / offset / contrast, the same for L on all three
-// channels, and last the levels (min in, max in, min out, max out) of each channel and of L. (Their curves are not read.)
+// Four sets of settings: Master, and Shadow / Midtone / Highlight which weigh in by the pixel's luminance through the operator's own region
+// curves (ShadowRegion.. ; the defaults are 1 -> 0.275 -> 0, 0 -> 1 -> 0 and 0 -> 0.275 -> 1 over luminance 0..1). Each set packs into 12 vec4s
+// (48 floats, below) that the GPU reads as they are, plus its R, G, B and L curves. One set does, in order: the 3x3 channel mix, the hue
+// shift (degrees) and the saturation, Gain (c * (1 + Gain)) and Offset (+), then per channel gamma / gain / offset / contrast and its
+// curve, the same for L on all three channels (its curve applied to each channel), and last the levels (min in, max in,
+// min out, max out) of each channel and of L.
 static const char* const kCcSuffix[48] = {
     "RtoR", "RtoG", "RtoB", "HueShift", "GtoR", "GtoG", "GtoB", "SatLevel", "BtoR", "BtoG", "BtoB", "Offset",
     "Gain", "LGamma", "LGain", "LOffset", "LContrast", "RGamma", "GGamma", "BGamma", "RGain", "GGain", "BGain", nullptr,
@@ -97,8 +170,14 @@ static const float kCcDefault[48] = {
     0, 0, 0, 0, 0, 0, 0, 0,
     0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
 static const char* const kCcSets[4] = {"Master", "Shadow", "Midtone", "Highlight"};
+static const char* const kCcCurve[4] = {"RCurve", "GCurve", "BCurve", "LCurve"};
 
-// Packs the set into out[48]; false when every setting is at its default (the set does nothing).
+// The curves of one set (R, G, B, L): null when it has none that differs from the default.
+static void CcCurves(const Node& n, int set, const std::vector<float>* out[4]) {
+    for (int i = 0; i < 4; ++i) out[i] = CurveOf(n, std::string(kCcSets[set]) + kCcCurve[i]);
+}
+
+// Packs the set into out[48]; false when the set does nothing (every setting at its default and no curve).
 static bool PackCcSet(const Node& n, int set, float* out) {
     bool changed = false;
     for (int i = 0; i < 48; ++i) {
@@ -107,6 +186,9 @@ static bool PackCcSet(const Node& n, int set, float* out) {
         out[i] = n.Get((std::string(kCcSets[set]) + kCcSuffix[i]).c_str(), kCcDefault[i]);
         if (out[i] != kCcDefault[i]) changed = true;
     }
+    const std::vector<float>* c[4];
+    CcCurves(n, set, c);
+    for (int i = 0; i < 4; ++i) if (c[i]) changed = true;
     return changed;
 }
 
@@ -116,7 +198,7 @@ static float Smooth(float a, float b, float x) {
 }
 
 // One set on one colour (the model above; the GLSL in shaders/fx_pixel.frag is the same arithmetic).
-static void ApplyCcSet(const float* s, const float* in, float* out) {
+static void ApplyCcSet(const float* s, const std::vector<float>* const* curve, const float* in, float* out) {
     float c[3] = {in[0] * s[0] + in[1] * s[4] + in[2] * s[8], in[0] * s[1] + in[1] * s[5] + in[2] * s[9], in[0] * s[2] + in[1] * s[6] + in[2] * s[10]};
     const float angle = s[3] * 3.14159265f / 180.0f, ca = std::cos(angle), sa = std::sin(angle), k = (1.0f - ca) / 3.0f, r3 = 0.57735027f * sa;
     const float h[3] = {c[0] * (ca + k) + c[1] * (k - r3) + c[2] * (k + r3), c[0] * (k + r3) + c[1] * (ca + k) + c[2] * (k - r3), c[0] * (k - r3) + c[1] * (k + r3) + c[2] * (ca + k)};
@@ -126,8 +208,10 @@ static void ApplyCcSet(const float* s, const float* in, float* out) {
         v = v * (1.0f + s[12]) + s[11];
         v = std::pow((std::max)(v * s[20 + i] + s[24 + i], 0.0f), 1.0f / (std::max)(s[17 + i], 1e-4f));
         v = (v - 0.5f) * (1.0f + s[28 + i]) + 0.5f;
+        if (curve[i]) v = CurveAt(*curve[i], v);
         v = std::pow((std::max)(v * s[14] + s[15], 0.0f), 1.0f / (std::max)(s[13], 1e-4f));
         v = (v - 0.5f) * (1.0f + s[16]) + 0.5f;
+        if (curve[3]) v = CurveAt(*curve[3], v);
         const float* lv = s + 32 + 4 * i;
         v = lv[2] + (v - lv[0]) / (std::max)(lv[1] - lv[0], 1e-6f) * (lv[3] - lv[2]);
         const float* ll = s + 44;
@@ -136,19 +220,30 @@ static void ApplyCcSet(const float* s, const float* in, float* out) {
     }
 }
 
+static const char* const kCcRegion[3] = {"ShadowRegion", "MidtoneRegion", "HighlightRegion"};
+static bool CcRegions(const Node& n, const std::vector<float>* out[3]) {
+    for (int i = 0; i < 3; ++i) out[i] = CurveOf(n, kCcRegion[i]);
+    return out[0] && out[1] && out[2];
+}
+
 static void EvalColorCorrect(const float* const* in, const Node& n, float* out) {
     float set[4][48];
     bool on[4];
-    for (int i = 0; i < 4; ++i) on[i] = PackCcSet(n, i, set[i]);
-    const float l = Luma(in[0]), ws = 1.0f - Smooth(0.0f, 0.5f, l), wh = Smooth(0.5f, 1.0f, l), w[3] = {ws, (std::max)(1.0f - ws - wh, 0.0f), wh};
+    const std::vector<float>* curves[4][4];
+    for (int i = 0; i < 4; ++i) { on[i] = PackCcSet(n, i, set[i]); CcCurves(n, i, curves[i]); }
+    const std::vector<float>* region[3];
+    const float l = Luma(in[0]);
+    float w[3];
+    if (CcRegions(n, region)) for (int i = 0; i < 3; ++i) w[i] = CurveAt(*region[i], l);
+    else { const float ws = 1.0f - Smooth(0.0f, 0.5f, l), wh = Smooth(0.5f, 1.0f, l); w[0] = ws; w[1] = (std::max)(1.0f - ws - wh, 0.0f); w[2] = wh; }
     float acc[3] = {in[0][0], in[0][1], in[0][2]};
     for (int i = 1; i < 4; ++i) {
         if (!on[i]) continue;
         float t[3];
-        ApplyCcSet(set[i], in[0], t);
+        ApplyCcSet(set[i], curves[i], in[0], t);
         for (int c = 0; c < 3; ++c) acc[c] += w[i - 1] * (t[c] - in[0][c]);
     }
-    if (on[0]) ApplyCcSet(set[0], acc, out);
+    if (on[0]) ApplyCcSet(set[0], curves[0], acc, out);
     else for (int c = 0; c < 3; ++c) out[c] = acc[c];
     out[3] = in[0][3];
 }
@@ -167,6 +262,9 @@ static const OpDef kOps[] = {
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
     {"HSVAdjust", Kind::Pixel, 1, EvalHsvAdjust, nullptr},
     {"ColorCorrect", Kind::Pixel, 1, EvalColorCorrect, nullptr},
+    {"RGBAdjust", Kind::Pixel, 1, EvalRgbAdjust, nullptr},
+    {"LumaAdjust", Kind::Pixel, 1, EvalLumaAdjust, nullptr},
+    {"CMYAdjust", Kind::Pixel, 1, EvalCmyAdjust, nullptr},
     {"GaussianBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"BoxBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"FastBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
@@ -287,23 +385,75 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
         return count;
     }
     if (t == "Tint") { if (!need(1)) return 0; out[0] = 6; v4(1, n.Get("R", 1.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("MixLevel", 1.0f)); return count; }
+    // a curve is 16 vec4s (64 floats); the curves of an operator follow its other settings, in the order of the bits of a mask vec4
+    auto curves = [&](const char* const* names, int count, int maskAt, int firstAt, float* outMask) -> int {
+        int mask = 0, at = firstAt;
+        for (int i = 0; i < count; ++i) {
+            const std::vector<float>* c = CurveOf(n, names[i]);
+            if (!c) continue;
+            mask |= 1 << i;
+            if (cap >= at + 16) std::memcpy(out + 4 * at, c->data(), 64 * sizeof(float));
+            at += 16;
+        }
+        v4(maskAt, float(mask), 0, 0, 0);
+        (void)outMask;
+        return at;
+    };
+    static const char* const hsvNames[6] = {"RGraph", "GGraph", "BGraph", "LGraph", "HueGraph", "SaturationGraph"};
+    static const char* const rgbNames[3] = {"RedGraph", "GreenGraph", "BlueGraph"};
+    static const char* const lumaNames[1] = {"LumaGraph"};
+    static const char* const cmyNames[3] = {"CyanGraph", "MagentaGraph", "YellowGraph"};
     if (t == "HSVAdjust") {
-        if (!need(3)) return 0;
+        int used = 0;
+        for (int i = 0; i < 6; ++i) if (CurveOf(n, hsvNames[i])) ++used;
+        if (!need(4 + 16 * used)) return 0;
         out[0] = 7;
         v4(1, n.Get("RGamma", 1.0f), n.Get("GGamma", 1.0f), n.Get("BGamma", 1.0f), 0);
         v4(2, n.Get("RGain", 1.0f), n.Get("GGain", 1.0f), n.Get("BGain", 1.0f), 0);
         v4(3, n.Get("ROffset", 0.0f), n.Get("GOffset", 0.0f), n.Get("BOffset", 0.0f), 0);
+        curves(hsvNames, 6, 4, 5, nullptr);
+        return count;
+    }
+    struct Simple { const char* type; int kind; const char* const* names; int n; };
+    for (const Simple& sm : {Simple{"RGBAdjust", 9, rgbNames, 3}, Simple{"LumaAdjust", 10, lumaNames, 1}, Simple{"CMYAdjust", 11, cmyNames, 3}}) {
+        if (t != sm.type) continue;
+        int used = 0;
+        for (int i = 0; i < sm.n; ++i) if (CurveOf(n, sm.names[i])) ++used;
+        if (!need(1 + 16 * used)) return 0;
+        out[0] = float(sm.kind);
+        curves(sm.names, sm.n, 1, 2, nullptr);
         return count;
     }
     if (t == "ColorCorrect") {
         float sets[4][48];
-        int mask = 0, used = 0;
-        for (int i = 0; i < 4; ++i) if (PackCcSet(n, i, sets[i])) { mask |= 1 << i; ++used; }
-        if (!need(1 + 12 * used)) return 0;
+        int mask = 0, size = 2;
+        std::vector<int> curveCount(4, 0);
+        for (int i = 0; i < 4; ++i) if (PackCcSet(n, i, sets[i])) {
+            mask |= 1 << i;
+            const std::vector<float>* c[4];
+            CcCurves(n, i, c);
+            for (int k = 0; k < 4; ++k) if (c[k]) ++curveCount[i];
+            size += 13 + 16 * curveCount[i];
+        }
+        const std::vector<float>* region[3];
+        const bool regions = (mask & 14) != 0 && CcRegions(n, region);
+        if (regions) size += 48;
+        if (!need(size - 1)) return 0;
         out[0] = 8;
-        v4(1, float(mask), 0, 0, 0);
+        v4(1, float(mask), regions ? 1.0f : 0.0f, 0, 0);
         int at = 2;
-        for (int i = 0; i < 4; ++i) if (mask & (1 << i)) { std::memcpy(out + 4 * at, sets[i], sizeof sets[i]); at += 12; }
+        for (int i = 0; i < 4; ++i) {
+            if (!(mask & (1 << i))) continue;
+            std::memcpy(out + 4 * at, sets[i], sizeof sets[i]);
+            at += 12;
+            const std::vector<float>* c[4];
+            CcCurves(n, i, c);
+            int cm = 0, ca = at + 1;
+            for (int k = 0; k < 4; ++k) if (c[k]) { cm |= 1 << k; std::memcpy(out + 4 * ca, c[k]->data(), 64 * sizeof(float)); ca += 16; }
+            v4(at, float(cm), 0, 0, 0);
+            at = ca;
+        }
+        if (regions) for (int k = 0; k < 3; ++k) { std::memcpy(out + 4 * at, region[k]->data(), 64 * sizeof(float)); at += 16; }
         return count;
     }
     return 0;
@@ -560,6 +710,13 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         for (const std::string& kv : Split(f[5], ';')) {
             const size_t eq = kv.find('=');
             if (eq == std::string::npos) continue;
+            if (kv[eq + 1] == '@') {         // a curve: "id" (the default) or 64 samples
+                if (kv.compare(eq + 2, 2, "id") == 0) continue;
+                std::vector<float> samples;
+                for (const std::string& v : Split(kv.substr(eq + 2), ',')) samples.push_back(float(std::atof(v.c_str())));
+                if (samples.size() == 64) node.curves[kv.substr(0, eq)] = samples;
+                continue;
+            }
             node.params[kv.substr(0, eq)] = float(std::atof(kv.c_str() + eq + 1));
         }
         auto a = node.params.find("Active");
