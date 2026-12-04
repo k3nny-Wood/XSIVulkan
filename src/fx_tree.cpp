@@ -32,6 +32,39 @@ Function VkFxId(treeName)
     End If
 End Function
 
+Function VkFxSel(treeName)
+    Dim v, r, s, i, lay
+    On Error Resume Next
+    Set lay = Application.Desktop.ActiveLayout
+    Set v = Nothing
+    Set v = lay.Views.Find("Fx Tree")
+    If v Is Nothing Then Set v = lay.Views.Find("View Manager").Views.Find("Fx Tree")
+    If v Is Nothing Then
+        VkFxSel = "no Fx Tree view found"
+        Exit Function
+    End If
+    r = v.GetAttributeValue("selectednodes")
+    If Err.Number <> 0 Then
+        VkFxSel = "selectednodes: error " & Err.Description
+        Exit Function
+    End If
+    s = "selectednodes: " & TypeName(r) & " "
+    If IsArray(r) Then
+        For i = LBound(r) To UBound(r)
+            s = s & "[" & CStr(r(i)) & "] "
+        Next
+    ElseIf IsObject(r) Then
+        s = s & "(object)"
+        For i = 0 To r.Count - 1
+            s = s & "[" & CStr(r(i)) & "] "
+        Next
+    Else
+        s = s & CStr(r)
+    End If
+    s = s & " | targetcontent: " & CStr(v.GetAttributeValue("targetcontent"))
+    VkFxSel = s
+End Function
+
 Function VkFxRead(treeName)
     Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s
     Set t = Nothing
@@ -181,9 +214,11 @@ std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output)
         const std::string file = std::string(path) + "xsivk_fxdump.txt";
         FILE* f = fopen(file.c_str(), "ab");
         if (!f) return "cannot write " + file;
+        CValue selection;
+        const std::string sel = Run(L"VkFxSel", tree, selection) ? Narrow(selection.GetAsText()) : "(selection script failed)";
         fprintf(f, "=== %lu\n%s\n", (unsigned long)GetTickCount(), t.c_str());
         fclose(f);
-        return "appended the tree to " + file;
+        return "appended the tree to " + file + "; " + sel;
     }
     fx::Graph graph;
     std::string error;
