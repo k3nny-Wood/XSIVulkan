@@ -429,7 +429,7 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
     real(L"BlueGain", L"Blue", 1.0, 0.0, 2.0);
     flag(L"FxTreeOn", L"Show an FX Tree in the viewport", false);
     property.AddParameter(L"FxTreeName", CValue::siString, saved, L"FX Tree", L"", CString(L"FxTree"), p);
-    property.AddParameter(L"FxOutput", CValue::siString, saved, L"Output operator (empty: the last one nothing uses)", L"", CString(L""), p);
+    property.AddParameter(L"FxOutput", CValue::siString, saved, L"Output operator (empty: the one last clicked in the tree, else the end of the chain)", L"", CString(L""), p);
     flag(L"FxToneMap", L"Tone map and color correction after the tree", true);
     return CStatus::OK;
 }

@@ -212,7 +212,9 @@ you want, the operator to show. The picture goes through the tree's operators be
 correction come after, unless *Tone map and color correction after the tree* is off, then the result is only clipped).
 
 - An input operator (an image clip) whose name contains **viewport** stands for the viewport's picture. The tree's output operator
-  (`ClipOutOp`) is what is shown; with none, the last operator nothing else uses.
+  (`ClipOutOp`) is what is shown; with none, the viewport shows the chain up to the operator you last clicked in the FX Tree (clicking
+  makes Softimage run `SetFxOpPos`, which the add-on watches), else the end of the longest chain from the viewport input. Softimage's V (view)
+  button is not readable from scripts. Name an operator in the settings to override the click.
 - Running now (on the GPU, runs of them in one pass): `Invert`, `Grayscale`, `Over`, `Tint` (mode 0), `HSVAdjust` (gamma, gain, offset per
   channel), `ColorCorrect` (master and the shadow / midtone / highlight sets), and the output operator. The maths of the last four is a
   model of Softimage's, not a copy (see section 11 of `docs/PLAN_FXTREE.md`); their curves and the "Obey Matte" inputs are not read.

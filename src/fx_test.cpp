@@ -375,6 +375,19 @@ int main() {
         std::string err;
         Check(fx::ParseTreeText(text, "", g, err) && g.output == 2, "an unconnected new operator is not the output: the end of the chain from the viewport is");
     }
+    {   // the clicked operator is the output when the viewport reaches it
+        const std::string text =
+            "N\t0\tClipInOp\tVulkanViewport\t\tActive=1;\n"
+            "N\t1\tInvert\tInvert\t0,-1\tActive=1;\n"
+            "N\t2\tGrayscale\tGrayscale\t1\tActive=1;\n"
+            "N\t3\tTint\tTint\t-1,-1\tActive=1;\n";
+        fx::Graph g;
+        std::string err;
+        Check(fx::ParseTreeText(text, "", g, err, "Invert") && g.output == 1, "the clicked operator is the output");
+        Check(fx::ParseTreeText(text, "", g, err, "Tint") && g.output == 2, "a clicked operator the viewport does not reach is ignored");
+        Check(fx::ParseTreeText(text, "", g, err, "Gone") && g.output == 2, "a clicked operator that is gone is ignored");
+        Check(fx::ParseTreeText(text, "Grayscale", g, err, "Invert") && g.output == 2, "an output named in the settings wins over the click");
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

@@ -136,6 +136,7 @@ bool g_dirty = true;
 unsigned long long g_version = 0;
 DWORD g_lastPoll = 0;
 std::string g_reported;
+std::string g_selected;     // the operator last clicked in the tree (by name)
 
 std::string Narrow(const CString& s) { return s.GetAsciiString(); }
 
@@ -150,6 +151,11 @@ bool Run(const wchar_t* procedure, const std::wstring& tree, CValue& out) {
 
 void FxTreeReset() { g_have = false; g_graph = fx::Graph(); g_text.clear(); g_id.clear(); g_dirty = true; ++g_version; g_lastPoll = 0; g_reported.clear(); }
 void FxTreeDirty() { g_dirty = true; }
+void FxTreeSelect(const std::string& fullName) {
+    const size_t dot = fullName.rfind('.');
+    const std::string name = dot == std::string::npos ? fullName : fullName.substr(dot + 1);
+    if (name != g_selected) { g_selected = name; g_dirty = true; }
+}
 
 void FxTreeNoteChange(const std::string& objectName) {
     if (g_tree.empty()) return;
@@ -178,15 +184,16 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
     CValue text;
     if (!Run(L"VkFxRead", tree, text)) return;
     const std::string t = Narrow(text.GetAsText());
-    if (g_have && t == g_text) return;
+    const std::string key = t + "\n#" + g_selected;      // the picture changes with the tree and with the clicked operator
+    if (g_have && key == g_text) return;
     fx::Graph graph;
     std::string error;
-    if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error)) {
+    if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error, g_selected)) {
         Application().LogMessage(CString("Vulkan viewport, FX Tree: ") + CString(error.c_str()), siWarningMsg);
         g_have = false; ++g_version;
         return;
     }
-    g_text = t;
+    g_text = key;
     g_graph = std::move(graph);
     g_have = true;
     ++g_version;
@@ -222,7 +229,7 @@ std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output)
     }
     fx::Graph graph;
     std::string error;
-    if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error)) return error;
+    if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error, g_selected)) return error;
     std::ostringstream o;
     for (size_t i = 0; i < graph.nodes.size(); ++i) {
         const fx::Node& n = graph.nodes[i];

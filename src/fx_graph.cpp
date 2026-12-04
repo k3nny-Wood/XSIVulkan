@@ -487,7 +487,7 @@ static std::vector<std::string> Split(const std::string& s, char sep) {
 
 static std::string Lower(std::string s) { for (char& c : s) c = char(std::tolower((unsigned char)c)); return s; }
 
-bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph& graph, std::string& error) {
+bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph& graph, std::string& error, const std::string& preferred) {
     graph = fx::Graph();
     std::vector<std::vector<int>> links;
     std::vector<std::string> names;
@@ -541,8 +541,11 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         };
         std::vector<char> used(n, 0);
         for (const fx::Node& nd : graph.nodes) for (int u : nd.inputs) if (u >= 0 && u < n) used[u] = 1;
+        if (!preferred.empty()) {          // the clicked operator, when its picture comes from the viewport
+            for (int i = 0; i < n; ++i) if (names[i] == preferred && dist(i) >= 0) out = i;
+        }
         int bestDepth = 0;
-        for (int i = 0; i < n; ++i) {       // the end of the longest chain that starts at the viewport; on a tie the tree's own output operator, else the later one
+        for (int i = 0; i < n && out < 0; ++i) {       // the end of the longest chain that starts at the viewport; on a tie the tree's own output operator, else the later one
             if (used[i]) continue;
             const int d = dist(i);
             if (d <= 0) continue;

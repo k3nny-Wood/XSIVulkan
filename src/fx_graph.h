@@ -79,7 +79,8 @@ void EvalPixel(const Graph& graph, const Operation& op, const float* const* in, 
 // One read of an FX Tree as text: lines "N<TAB>index<TAB>type<TAB>name<TAB>in0,in1,...<TAB>param=value;param=value;". An input operator
 // (ClipInOp, FileInputOp) with "viewport" in its name becomes the "Viewport" source. output: the operator to show, or "" for the last
 // one nothing else uses (an output operator, ClipOutOp, comes first when there is one).
-bool ParseTreeText(const std::string& text, const std::string& output, Graph& graph, std::string& error);
+bool ParseTreeText(const std::string& text, const std::string& output, Graph& graph, std::string& error, const std::string& preferred = "");
+// preferred: the operator the user last clicked: it is the output when no output is named and it is connected to the viewport (or is it).
 
 // ---- running a plan ---------------------------------------------------------------------------------------------------------
 

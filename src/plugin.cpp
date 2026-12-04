@@ -470,7 +470,14 @@ PLUGIN_EXPORT XSI::CStatus XsiVkCommand_OnEvent(XSI::CRef& ref) {
     const XSI::Command command(context.GetAttribute(L"Command"));
     // IsolateSelected, IsolateAll, IsolateToggleSelected, IsolateAddSelected, IsolateRemoveSelected
     if (command.IsValid() && std::wcsncmp(command.GetScriptingName().GetWideString(), L"Isolate", 7) == 0) IsolationChanged();
-    if (command.IsValid() && std::wcsstr(command.GetScriptingName().GetWideString(), L"FxOp")) { FxTreeDirty(); MirrorSceneChanged(kTimeChanged); }   // an FX Tree was edited
+    if (command.IsValid() && std::wcsstr(command.GetScriptingName().GetWideString(), L"FxOp")) {      // an FX Tree was edited
+        if (std::wcscmp(command.GetScriptingName().GetWideString(), L"SetFxOpPos") == 0) {         // clicking (or moving) an operator logs this: it is the one the user is looking at
+            const XSI::CValueArray args = context.GetAttribute(L"Arguments");
+            if (args.GetCount() > 0) FxTreeSelect(std::string(XSI::CString(args[0]).GetAsciiString()));
+        }
+        FxTreeDirty();
+        MirrorSceneChanged(kTimeChanged);
+    }
     return XSI::CStatus::False;
 }
 

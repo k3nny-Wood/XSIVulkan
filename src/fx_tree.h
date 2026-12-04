@@ -9,5 +9,6 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output);
 const fx::Graph* FxTreeGraph(unsigned long long& version);    // null: no tree (or none found)
 void FxTreeDirty();                                           // something may have changed (events call this)
 void FxTreeNoteChange(const std::string& objectName);         // a parameter changed: dirty when it is the tree's
+void FxTreeSelect(const std::string& operatorFullName);        // the user clicked or moved an operator ("FxTree.Name"): the viewport shows the chain up to it
 void FxTreeReset();
 std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output);   // reads now and describes graph and plan (the XsiVkFxTree command)
