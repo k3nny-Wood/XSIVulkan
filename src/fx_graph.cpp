@@ -475,6 +475,12 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         names.push_back(f[3]);
         graph.nodes.push_back(std::move(node));
     }
+    // no input operator is named for the viewport: the tree's first input operator (its picture) stands for it
+    {
+        bool any = false;
+        for (const fx::Node& n : graph.nodes) if (n.type == "Viewport") any = true;
+        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp" || n.type == "FileInputOp") { n.type = "Viewport"; break; }
+    }
     // a node that appears only as a viewport source has no inputs to follow; the output is the named operator or the last unused one
     int out = -1;
     if (!output.empty()) {

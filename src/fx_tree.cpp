@@ -162,7 +162,7 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
     if (!plan.error.empty()) report = "error: " + plan.error;
     bool hasViewport = false;
     for (const fx::Node& n : g_graph.nodes) if (n.type == "Viewport") hasViewport = true;
-    if (!hasViewport) report = "no input operator with \"viewport\" in its name: the tree is not shown (name an image clip VulkanViewport and connect it)";
+    if (!hasViewport) report = "no input operator with \"viewport\" in its name: the tree is not shown (add an input operator, an image clip or pass input, and connect it)";
     if (report != g_reported) {
         g_reported = report;
         if (!report.empty()) Application().LogMessage(CString("Vulkan viewport, FX Tree: not shown yet: ") + CString(report.c_str()), siInfoMsg);
