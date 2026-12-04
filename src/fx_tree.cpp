@@ -32,6 +32,26 @@ Function VkFxId(treeName)
     End If
 End Function
 
+Function VkFxViews(views)
+    Dim vw, s, r, inner
+    On Error Resume Next
+    For Each vw In views
+        s = s & " " & vw.Name & "(" & vw.Type & ")"
+        If InStr(1, vw.Name & vw.Type, "Fx", 1) > 0 Or InStr(1, vw.Name & vw.Type, "Viewer", 1) > 0 Then
+            r = ""
+            r = CStr(vw.GetAttributeValue("targetcontent"))
+            s = s & "{target=" & r
+            r = ""
+            r = CStr(vw.GetAttributeValue("selectednodes"))
+            s = s & ";sel=" & r & "}"
+        End If
+        Set inner = Nothing
+        Set inner = vw.Views
+        If Not (inner Is Nothing) Then s = s & "[" & VkFxViews(inner) & " ]"
+    Next
+    VkFxViews = s
+End Function
+
 Function VkFxSel(treeName)
     Dim v, r, s, i, lay
     On Error Resume Next
@@ -62,6 +82,7 @@ Function VkFxSel(treeName)
         s = s & CStr(r)
     End If
     s = s & " | targetcontent: " & CStr(v.GetAttributeValue("targetcontent"))
+    s = s & " | views:" & VkFxViews(lay.Views)
     VkFxSel = s
 End Function
 
@@ -174,12 +195,23 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
     const bool poll = now - g_lastPoll > 400;      // the events catch most changes; this catches the rest (and an undo)
     if (!g_dirty && !poll) return;
     g_lastPoll = now;
-    {   // temporary: what the Fx Tree view says is selected (to learn its format); logged when it changes
+    {   // the operator selected in the Fx Tree view ("selectednodes: String FxTree.Name | ..."): the viewport shows the chain up to it
         static std::string lastSel;
         CValue sel;
         if (Run(L"VkFxSel", tree, sel)) {
             const std::string text = Narrow(sel.GetAsText());
-            if (text != lastSel) { lastSel = text; Application().LogMessage(CString("Vulkan viewport, FX Tree selection: ") + CString(text.c_str()), siInfoMsg); }
+            if (text != lastSel) {
+                lastSel = text;
+                Application().LogMessage(CString("Vulkan viewport, FX Tree selection: ") + CString(text.c_str()), siInfoMsg);
+                const std::string key = "selectednodes: String ";
+                const size_t at = text.find(key);
+                if (at != std::string::npos) {
+                    std::string names = text.substr(at + key.size(), text.find(" | ", at) == std::string::npos ? std::string::npos : text.find(" | ", at) - at - key.size());
+                    for (char& c : names) if (c == ',' || c == ';' || c == '	') c = ' ';
+                    const size_t from = names.find_first_not_of(' ');
+                    if (from != std::string::npos) FxTreeSelect(names.substr(from, names.find(' ', from) - from));    // the first one; none selected keeps the last
+                }
+            }
         }
     }
     CValue id;
