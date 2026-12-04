@@ -787,9 +787,11 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
     {
         bool any = false;
         for (const fx::Node& n : graph.nodes) if (n.type == "Viewport") any = true;
-        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "FileInputOp") { n.type = "Viewport"; any = true; break; }      // a pass input first
-        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp") { n.type = "Viewport"; break; }
-        for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp" && !n.file.empty()) n.type = "ImageInput";      // the other image clips are pictures of their own
+        // an input without a picture file of its own (a pass that is not rendered, a clip) stands for the viewport; a pass input first
+        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "FileInputOp" && n.file.empty()) { n.type = "Viewport"; any = true; break; }
+        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "ClipInOp" && n.file.empty()) { n.type = "Viewport"; any = true; break; }
+        if (!any) for (fx::Node& n : graph.nodes) if (n.type == "FileInputOp" || n.type == "ClipInOp") { n.type = "Viewport"; break; }
+        for (fx::Node& n : graph.nodes) if ((n.type == "ClipInOp" || n.type == "FileInputOp") && !n.file.empty()) n.type = "ImageInput";      // the others are pictures of their own
     }
     // a node that appears only as a viewport source has no inputs to follow; the output is the named operator or the last unused one
     int out = -1;

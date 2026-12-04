@@ -182,6 +182,16 @@ Function VkFxRead(treeName)
             On Error GoTo 0
             If fnm <> "" Then line = line & "@file=" & Replace(Replace(fnm, "%", "%25"), ";", "%3B") & ";"
         End If
+        If op.Type = "FileInputOp" Then
+            fnm = ""
+            On Error Resume Next
+            fnm = CStr(op.Parameters("FileName").Value)
+            If fnm <> "" Then
+                If Not CreateObject("Scripting.FileSystemObject").FileExists(fnm) Then fnm = ""
+            End If
+            On Error GoTo 0
+            If fnm <> "" Then line = line & "@file=" & Replace(Replace(fnm, "%", "%25"), ";", "%3B") & ";"
+        End If
         s = s & "N" & vbTab & CStr(d.Item(op.Name)) & vbTab & op.Type & vbTab & op.Name & vbTab & ins & vbTab & line & vbLf
     Next
     VkFxRead = s
