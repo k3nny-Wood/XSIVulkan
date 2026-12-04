@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <functional>
+#include <cstdlib>
 #include <set>
 
 namespace fx {
@@ -49,7 +50,11 @@ static void EvalOver(const float* const* in, const Node& n, float* out) {
     out[3] = a + in[0][3] * (1.0f - a);
 }
 
+// The FX Tree's own output operator: the picture goes through.
+static void EvalCopy(const float* const* in, const Node&, float* out) { for (int c = 0; c < 4; ++c) out[c] = in[0][c]; }
+
 static const OpDef kOps[] = {
+    {"ClipOutOp", Kind::Pixel, 1, EvalCopy},
     {"Viewport", Kind::Source, 0, nullptr},
     {"Exposure", Kind::Pixel, 1, EvalExposure},     // not a Softimage type: a plain exposure in stops (parameter "stops")
     {"Gamma", Kind::Pixel, 1, EvalGamma},           // likewise ("gamma")
@@ -274,6 +279,66 @@ Result Evaluator::Run(const Graph& g, const Plan& plan, const std::map<int, int>
         r.owned = true;
     }
     return r;
+}
+
+// ---- the text of a read FX Tree (fx_tree.cpp has the script that makes it) ---------------------------------------------------------
+
+static std::vector<std::string> Split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t from = 0;
+    for (;;) {
+        const size_t at = s.find(sep, from);
+        if (at == std::string::npos) { out.push_back(s.substr(from)); break; }
+        out.push_back(s.substr(from, at - from));
+        from = at + 1;
+    }
+    return out;
+}
+
+static std::string Lower(std::string s) { for (char& c : s) c = char(std::tolower((unsigned char)c)); return s; }
+
+bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph& graph, std::string& error) {
+    graph = fx::Graph();
+    std::vector<std::vector<int>> links;
+    std::vector<std::string> names;
+    for (const std::string& line : Split(text, '\n')) {
+        if (line.empty()) continue;
+        const std::vector<std::string> f = Split(line, '\t');
+        if (f.size() < 6 || f[0] != "N") { error = "unexpected line in the FX tree text"; return false; }
+        const size_t index = size_t(std::atoi(f[1].c_str()));
+        if (index != graph.nodes.size()) { error = "operators out of order in the FX tree text"; return false; }
+        fx::Node node;
+        node.type = f[2];
+        const std::string lname = Lower(f[3]);
+        if ((node.type == "ClipInOp" || node.type == "FileInputOp") && lname.find("viewport") != std::string::npos) node.type = "Viewport";
+        std::vector<int> in;
+        if (!f[4].empty()) for (const std::string& k : Split(f[4], ',')) in.push_back(std::atoi(k.c_str()));
+        node.inputs = in;
+        for (const std::string& kv : Split(f[5], ';')) {
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos) continue;
+            node.params[kv.substr(0, eq)] = float(std::atof(kv.c_str() + eq + 1));
+        }
+        auto a = node.params.find("Active");
+        node.active = a == node.params.end() || a->second != 0.0f;
+        names.push_back(f[3]);
+        graph.nodes.push_back(std::move(node));
+    }
+    // a node that appears only as a viewport source has no inputs to follow; the output is the named operator or the last unused one
+    int out = -1;
+    if (!output.empty()) {
+        for (size_t i = 0; i < names.size(); ++i) if (names[i] == output) out = int(i);
+        if (out < 0) { error = "no operator named " + output + " in the tree"; return false; }
+    } else {
+        for (size_t i = 0; i < graph.nodes.size() && out < 0; ++i) if (graph.nodes[i].type == "ClipOutOp") out = int(i);   // the tree's own output
+        if (out < 0) {
+            std::vector<char> used(graph.nodes.size(), 0);
+            for (const fx::Node& n : graph.nodes) for (int u : n.inputs) if (u >= 0 && u < int(used.size())) used[u] = 1;
+            for (size_t i = 0; i < used.size(); ++i) if (!used[i]) out = int(i);
+        }
+    }
+    graph.output = out;
+    return true;
 }
 
 }  // namespace fx

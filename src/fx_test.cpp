@@ -264,6 +264,45 @@ int main() {
         fx::Plan plan = fx::Compile(g);
         Check(plan.notes.size() == 1, "a connected matte port is noted");
     }
+    // 9. the text of a read FX Tree
+    {
+        const std::string text =
+            "N\t0\tClipInOp\tFromClip_VulkanViewport_png\t\tActive=1;Cnx1Select=1;\n"
+            "N\t1\tInvert\tInvert\t0,-1\tActive=1;InvertRGB=1;InvertAlpha=0;\n"
+            "N\t2\tGrayscale\tGrayscale\t1\tActive=0;RWeight=0.25;GWeight=0.5;BWeight=0.25;posx=1;posx#1=2;\n"
+            "N\t3\tSwirl\tSwirl\t2\tActive=1;\n";
+        fx::Graph g;
+        std::string err;
+        Check(fx::ParseTreeText(text, "", g, err) && g.nodes.size() == 4, "tree text: four operators");
+        Check(g.nodes[0].type == "Viewport" && g.nodes[1].type == "Invert", "tree text: the viewport clip becomes the Viewport source");
+        Check(g.nodes[1].inputs.size() == 2 && g.nodes[1].inputs[0] == 0 && g.nodes[1].inputs[1] == -1, "tree text: input ports");
+        Check(g.nodes[1].Get("InvertAlpha", 9) == 0.0f && g.nodes[2].Get("GWeight", 0) == 0.5f && g.nodes[2].Get("posx#1", 0) == 2.0f, "tree text: parameters");
+        Check(!g.nodes[2].active && g.nodes[1].active, "tree text: Active");
+        Check(g.output == 3, "tree text: the output is the last operator nothing uses");
+        Check(fx::ParseTreeText(text, "Invert", g, err) && g.output == 1, "tree text: a named output");
+        Check(!fx::ParseTreeText(text, "Nope", g, err) && !err.empty(), "tree text: an unknown output is an error");
+        fx::ParseTreeText(text, "", g, err);
+        fx::Plan plan = fx::Compile(g);
+        Check(plan.skipped.size() == 1 && plan.skipped[0] == "Swirl" && plan.operations.size() == 1 && plan.operations[0].nodes.size() == 1, "tree text: the unknown Swirl and the inactive Grayscale are passed over");
+        Check(!fx::ParseTreeText("junk\n", "", g, err), "tree text: junk is refused");
+    }
+    {   // the tree's output operator is the output, and the picture goes through it
+        const std::string t2 =
+            "N\t0\tClipInOp\tVulkanViewport\t\tActive=1;\n"
+            "N\t1\tClipOutOp\tClipOut\t0\tActive=1;\n"
+            "N\t2\tInvert\tInvert\t0\tActive=1;\n";
+        fx::Graph g2;
+        std::string e2;
+        Check(fx::ParseTreeText(t2, "", g2, e2) && g2.output == 1, "tree text: the output operator is the output");
+        CpuBackend be2;
+        const int s2 = be2.Create(W, H);
+        Gradient(be2.images[s2]);
+        fx::Plan p2 = fx::Compile(g2);
+        fx::Evaluator ev2(be2);
+        fx::Result r2 = ev2.Run(g2, p2, {{0, s2}}, W, H);
+        Check(r2.image >= 0 && Near(be2.images[r2.image], be2.images[s2].px, 1e-6f), "an unprocessed viewport through the output operator is unchanged");
+        ev2.Release(r2);
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

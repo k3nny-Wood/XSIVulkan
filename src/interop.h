@@ -22,6 +22,8 @@ struct SceneLight {        // world space
     float spreadTan, spreadScale;   // area lights sending light into less than the half space; scale 0: all of it
 };
 
+namespace fx { struct Graph; }
+
 // Effects on the finished picture (after ISX's). All zero: none, and the picture is not touched.
 struct PostEffects {
     int antiAliasing;            // FXAA
@@ -36,6 +38,8 @@ struct PostEffects {
     float chromaticAberration;
     int colourCorrect;           // the values below apply
     float brightness, contrast, gamma, saturation, vibrance, hue, temperature, tint, gain[3];   // hue in degrees
+    const fx::Graph* fxGraph = nullptr;   // an FX graph the picture goes through first (docs/PLAN_FXTREE.md); the caller keeps it alive
+    unsigned long long fxVersion = 0;     // changes whenever its content does
     int fxTest;                  // 1: the picture goes through a small FX graph first (Exposure then Gamma, docs/PLAN_FXTREE.md step 1)
     float fxExposure, fxGamma;   // stops; gamma (0: 1)
 };

@@ -16,6 +16,7 @@
 #include <xsi_status.h>
 #include "gl_api.h"
 #include "interop.h"
+#include "fx_tree.h"
 #include "isolation.h"
 #include "megascans.h"
 #include "render_stall.h"
@@ -173,6 +174,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterEvent(L"XsiVkSceneOpened", XSI::siOnEndSceneOpen);
     reg.RegisterEvent(L"XsiVkNewScene", XSI::siOnEndNewScene);
     reg.RegisterCommand(L"XsiVkRefresh", L"XsiVkRefresh");
+    reg.RegisterCommand(L"XsiVkFxTree", L"XsiVkFxTree");
     reg.RegisterCommand(L"XsiVkSetView", L"XsiVkSetView");
     reg.RegisterCommand(L"XsiVkImportMegascans", L"XsiVkImportMegascans");
     reg.RegisterCommand(L"XsiVkMegascansLink", L"XsiVkMegascansLink");
@@ -422,6 +424,24 @@ PLUGIN_EXPORT XSI::CStatus XsiVkStale_Execute(XSI::CRef& ref) {
     context.PutAttribute(L"ReturnValue", XSI::CValue(XSI::CString(MirrorStaleReport().c_str())));
     return XSI::CStatus::OK;
 }
+// What an FX Tree comes to as a graph and a plan (Tree, Output): for trying a tree without the viewport.
+PLUGIN_EXPORT XSI::CStatus XsiVkFxTree_Init(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    XSI::Command command = context.GetSource();
+    command.EnableReturnValue(true);
+    command.GetArguments().Add(L"Tree", L"FxTree");
+    command.GetArguments().Add(L"Output", L"");
+    return XSI::CStatus::OK;
+}
+PLUGIN_EXPORT XSI::CStatus XsiVkFxTree_Execute(XSI::CRef& ref) {
+    XSI::Context context(ref);
+    const XSI::CValueArray arguments = context.GetAttribute(L"Arguments");
+    const std::wstring tree = arguments.GetCount() > 0 ? XSI::CString(arguments[0]).GetWideString() : L"FxTree";
+    const std::wstring output = arguments.GetCount() > 1 ? XSI::CString(arguments[1]).GetWideString() : L"";
+    const std::string text = FxTreeDescribe(tree, output);
+    context.PutAttribute(L"ReturnValue", XSI::CValue(XSI::CString(text.c_str())));
+    return XSI::CStatus::OK;
+}
 PLUGIN_EXPORT XSI::CStatus XsiVkLiveTiming_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkLiveTiming_Execute(XSI::CRef&) { LiveTimingToggle(); return XSI::CStatus::OK; }
 
@@ -434,21 +454,23 @@ PLUGIN_EXPORT XSI::CStatus XsiVkValue_OnEvent(XSI::CRef& ctx) {
         XSI::Context context(ctx);
         const XSI::CRef object = context.GetAttribute(L"Object");
         const bool valid = object.IsValid();
+        if (valid) FxTreeNoteChange(object.GetAsText().GetAsciiString());
         MirrorValueChanged(valid ? object.GetAsText().GetAsciiString() : "", valid && object.IsA(XSI::siShaderParameterID));
     }
     return XSI::CStatus::False;
 }
 PLUGIN_EXPORT XSI::CStatus XsiVkTime_OnEvent(XSI::CRef& ctx) { CountEvent("time", ctx); MirrorSceneChanged(kTimeChanged); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkAdded_OnEvent(XSI::CRef& ctx) { CountEvent("added", ctx); FxTreeDirty(); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkRemoved_OnEvent(XSI::CRef& ctx) { CountEvent("removed", ctx); FxTreeDirty(); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkNested_OnEvent(XSI::CRef& ctx) { CountEvent("nested", ctx); MirrorSceneChanged(kListChanged); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkSceneOpened_OnEvent(XSI::CRef&) { MirrorReset(); IsolationReset(); return XSI::CStatus::False; }
-PLUGIN_EXPORT XSI::CStatus XsiVkNewScene_OnEvent(XSI::CRef&) { MirrorReset(); IsolationReset(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkSceneOpened_OnEvent(XSI::CRef&) { FxTreeReset(); MirrorReset(); IsolationReset(); return XSI::CStatus::False; }
+PLUGIN_EXPORT XSI::CStatus XsiVkNewScene_OnEvent(XSI::CRef&) { FxTreeReset(); MirrorReset(); IsolationReset(); return XSI::CStatus::False; }
 PLUGIN_EXPORT XSI::CStatus XsiVkCommand_OnEvent(XSI::CRef& ref) {
     XSI::Context context(ref);
     const XSI::Command command(context.GetAttribute(L"Command"));
     // IsolateSelected, IsolateAll, IsolateToggleSelected, IsolateAddSelected, IsolateRemoveSelected
     if (command.IsValid() && std::wcsncmp(command.GetScriptingName().GetWideString(), L"Isolate", 7) == 0) IsolationChanged();
+    if (command.IsValid() && std::wcsstr(command.GetScriptingName().GetWideString(), L"FxOp")) { FxTreeDirty(); MirrorSceneChanged(kTimeChanged); }   // an FX Tree was edited
     return XSI::CStatus::False;
 }
 

@@ -42,6 +42,7 @@
 #include <xsi_vector3.h>
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
+#include "fx_tree.h"
 #include "instance_place.h"
 #include "environment.h"
 #include "image_file.h"
@@ -2128,6 +2129,16 @@ void MirrorPostEffects(PostEffects& post) {
     post.gain[0] = number(L"RedGain", 1.0);
     post.gain[1] = number(L"GreenGain", 1.0);
     post.gain[2] = number(L"BlueGain", 1.0);
+    // an FX Tree over the picture (docs/PLAN_FXTREE.md)
+    if (on(L"FxTreeOn", false)) {
+        auto text = [&](const wchar_t* name, const wchar_t* fallback) {
+            const CValue v = settings.GetParameterValue(name);
+            return std::wstring(v.IsEmpty() ? fallback : CString(v).GetWideString());
+        };
+        FxTreeUpdate(text(L"FxTreeName", L"FxTree"), text(L"FxOutput", L""));
+        post.fxGraph = FxTreeGraph(post.fxVersion);
+        if (post.fxGraph && !on(L"FxToneMap", true)) { post.toneMap = 2; post.colourCorrect = 0; }   // the tree's result as it is (clipped)
+    }
 }
 
 }  // namespace

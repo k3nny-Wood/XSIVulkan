@@ -1040,7 +1040,7 @@ void SetGlassInputs(Target& t, VkDescriptorSet set, bool glass) {
 }
 
 bool PostOn(const PostEffects& p) {
-    return p.fxTest || p.antiAliasing || p.toneMap || p.bloom > 0 || p.flare > 0 || p.depthOfField > 0 || p.vignette > 0 || p.chromaticAberration > 0 || p.colourCorrect;
+    return p.fxTest || p.fxGraph || p.antiAliasing || p.toneMap || p.bloom > 0 || p.flare > 0 || p.depthOfField > 0 || p.vignette > 0 || p.chromaticAberration > 0 || p.colourCorrect;
 }
 
 void SetInput(VkDescriptorSet set, uint32_t place, VkSampler sampler, VkImageView view, VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
@@ -1449,7 +1449,8 @@ struct FxState : fx::Backend {
     std::unique_ptr<fx::Evaluator> evaluator;
     fx::Graph graph;
     fx::Plan plan;
-    int viewportNode = -1;
+    const fx::Graph* fromGraph = nullptr;
+    unsigned long long version = 0;
     float stops = 1e9f, gamma = 1e9f;
     bool failed = false;
     std::string note;
@@ -1500,6 +1501,9 @@ struct FxState : fx::Backend {
             known = (k == 0 ? op.nodeInputs[k][0] == op.inputs[0] : op.nodeInputs[k][0] == op.nodes[k - 1]);
             if (n.type == "Exposure") { v.p[1 + k][0] = 1; v.p[1 + k][1] = n.Get("stops", 0.0f); }
             else if (n.type == "Gamma") { v.p[1 + k][0] = 2; v.p[1 + k][1] = n.Get("gamma", 1.0f); }
+            else if (n.type == "ClipOutOp") { /* the tree's output: nothing to do */ }
+            else if (n.type == "Invert") { v.p[1 + k][0] = 3; v.p[1 + k][1] = n.Get("InvertRGB", 1.0f); }
+            else if (n.type == "Grayscale") { v.p[1 + k][0] = 4; v.p[1 + k][1] = n.Get("RWeight", 0.3f); v.p[1 + k][2] = n.Get("GWeight", 0.59f); v.p[1 + k][3] = n.Get("BWeight", 0.11f); }
             else known = false;
         }
         if (!known) { note = "an FX operation the viewport cannot run yet was left out"; std::memset(&v.p[1], 0, sizeof v.p - sizeof v.p[0]); }
@@ -1534,16 +1538,26 @@ VkImageView FxRun(Target& t, const PostEffects& p) {
         n.evaluator.reset(new fx::Evaluator(n));
     }
     FxState& s = *t.fx;
-    const float stops = p.fxExposure, gamma = p.fxGamma > 0 ? p.fxGamma : 1.0f;
-    if (stops != s.stops || gamma != s.gamma) {
-        s.stops = stops; s.gamma = gamma;
-        s.graph = fx::Graph();
-        s.viewportNode = s.graph.Add("Viewport");
-        const int e = s.graph.Add("Exposure", {s.viewportNode}, {{"stops", stops}});
-        s.graph.output = s.graph.Add("Gamma", {e}, {{"gamma", gamma}});
-        s.plan = fx::Compile(s.graph);
+    if (p.fxGraph) {       // the caller's graph (the FX Tree): compiled again when its version moves
+        if (s.fromGraph != p.fxGraph || s.version != p.fxVersion) {
+            s.fromGraph = p.fxGraph; s.version = p.fxVersion; s.stops = s.gamma = 1e9f;
+            s.graph = *p.fxGraph;
+            s.plan = fx::Compile(s.graph);
+        }
+    } else {
+        const float stops = p.fxExposure, gamma = p.fxGamma > 0 ? p.fxGamma : 1.0f;
+        if (s.fromGraph || stops != s.stops || gamma != s.gamma) {
+            s.fromGraph = nullptr; s.stops = stops; s.gamma = gamma;
+            s.graph = fx::Graph();
+            const int vp = s.graph.Add("Viewport");
+            const int e = s.graph.Add("Exposure", {vp}, {{"stops", stops}});
+            s.graph.output = s.graph.Add("Gamma", {e}, {{"gamma", gamma}});
+            s.plan = fx::Compile(s.graph);
+        }
     }
-    const fx::Result r = s.evaluator->Run(s.graph, s.plan, {{s.viewportNode, 0}}, t.w, t.h);
+    std::map<int, int> sources;
+    for (size_t i = 0; i < s.graph.nodes.size(); ++i) if (s.graph.nodes[i].type == "Viewport") sources[int(i)] = 0;
+    const fx::Result r = s.evaluator->Run(s.graph, s.plan, sources, t.w, t.h);
     if (r.image < 0 || s.failed) return t.hdr.view;
     const VkImageView view = s.images[r.image].img.view;
     s.evaluator->Release(r);
@@ -1558,7 +1572,7 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
         FxPass(t, render, fb, pw, ph, pipeline, inputs, values);
     };
     // the FX graph, when there is one, makes the picture the effects below work on
-    const VkImageView picture = p.fxTest ? FxRun(t, p) : t.hdr.view;
+    const VkImageView picture = (p.fxTest || p.fxGraph) ? FxRun(t, p) : t.hdr.view;
     for (VkDescriptorSet set : {t.halfSet, t.brightSet, t.compositeSet}) SetInput(set, 0, S.linearClamp, picture);
     const bool glow = p.bloom > 0 || p.flare > 0, depth = p.depthOfField > 0 && !(f.projection[15] > 0.5f);   // no depth of field in orthographic views
     if (glow) {

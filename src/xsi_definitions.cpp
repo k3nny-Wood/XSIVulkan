@@ -427,6 +427,10 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
     real(L"RedGain", L"Red", 1.0, 0.0, 2.0);
     real(L"GreenGain", L"Green", 1.0, 0.0, 2.0);
     real(L"BlueGain", L"Blue", 1.0, 0.0, 2.0);
+    flag(L"FxTreeOn", L"Show an FX Tree in the viewport", false);
+    property.AddParameter(L"FxTreeName", CValue::siString, saved, L"FX Tree", L"", CString(L"FxTree"), p);
+    property.AddParameter(L"FxOutput", CValue::siString, saved, L"Output operator (empty: the last one nothing uses)", L"", CString(L""), p);
+    flag(L"FxToneMap", L"Tone map and color correction after the tree", true);
     return CStatus::OK;
 }
 
@@ -455,11 +459,20 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_DefineLayout(CRef& in_context) {
     layout.AddEnumControl(L"ToneMap", maps, L"Tone map", siControlCombo);
     layout.EndGroup();
     group(L"Color correction", {L"ColorCorrection", L"Brightness", L"Contrast", L"Gamma", L"Saturation", L"Vibrance", L"Hue", L"Temperature", L"Tint", L"RedGain", L"GreenGain", L"BlueGain"});
+    layout.AddTab(L"FX Tree");
+    layout.AddGroup(L"FX Tree over the viewport");
+    layout.AddStaticText(L"The picture goes through the operators of an FX Tree before the effects of the other tabs.");
+    layout.AddStaticText(L"An input operator (an image clip) whose name contains viewport stands for the viewport's picture.");
+    layout.AddItem(L"FxTreeOn");
+    layout.AddItem(L"FxTreeName");
+    layout.AddItem(L"FxOutput");
+    layout.AddItem(L"FxToneMap");
+    layout.EndGroup();
     return CStatus::OK;
 }
 
 PLUGIN_EXPORT CStatus XsiVkPostSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkPostSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkPostEffects"); }
+PLUGIN_EXPORT CStatus XsiVkPostSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkPostEffects", L"FxTreeOn"); }
 
 PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Init(CRef&) { return CStatus::OK; }
 

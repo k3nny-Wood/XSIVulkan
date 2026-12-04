@@ -1,0 +1,193 @@
+#include "fx_tree.h"
+#include <xsi_application.h>
+#include <xsi_value.h>
+#include <xsi_status.h>
+#include <windows.h>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <set>
+#include <sstream>
+
+using namespace XSI;
+
+namespace {
+
+// One read of a tree. Lines end with \n, fields are separated by tabs:
+//   N  index  type  name  in0,in1,...  param=value;param=value
+// in<k>: the operator index connected to input port k (-1 when nothing is). Ports are the operator's input connections in order, the
+// matte ("Obey Matte") ones included. Parameters are the numeric and boolean ones, by script name; a name used twice gets #1, #2...
+const wchar_t* const kScript = LR"vbs(
+Function VkFxId(treeName)
+    Dim t
+    Set t = Nothing
+    On Error Resume Next
+    Set t = Application.Dictionary.GetObject(treeName, False)
+    On Error GoTo 0
+    If t Is Nothing Then
+        VkFxId = "none"
+    Else
+        VkFxId = CStr(t.HierarchicalEvaluationID) & ":" & CStr(t.FxOperators.Count)
+    End If
+End Function
+
+Function VkFxRead(treeName)
+    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s
+    Set t = Nothing
+    On Error Resume Next
+    Set t = Application.Dictionary.GetObject(treeName, False)
+    On Error GoTo 0
+    If t Is Nothing Then
+        VkFxRead = ""
+        Exit Function
+    End If
+    Set d = CreateObject("Scripting.Dictionary")
+    i = 0
+    For Each op In t.FxOperators
+        d.Add op.Name, i
+        i = i + 1
+    Next
+    s = ""
+    For Each op In t.FxOperators
+        ins = ""
+        For c = 0 To op.ConnectionCount - 1
+            If op.IsInputConnection(c) Then
+                k = "-1"
+                If op.IsConnected(c) Then
+                    Set up = Nothing
+                    On Error Resume Next
+                    Set up = op.GetConnectedOperator(c)
+                    On Error GoTo 0
+                    If Not (up Is Nothing) Then
+                        If d.Exists(up.Name) Then k = CStr(d.Item(up.Name))
+                    End If
+                End If
+                If ins <> "" Then ins = ins & ","
+                ins = ins & k
+            End If
+        Next
+        Set seen = CreateObject("Scripting.Dictionary")
+        line = ""
+        For Each p In op.Parameters
+            v = Empty
+            On Error Resume Next
+            v = p.Value
+            On Error GoTo 0
+            k = VarType(v)
+            If k = 2 Or k = 3 Or k = 4 Or k = 5 Or k = 11 Then
+                name = p.ScriptName
+                If seen.Exists(name) Then
+                    seen.Item(name) = seen.Item(name) + 1
+                    name = name & "#" & CStr(seen.Item(name))
+                Else
+                    seen.Add name, 0
+                End If
+                If k = 11 Then
+                    If v Then v = 1 Else v = 0
+                End If
+                line = line & name & "=" & Replace(CStr(CDbl(v)), ",", ".") & ";"
+            End If
+        Next
+        s = s & "N" & vbTab & CStr(d.Item(op.Name)) & vbTab & op.Type & vbTab & op.Name & vbTab & ins & vbTab & line & vbLf
+    Next
+    VkFxRead = s
+End Function
+)vbs";
+
+std::wstring g_tree, g_output;
+std::string g_text, g_id;
+fx::Graph g_graph;
+bool g_have = false;
+bool g_dirty = true;
+unsigned long long g_version = 0;
+DWORD g_lastPoll = 0;
+std::string g_reported;
+
+std::string Narrow(const CString& s) { return s.GetAsciiString(); }
+
+bool Run(const wchar_t* procedure, const std::wstring& tree, CValue& out) {
+    CValueArray args(1);
+    args[0] = CString(tree.c_str());
+    const CScriptErrorDescriptor status = Application().ExecuteScriptProcedure(CString(kScript), L"VBScript", procedure, args, out);
+    return status.Succeeded();
+}
+
+}  // namespace
+
+void FxTreeReset() { g_have = false; g_graph = fx::Graph(); g_text.clear(); g_id.clear(); g_dirty = true; ++g_version; g_lastPoll = 0; g_reported.clear(); }
+void FxTreeDirty() { g_dirty = true; }
+
+void FxTreeNoteChange(const std::string& objectName) {
+    if (g_tree.empty()) return;
+    const std::string own = Narrow(CString(g_tree.c_str())) + ".";
+    if (objectName.compare(0, own.size(), own) == 0) g_dirty = true;
+}
+
+const fx::Graph* FxTreeGraph(unsigned long long& version) {
+    version = g_version;
+    return g_have ? &g_graph : nullptr;
+}
+
+void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
+    if (tree != g_tree || output != g_output) { g_tree = tree; g_output = output; g_dirty = true; }
+    const DWORD now = GetTickCount();
+    const bool poll = now - g_lastPoll > 400;      // the events catch most changes; this catches the rest (and an undo)
+    if (!g_dirty && !poll) return;
+    g_lastPoll = now;
+    CValue id;
+    if (!Run(L"VkFxId", tree, id)) { if (g_have) { g_have = false; ++g_version; } g_dirty = false; return; }
+    const std::string idText = Narrow(id.GetAsText());
+    if (!g_dirty && idText == g_id) return;
+    g_dirty = false;
+    g_id = idText;
+    if (idText == "none") { if (g_have) { g_have = false; g_graph = fx::Graph(); ++g_version; } return; }
+    CValue text;
+    if (!Run(L"VkFxRead", tree, text)) return;
+    const std::string t = Narrow(text.GetAsText());
+    if (g_have && t == g_text) return;
+    fx::Graph graph;
+    std::string error;
+    if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error)) {
+        Application().LogMessage(CString("Vulkan viewport, FX Tree: ") + CString(error.c_str()), siWarningMsg);
+        g_have = false; ++g_version;
+        return;
+    }
+    g_text = t;
+    g_graph = std::move(graph);
+    g_have = true;
+    ++g_version;
+    const fx::Plan plan = fx::Compile(g_graph);
+    std::string report;
+    for (const std::string& s : plan.skipped) report += (report.empty() ? "" : ", ") + s;
+    if (!plan.error.empty()) report = "error: " + plan.error;
+    if (report != g_reported) {
+        g_reported = report;
+        if (!report.empty()) Application().LogMessage(CString("Vulkan viewport, FX Tree: not shown yet: ") + CString(report.c_str()), siInfoMsg);
+    }
+}
+
+std::string FxTreeDescribe(const std::wstring& tree, const std::wstring& output) {
+    CValue text;
+    if (!Run(L"VkFxRead", tree, text)) return "the script that reads the tree failed";
+    const std::string t = Narrow(text.GetAsText());
+    if (t.empty()) return "no FX tree named " + Narrow(CString(tree.c_str()));
+    fx::Graph graph;
+    std::string error;
+    if (!fx::ParseTreeText(t, Narrow(CString(output.c_str())), graph, error)) return error;
+    std::ostringstream o;
+    for (size_t i = 0; i < graph.nodes.size(); ++i) {
+        const fx::Node& n = graph.nodes[i];
+        o << i << ": " << n.type << (n.active ? "" : " (inactive)") << " <-";
+        for (int u : n.inputs) o << ' ' << u;
+        o << "  [" << n.params.size() << " parameters]\n";
+    }
+    o << "output: " << graph.output << "\n";
+    const fx::Plan plan = fx::Compile(graph);
+    o << "plan: " << plan.operations.size() << " operations";
+    for (const fx::Operation& op : plan.operations) o << (op.fused() ? " [fused " : " [") << op.nodes.size() << "]";
+    o << "\n";
+    for (const std::string& s : plan.skipped) o << "skipped: " << s << "\n";
+    for (const std::string& s : plan.notes) o << "note: " << s << "\n";
+    if (!plan.error.empty()) o << "error: " << plan.error << "\n";
+    return o.str();
+}

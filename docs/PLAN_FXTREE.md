@@ -206,3 +206,26 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
   exposure darkens, gamma lightens, back to unchanged).
 - Not yet: any other fused program (step 3 generates the shaders), a way to switch it on from Softimage (step 2), the picture's alpha
   channel carries the glass flag (see `fx_half.frag`), so blur-like operators will have to leave alpha out of their sums.
+
+## 10. Step 2 done (2026-12-04): the live link, with one open check
+
+- `src/fx_tree.cpp` reads the tree through a VBScript procedure (`Application.ExecuteScriptProcedure`): the C++ SDK has no FxTree class.
+  `VkFxId` (tree name -> `HierarchicalEvaluationID:operator count`) is polled at most every 400 ms while frames are drawn, and the script
+  `VkFxRead` runs only when it changed or an event marked the tree dirty (a value change under the tree's name, `*FxOp*` commands,
+  objects added or removed, scene opened). The text it returns is parsed by `fx::ParseTreeText` (in `fx_graph.cpp`, tested in `fx_test`).
+- **The tree's output operator is `ClipOutOp`** (Softimage adds it when a tree is made from a clip). It is the output when present; else
+  the last operator nothing uses; or the operator named on the settings page. `ClipOutOp` is a pass-through in the evaluator.
+- The viewport source is an input operator (`ClipInOp` / `FileInputOp`) whose name contains "viewport" (any case).
+- Settings (`XsiVkPostEffects`, tab **FX Tree**): `FxTreeOn`, `FxTreeName`, `FxOutput`, `FxToneMap` (off: the tree's result is only clipped).
+  `PostEffects::fxGraph` / `fxVersion` carry the graph to the renderer, which compiles it again when the version moves.
+- The Vulkan program now knows `Invert`, `Grayscale` (Softimage's own parameter names), `Exposure`, `Gamma` and the output operator;
+  everything else is passed over and logged ("not shown yet: ...").
+- Verified: a real tree in Softimage 2015 SP2 (`Application.XsiVkFxTree`): clip input named VulkanViewport, Invert, Grayscale, ColorCorrect,
+  and the automatic ClipOutOp read correctly (links, 17-222 parameters per operator); the plan fused Invert and Grayscale into one pass and
+  reported ColorCorrect as skipped. The GPU side is checked by `interop_test.exe` with graphs built in the test (Grayscale, then Invert,
+  and a changed version compiled again).
+- **Not verified: the picture in a Softimage viewport.** In the test copy of Softimage the XsiVulkan view did not draw at all (even with the
+  FX Tree off: the scene mirror reported 0 meshes and the viewport showed Softimage's wireframe), so the end-to-end look still needs a
+  check in a Softimage where the viewport already draws (open the post effects page, FX Tree tab, switch it on).
+- Not done: matte ("Obey Matte") ports are read but not applied; operators' parameter animation is read as the value at the current frame
+  only when the tree is read again (a frame change does not mark the tree dirty yet).

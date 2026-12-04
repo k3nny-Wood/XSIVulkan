@@ -205,6 +205,19 @@ after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**,
 - Bloom and lens flare come from what is brighter than the threshold: emission, highlights, the HDR background. The
   tone map applies to PBR materials and the HDR background; Phong and constant colours keep theirs.
 
+### FX Tree over the viewport (first version)
+
+On the **FX Tree** tab of the post effects page: switch on *Show an FX Tree in the viewport*, give the tree's name (default `FxTree`) and, if
+you want, the operator to show. The picture goes through the tree's operators before the other effects of the page (tone map and colour
+correction come after, unless *Tone map and color correction after the tree* is off, then the result is only clipped).
+
+- An input operator (an image clip) whose name contains **viewport** stands for the viewport's picture. The tree's output operator
+  (`ClipOutOp`) is what is shown; with none, the last operator nothing else uses.
+- Running now: `Invert` and `Grayscale` (chains of them), and the output operator. Every other operator is passed over (its first input
+  goes through) and the add-on logs which ones. More come as the plan in `docs/PLAN_FXTREE.md` advances.
+- The tree is read again when it changes (parameter edits, connections, operators added or removed).
+- **Application.XsiVkFxTree(Tree, Output)** returns how a tree reads: the operators, what is connected to what, what the viewport can run.
+
 ## Model instances
 
 Instances are drawn shaded, lit and shadowed like any mesh, reusing the model's geometry, so many of them cost little

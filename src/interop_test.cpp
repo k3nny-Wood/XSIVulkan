@@ -3,6 +3,7 @@
 //   interop_test.exe [--frames N]
 #include "gl_api.h"
 #include "interop.h"
+#include "fx_graph.h"
 #include "color_lut.h"
 #include "match_cycles.h"
 #include "environment.h"
@@ -656,6 +657,20 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         Check(at(-0.5f, 0.0f).c[0] > 205, "the FX graph's gamma lightens");
         f.post.fxExposure = 0.0f; f.post.fxGamma = 1.0f; draw({grey, greens});
         Check(same(at(-0.5f, 0.0f), 200, 200, 200), "and back to unchanged when set back (the graph is rebuilt)");
+        {   // a graph from outside (the FX Tree): Softimage's own operators
+            fx::Graph g;
+            const int v = g.Add("Viewport");
+            const int gr = g.Add("Grayscale", {v, -1}, {{"RWeight", 0.5f}, {"GWeight", 0.5f}, {"BWeight", 0.0f}});
+            g.output = gr;
+            reset(); f.post.fxGraph = &g; f.post.fxVersion = 1; draw(walls);
+            const Px red = at(-0.5f, 0.0f);
+            Check(abs(int(red.c[0]) - int(red.c[1])) <= 2 && abs(int(red.c[1]) - int(red.c[2])) <= 2 && red.c[0] > 40 && red.c[0] < 230, "a graph from outside: Grayscale turns the red wall grey");
+            g.nodes[gr].params["RWeight"] = 0.0f; g.nodes[gr].params["GWeight"] = 0.0f; ++f.post.fxVersion; draw(walls);
+            Check(at(-0.5f, 0.0f).c[0] <= 3, "the new version is compiled again (red weighs nothing: black)");
+            g.output = g.Add("Invert", {gr}); ++f.post.fxVersion; draw(walls);
+            Check(at(-0.5f, 0.0f).c[0] > 200, "Invert after it: white");
+            f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+        }
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);
         DrawItem wide = Item(84, 200, 200, 200); wide.color[3] = 0.0f; wide.model[0] = wide.model[5] = 1.2f;

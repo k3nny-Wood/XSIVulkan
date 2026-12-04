@@ -64,6 +64,11 @@ Plan Compile(const Graph& graph, const PlanLimits& limits = PlanLimits());
 // (The reference the generated shaders are checked against.)
 void EvalPixel(const Graph& graph, const Operation& op, const float* const* in, float* const* out);
 
+// One read of an FX Tree as text: lines "N<TAB>index<TAB>type<TAB>name<TAB>in0,in1,...<TAB>param=value;param=value;". An input operator
+// (ClipInOp, FileInputOp) with "viewport" in its name becomes the "Viewport" source. output: the operator to show, or "" for the last
+// one nothing else uses (an output operator, ClipOutOp, comes first when there is one).
+bool ParseTreeText(const std::string& text, const std::string& output, Graph& graph, std::string& error);
+
 // ---- running a plan ---------------------------------------------------------------------------------------------------------
 
 class Backend {
