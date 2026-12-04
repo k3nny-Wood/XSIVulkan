@@ -74,6 +74,11 @@ bool GpuFilter(const Node& node, FilterPlan& plan);     // false: no GPU form of
 struct DofParams { float nearFocus = 10, farFocus = 20, strength = 24, maxRadius = 0; };
 bool GpuDepthOfField(const Node& node, DofParams& dof);
 
+// Transform3D (2D move, scale and turn about z), Crop (the outside shows the fill colour) and RadialBlur in shaders/fx_geometry.frag. The
+// picture keeps the viewport's size; positions in the tree's pixels are taken against a 1920 x 1080 picture (the FX Tree's default size).
+struct GeoParams { int kind = 0; float v[3][4] = {}; float fill[3] = {}; };   // v: the shader's p2, p3 and p4.rgb
+bool GpuGeometry(const Node& node, GeoParams& geo);
+
 struct PlanLimits { int maxRunInputs = 8; int maxRunNodes = 64; };
 Plan Compile(const Graph& graph, const PlanLimits& limits = PlanLimits());
 

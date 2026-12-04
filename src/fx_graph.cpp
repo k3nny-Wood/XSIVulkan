@@ -174,6 +174,9 @@ static const OpDef kOps[] = {
     {"DirBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"SharpenFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"DepthOfField", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Transform3D", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Crop", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"RadialBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
 };
 
 const OpDef* FindOp(const std::string& type) {
@@ -210,6 +213,32 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
         const float a = n.Get("Direction", 0.0f) * 3.14159265f / 180.0f;
         p.pass[0] = Line(1, std::cos(a), std::sin(a), n.Get("Length", 10.0f));
         p.passes = 1;
+        return true;
+    }
+    return false;
+}
+
+bool GpuGeometry(const Node& n, GeoParams& g) {
+    g = GeoParams();
+    const float kW = 1920.0f, kH = 1080.0f, kRad = 3.14159265f / 180.0f;
+    g.fill[0] = n.Get("R", 0.0f); g.fill[1] = n.Get("G", 0.0f); g.fill[2] = n.Get("B", 0.0f);
+    if (n.type == "Transform3D") {       // the first posx / posy is the position, the second (posx#1) the pivot
+        g.kind = 0;
+        g.v[0][0] = n.Get("posx", 0.0f) / kW; g.v[0][1] = n.Get("posy", 0.0f) / kH;
+        g.v[0][2] = n.Get("posx#1", 0.0f) / kW; g.v[0][3] = n.Get("posy#1", 0.0f) / kH;
+        g.v[1][0] = n.Get("sclx", 1.0f); g.v[1][1] = n.Get("scly", 1.0f); g.v[1][2] = n.Get("rotz", 0.0f) * kRad;
+        return true;
+    }
+    if (n.type == "Crop") {
+        g.kind = 1;
+        g.v[0][0] = n.Get("Left", 0.0f) / kW; g.v[0][1] = n.Get("Bottom", 0.0f) / kH;
+        g.v[0][2] = n.Get("Right", kW) / kW; g.v[0][3] = n.Get("Top", kH) / kH;
+        g.fill[0] = g.fill[1] = g.fill[2] = 0.0f;
+        return true;
+    }
+    if (n.type == "RadialBlur") {        // the picture is averaged along the way from itself to a copy zoomed and turned about the centre
+        g.kind = 2;
+        g.v[0][0] = n.Get("CenterX", 0.5f); g.v[0][1] = n.Get("CenterY", 0.5f); g.v[0][2] = n.Get("Zoom", 1.0f); g.v[0][3] = n.Get("Angle", 0.0f) * kRad;
         return true;
     }
     return false;

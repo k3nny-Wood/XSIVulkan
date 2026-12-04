@@ -749,6 +749,23 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 Check(abs(int(kept.c[1]) - int(edgePlain.c[1])) <= 3 && abs(int(kept.c[0]) - int(edgePlain.c[0])) <= 3, "DepthOfField: everything inside the focus range stays sharp");
                 f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
             }
+            {   // step 4: Crop, Transform3D and RadialBlur
+                auto run = [&](fx::Graph& gr, float x) { f.post.fxGraph = &gr; ++f.post.fxVersion; draw(walls); return at(x, 0.0f); };
+                f.post.fxGraph = nullptr; reset(); draw(walls);
+                const Px edgePlain = at(-0.03f, 0.0f), redPlain = at(-0.5f, 0.0f);
+                fx::Graph crop;
+                crop.output = crop.Add("Crop", {crop.Add("Viewport")}, {{"Left", 0.0f}, {"Bottom", 0.0f}, {"Right", 960.0f}, {"Top", 1080.0f}});
+                const Px kept = run(crop, -0.5f), cut = run(crop, 0.5f);
+                Check(abs(int(kept.c[0]) - int(redPlain.c[0])) <= 3 && cut.c[0] <= 3 && cut.c[1] <= 3 && cut.c[2] <= 3, "Crop: the half inside stays, the outside is the fill colour");
+                fx::Graph move;
+                move.output = move.Add("Transform3D", {move.Add("Viewport")}, {{"posx", 960.0f}, {"sclx", 1.0f}, {"scly", 1.0f}});
+                const Px gone = run(move, -0.9f), shifted = run(move, 0.5f);
+                Check(gone.c[0] <= 3 && gone.c[1] <= 3 && shifted.c[0] > 40 && shifted.c[1] <= 3, "Transform3D: moved half a picture to the right, the red wall is on the right and the left is empty");
+                fx::Graph radial;
+                radial.output = radial.Add("RadialBlur", {radial.Add("Viewport")}, {{"CenterX", 0.9f}, {"CenterY", 0.5f}, {"Zoom", 1.5f}});
+                Check(run(radial, -0.03f).c[1] > edgePlain.c[1] + 8, "RadialBlur: the green wall is pulled over the edge");
+                f.post.fxGraph = nullptr; f.post.fxVersion = 0; reset();
+            }
         }
         reset(); f.post.vignette = 1.0f; f.post.vignetteSize = 0.1f;
         quad(84, receiver, 0, 0, 1);

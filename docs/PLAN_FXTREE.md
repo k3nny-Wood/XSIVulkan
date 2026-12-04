@@ -273,3 +273,11 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
   "Depth of field" on the Camera tab is independent and still runs after the tree. Orthographic views have meaningless depth blur: not handled.
 - Model, not a copy of Softimage's lens maths (`filter`, `maxz`, `preview` are not read). GPU-tested in `interop_test` (blurs across the edge
   outside the focus range, unchanged inside).
+
+## 14. Step 4, third part (2026-12-04): Crop, Transform3D, RadialBlur
+
+- `shaders/fx_geometry.frag` (one pass; the picture keeps the viewport's size): Crop shows the fill colour outside [Left, Right] x [Bottom, Top]
+  (against 1920 x 1080), Transform3D moves / scales / turns about z with the first `posx`/`posy` as the position and the second (`posx#1`) as the pivot
+  (a guess: the FX Tree has two parameters of each name), RadialBlur averages 32 taps from the picture to a copy zoomed by `Zoom` and turned by `Angle`
+  about the centre. `fx::GpuGeometry` maps the nodes. Not done: perspective (FOV, rotx/roty), `Resize` and the size-changing parts of Crop,
+  `LensFlare`. GPU-tested in `interop_test` (crop half, move half a picture, radial pull over an edge). Models again, not compared with Softimage.

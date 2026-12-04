@@ -222,7 +222,9 @@ correction come after, unless *Tone map and color correction after the tree* is 
   the directional blur). Sizes are pixels of the viewport picture, whatever size the tree itself is set to.
   `DepthOfField` uses the viewport's own depth (its Z Depth input is ignored): nearfocus / farfocus are the range in focus in scene units,
   flength and scale set the blur (24 pixels at the defaults, at 1080 high), maxcoc limits it. A model, like the blurs.
-  Every other operator is passed over (its first input goes through) and the add-on logs which ones. Transforms and flares come next.
+  `Crop` (the outside shows black), `Transform3D` (position, pivot, scale and turn about z; positions in tree pixels are taken against 1920 x 1080;
+  no perspective) and `RadialBlur` (zoom and angle about CenterX/CenterY) keep the viewport's size. `Resize` is not done (it changes the picture's size).
+  Every other operator is passed over (its first input goes through) and the add-on logs which ones. LensFlare and the rest come next.
 - The tree is read again when it changes (parameter edits, connections, operators added or removed).
 - **Application.XsiVkFxTree(Tree, Output)** returns how a tree reads: the operators, what is connected to what, what the viewport can run.
 
