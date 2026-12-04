@@ -174,6 +174,14 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
     const bool poll = now - g_lastPoll > 400;      // the events catch most changes; this catches the rest (and an undo)
     if (!g_dirty && !poll) return;
     g_lastPoll = now;
+    {   // temporary: what the Fx Tree view says is selected (to learn its format); logged when it changes
+        static std::string lastSel;
+        CValue sel;
+        if (Run(L"VkFxSel", tree, sel)) {
+            const std::string text = Narrow(sel.GetAsText());
+            if (text != lastSel) { lastSel = text; Application().LogMessage(CString("Vulkan viewport, FX Tree selection: ") + CString(text.c_str()), siInfoMsg); }
+        }
+    }
     CValue id;
     if (!Run(L"VkFxId", tree, id)) { if (g_have) { g_have = false; ++g_version; } g_dirty = false; return; }
     const std::string idText = Narrow(id.GetAsText());

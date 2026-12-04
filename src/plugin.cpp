@@ -473,7 +473,9 @@ PLUGIN_EXPORT XSI::CStatus XsiVkCommand_OnEvent(XSI::CRef& ref) {
     if (command.IsValid() && std::wcsstr(command.GetScriptingName().GetWideString(), L"FxOp")) {      // an FX Tree was edited
         if (std::wcscmp(command.GetScriptingName().GetWideString(), L"SetFxOpPos") == 0) {         // clicking (or moving) an operator logs this: it is the one the user is looking at
             const XSI::CValueArray args = context.GetAttribute(L"Arguments");
-            if (args.GetCount() > 0) FxTreeSelect(std::string(XSI::CString(args[0]).GetAsciiString()));
+            XSI::CString first;
+            if (args.GetCount() > 0) { first = XSI::CString(args[0]); FxTreeSelect(std::string(first.GetAsciiString())); }
+            XSI::Application().LogMessage(XSI::CString(L"Vulkan viewport, FX Tree click: ") + XSI::CString((LONG)args.GetCount()) + L" arguments, first = [" + first + L"]", XSI::siInfoMsg);
         }
         FxTreeDirty();
         MirrorSceneChanged(kTimeChanged);
