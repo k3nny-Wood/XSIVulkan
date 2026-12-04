@@ -304,3 +304,11 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
 - Still models: where in the chain a curve sits, what the L curve and the HSV graphs index. Not applied: Suppress / HR..LB graphs of HSV Adjust, Obey Matte.
 - Checked: `fx_test` (curve parsing, RGB / Luma / HSV adjust values, packing size), `interop_test` (flipping curves equal Invert, through RGB Adjust and
   through Color Correct), and a real tree read in xsibatch (curves counted per operator).
+
+## 17. Step 5, third part (2026-12-04): display mode, curve domain, timer, FadeColor
+
+- The tree runs on display-referred values (setting FX Display, default on): the viewport picture is tone mapped first, the composite then does not tone map again.
+- A curve is sampled over its real key range; a default curve (two keys, 0 -> 1, straight) is left out. `?dump` shows `name@t0/@t1/@v0/@v1`.
+- A 300 ms timer re-reads the shown tree (curve edits raise no event) and redraws when it changed.
+- `FadeColor`: the picture towards (R, G, B) by FadeLevel (GPU kind 12). `FadeUpDown` is not read.
+- Open: LensFlare, "Obey Matte" inputs, HSV Suppress / HR..LB graphs, comparison with the real FX Tree.

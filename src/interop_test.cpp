@@ -692,6 +692,10 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 tn.output = tn.Add("Tint", {tn.Add("Viewport")}, {{"R", 0.0f}, {"G", 1.0f}, {"B", 0.0f}});
                 const Px tinted = run(tn);
                 Check(tinted.c[0] <= 3 && tinted.c[1] > 5 && tinted.c[2] <= 3, "GPU Tint: the luminance in green");
+                fx::Graph fd;
+                fd.output = fd.Add("FadeColor", {fd.Add("Viewport")}, {{"R", 0.0f}, {"G", 0.0f}, {"B", 1.0f}, {"FadeLevel", 1.0f}});
+                const Px faded = run(fd);
+                Check(faded.c[0] <= 3 && faded.c[1] <= 3 && faded.c[2] > 40, "GPU FadeColor: fully faded to blue");
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");

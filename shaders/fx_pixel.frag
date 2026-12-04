@@ -148,6 +148,7 @@ void main() {
             for (int i = 0; i < 3; ++i) if ((mask & (1 << i)) != 0) o.rgb[i] = 1.0 - curveAt(curveStart(at + 2, mask, i), 1.0 - A.rgb[i]);
             used = 2 + 16 * bitCount(mask);
         }
+        else if (kind == 12) { const vec4 p1 = prog.d[at + 1]; o.rgb = A.rgb + (p1.xyz - A.rgb) * p1.w; used = 2; }
         r[dst] = o;
         at += used;
     }

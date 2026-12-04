@@ -68,6 +68,12 @@ static void EvalTint(const float* const* in, const Node& n, float* out) {
     for (int c = 0; c < 3; ++c) out[c] = in[0][c] + (l * tint[c] - in[0][c]) * mix;
     out[3] = in[0][3];
 }
+// FadeColor: the picture towards the colour (R, G, B) by FadeLevel (FadeUpDown is not read: a model).
+static void EvalFadeColor(const float* const* in, const Node& n, float* out) {
+    const float col[3] = {n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f)}, k = n.Get("FadeLevel", 0.0f);
+    for (int c = 0; c < 3; ++c) out[c] = in[0][c] + (col[c] - in[0][c]) * k;
+    out[3] = in[0][3];
+}
 static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
 
 // ---- curves --------------------------------------------------------------------------------------------------------------------------
@@ -260,6 +266,7 @@ static const OpDef kOps[] = {
     {"Grayscale", Kind::Pixel, 1, EvalGrayscale, nullptr},
     {"Over", Kind::Pixel, 2, EvalOver, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
+    {"FadeColor", Kind::Pixel, 1, EvalFadeColor, nullptr},
     {"HSVAdjust", Kind::Pixel, 1, EvalHsvAdjust, nullptr},
     {"ColorCorrect", Kind::Pixel, 1, EvalColorCorrect, nullptr},
     {"RGBAdjust", Kind::Pixel, 1, EvalRgbAdjust, nullptr},
@@ -384,6 +391,7 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
         v4(2, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), 0);
         return count;
     }
+    if (t == "FadeColor") { if (!need(1)) return 0; out[0] = 12; v4(1, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("FadeLevel", 0.0f)); return count; }
     if (t == "Tint") { if (!need(1)) return 0; out[0] = 6; v4(1, n.Get("R", 1.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("MixLevel", 1.0f)); return count; }
     // a curve is 16 vec4s (64 floats); the curves of an operator follow its other settings, in the order of the bits of a mask vec4
     auto curves = [&](const char* const* names, int count, int maskAt, int firstAt, float* outMask) -> int {

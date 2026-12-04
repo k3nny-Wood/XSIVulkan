@@ -348,6 +348,11 @@ int main() {
             Check(std::fabs(o[0] - 1.6f) < 1e-5f && std::fabs(o[1] - 0.5f) < 1e-5f && std::fabs(o[2] - std::sqrt(0.1f)) < 1e-5f, "HSV Adjust: gain, offset and gamma per channel");
         }
         {
+            fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("FadeColor", {v}, {{"R", 1.0f}, {"G", 1.0f}, {"B", 1.0f}, {"FadeLevel", 0.5f}});
+            one(g, px, o);
+            Check(std::fabs(o[0] - 0.9f) < 1e-5f && std::fabs(o[1] - 0.7f) < 1e-5f && std::fabs(o[2] - 0.55f) < 1e-5f, "FadeColor: halfway to white");
+        }
+        {
             fx::Graph g; const int v = g.Add("Viewport"); g.output = g.Add("Tint", {v}, {{"R", 0.0f}, {"G", 1.0f}, {"B", 0.0f}, {"MixLevel", 1.0f}});
             one(g, px, o);
             const float l = 0.8f * 0.3f + 0.4f * 0.59f + 0.1f * 0.11f;
