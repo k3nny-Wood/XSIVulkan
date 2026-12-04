@@ -815,13 +815,15 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         if (!preferred.empty()) {          // the clicked operator, when its picture comes from the viewport
             for (int i = 0; i < n; ++i) if (names[i] == preferred && dist(i) >= 0) out = i;
         }
+        auto joins = [&](int i) { int c = 0; for (int u : graph.nodes[i].inputs) if (u >= 0) ++c; return c; };     // an operator that joins two pictures beats the clip's own output
         int bestDepth = 0;
-        for (int i = 0; i < n && out < 0; ++i) {       // the end of the longest chain that starts at the viewport; on a tie the tree's own output operator, else the later one
+        const bool chosen = out >= 0;
+        for (int i = 0; i < n && !chosen; ++i) {       // the end of the longest chain that starts at the viewport; on a tie the tree's own output operator, else the later one
             if (used[i]) continue;
             const int d = dist(i);
             if (d <= 0) continue;
             const bool tie = d == bestDepth && out >= 0;
-            if (d > bestDepth || (tie && !(graph.nodes[out].type == "ClipOutOp" && graph.nodes[i].type != "ClipOutOp"))) { bestDepth = d; out = i; }
+            if (d > bestDepth || (tie && !(graph.nodes[out].type == "ClipOutOp" && graph.nodes[i].type != "ClipOutOp" && joins(i) < 2))) { bestDepth = d; out = i; }
         }
         if (out < 0) {                      // nothing is connected to the viewport: the old rule
             for (int i = 0; i < n && out < 0; ++i) if (graph.nodes[i].type == "ClipOutOp") out = i;

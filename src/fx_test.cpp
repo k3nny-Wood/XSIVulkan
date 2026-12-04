@@ -443,6 +443,15 @@ int main() {
         const bool ok = fx::ParseTreeText(text, "", g, err, "");
         Check(ok && g.nodes[0].type == "Viewport" && g.nodes[1].type == "ImageInput" && g.nodes[1].file == "C:\\pics\\a;b.png", "an image clip is an ImageInput with its file; the pass input is the viewport");
     }
+    {   // the viewport clip's own ClipOutOp does not win over an operator that takes a second picture
+        const std::string text =
+            "N\t0\tClipInOp\tFromClip_viewport\t\tActive=1;\n"
+            "N\t1\tClipOutOp\tClipOut\t0\tActive=1;\n"
+            "N\t2\tClipInOp\tFromClip_b\t\tActive=1;@file=C:\\b.png;\n"
+            "N\t3\tDissolve\tDissolve\t0,2,-1\tActive=1;\n";
+        fx::Graph g; std::string err;
+        Check(fx::ParseTreeText(text, "", g, err, "") && g.output == 3, "the output is the Dissolve, not the viewport clip's ClipOutOp");
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }
