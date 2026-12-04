@@ -68,6 +68,29 @@ vec3 ccSet(int at, vec3 inC) {
     return vec3(ccLevels(prog.d[at + 11], v.x), ccLevels(prog.d[at + 11], v.y), ccLevels(prog.d[at + 11], v.z));
 }
 
+// One light of a LensFlare, seen from pixel p (picture fractions, y up, d in picture heights): core, a ring and ghosts along the line through the
+// centre, the glow and the star. A procedural stand-in for the preset picture.
+vec3 flareLight(vec2 p, vec2 L, float asp, float scale, vec4 star, vec4 star2, vec4 glow) {
+    const float aspect = fx.p[0].x / fx.p[0].y;
+    const vec2 k = vec2(aspect * asp, 1.0);
+    const vec2 d = (p - L) * k;
+    const float r = length(d);
+    float v = exp(-pow(r / (0.012 * scale), 2.0)) + 0.35 * exp(-pow(r / (0.05 * scale), 2.0));
+    v += 0.25 * exp(-pow((r - 0.14 * scale) / (0.012 * scale), 2.0));
+    for (int i = 1; i <= 3; ++i) {
+        const vec2 g = L + (vec2(0.5) - L) * (0.8 + 0.6 * float(i));
+        const float gr = length((p - g) * k), rad = (0.02 + 0.012 * float(i)) * scale;
+        v += 0.18 / float(i) * (1.0 - smoothstep(rad * 0.7, rad, gr));
+    }
+    if (glow.z > 0.5) v += glow.x * exp(-pow(r / max(glow.y * 0.3, 1e-3), 1.0 + glow.w));
+    if (star.x > 0.5) {
+        const float a = atan(d.y, d.x) - star2.x, n = max(star.y, 1.0);
+        const float ray = pow(abs(cos(0.5 * n * a)), 1.0 / max(star.w * 8.0, 0.05));
+        v += star2.y * ray * exp(-r / max(star.z * 0.5, 1e-3)) * 0.6;
+    }
+    return vec3(v);
+}
+
 void main() {
     const vec2 uv = gl_FragCoord.xy / fx.p[0].xy;
     const int base = int(fx.p[0].z + 0.5);
@@ -149,6 +172,19 @@ void main() {
             used = 2 + 16 * bitCount(mask);
         }
         else if (kind == 12) { const vec4 p1 = prog.d[at + 1]; o.rgb = A.rgb + (p1.xyz - A.rgb) * p1.w; used = 2; }
+        else if (kind == 13) {     // LensFlare: added to the picture, light by light
+            const vec4 p1 = prog.d[at + 1], p2 = prog.d[at + 2], p3 = prog.d[at + 3], p4 = prog.d[at + 4];
+            const int lights = int(p4.z + 0.5);
+            const vec2 pp = vec2(uv.x, 1.0 - uv.y);
+            vec3 add = vec3(0.0);
+            for (int i = 0; i < 3; ++i) {
+                if ((lights & (1 << i)) == 0) continue;
+                const vec4 lc = prog.d[at + 5 + 2 * i], lp = prog.d[at + 6 + 2 * i];
+                add += lc.rgb * flareLight(pp, lp.xy, p1.z, p1.y, p2, vec4(p3.x, p3.y, 0.0, 0.0), vec4(p4.x, p3.w, 1.0, p4.y) * vec4(1.0, 1.0, p3.z, 1.0));
+            }
+            o.rgb = A.rgb + add * p1.x;
+            used = 11;
+        }
         r[dst] = o;
         at += used;
     }

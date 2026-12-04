@@ -74,6 +74,8 @@ static void EvalFadeColor(const float* const* in, const Node& n, float* out) {
     for (int c = 0; c < 3; ++c) out[c] = in[0][c] + (col[c] - in[0][c]) * k;
     out[3] = in[0][3];
 }
+// LensFlare is drawn on the GPU only (it needs the pixel's place); the reference evaluator passes the picture through.
+static void EvalFlarePass(const float* const* in, const Node&, float* out) { for (int c = 0; c < 4; ++c) out[c] = in[0][c]; }
 static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
 
 // ---- curves --------------------------------------------------------------------------------------------------------------------------
@@ -267,6 +269,7 @@ static const OpDef kOps[] = {
     {"Over", Kind::Pixel, 2, EvalOver, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
     {"FadeColor", Kind::Pixel, 1, EvalFadeColor, nullptr},
+    {"LensFlare", Kind::Pixel, 1, EvalFlarePass, nullptr},
     {"HSVAdjust", Kind::Pixel, 1, EvalHsvAdjust, nullptr},
     {"ColorCorrect", Kind::Pixel, 1, EvalColorCorrect, nullptr},
     {"RGBAdjust", Kind::Pixel, 1, EvalRgbAdjust, nullptr},
@@ -389,6 +392,26 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
         out[0] = 5;
         v4(1, n.Get("Opacity", 1.0f), n.Get("FGType", 1.0f) != 0.0f ? 1.0f : 0.0f, 0, 0);
         v4(2, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), 0);
+        return count;
+    }
+    if (t == "LensFlare") {      // the preset picture (.pic) is not read: a procedural flare (core, ghosts, glow, star) stands in; see fx_pixel.frag
+        if (!need(10)) return 0;
+        out[0] = 13;
+        const float kW = 1920.0f, kH = 1080.0f, kRad = 3.14159265f / 180.0f;
+        const bool on = n.Get("Flare", 1.0f) != 0.0f;
+        v4(1, on ? n.Get("Intensity", 1.0f) : 0.0f, n.Get("FlareScale", 1.0f), n.Get("FlareAspect", 1.0f), n.Get("CompMode", 1.0f));
+        v4(2, n.Get("Star", 0.0f), n.Get("StarRays", 4.0f), n.Get("StarRaysLen", 0.4f), n.Get("StarRaysThick", 0.1f));
+        v4(3, n.Get("StarRot", 0.0f) * kRad, n.Get("StarBri", 1.0f), n.Get("Glow", 0.0f), n.Get("GlowSize", 0.5f));
+        int mask = 0;
+        const char* sfx[3] = {"", "#1", "#2"};
+        for (int i = 0; i < 3; ++i) {
+            const std::string k = std::string(sfx[i]);
+            if (n.Get(("Light" + std::to_string(i + 1)).c_str(), i == 0 ? 1.0f : 0.0f) != 0.0f) mask |= 1 << i;
+            static const float dr[3][5] = {{1, 1, 1, 480, 324}, {1, 1, 0.8f, 240, 162}, {0.8f, 0.8f, 1, 360, 243}};
+            v4(5 + 2 * i, n.Get(("R" + k).c_str(), dr[i][0]), n.Get(("G" + k).c_str(), dr[i][1]), n.Get(("B" + k).c_str(), dr[i][2]), 0);
+            v4(6 + 2 * i, n.Get(("posx" + k).c_str(), dr[i][3]) / kW, n.Get(("posy" + k).c_str(), dr[i][4]) / kH, 0, 0);
+        }
+        v4(4, n.Get("GlowBri", 1.0f), n.Get("GlowFallOff", 1.0f), float(mask), 0);
         return count;
     }
     if (t == "FadeColor") { if (!need(1)) return 0; out[0] = 12; v4(1, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("FadeLevel", 0.0f)); return count; }

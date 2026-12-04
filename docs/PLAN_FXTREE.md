@@ -312,3 +312,4 @@ The "Obey Matte" port exists on almost every operator (a mask input that limits 
 - A 300 ms timer re-reads the shown tree (curve edits raise no event) and redraws when it changed.
 - `FadeColor`: the picture towards (R, G, B) by FadeLevel (GPU kind 12). `FadeUpDown` is not read.
 - Open: LensFlare, "Obey Matte" inputs, HSV Suppress / HR..LB graphs, comparison with the real FX Tree.
+- LensFlare (2026-12-04): GPU only, additive, kind 13 of fx_pixel.frag. The preset .pic picture is not read: a procedural flare (core, ring, ghosts, glow, star) stands in. Lights 1-3 (colour, position against 1920x1080), Intensity, FlareScale, FlareAspect, Star*, Glow* are read; CompMode is not.

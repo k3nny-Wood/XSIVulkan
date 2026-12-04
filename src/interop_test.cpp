@@ -696,6 +696,12 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 fd.output = fd.Add("FadeColor", {fd.Add("Viewport")}, {{"R", 0.0f}, {"G", 0.0f}, {"B", 1.0f}, {"FadeLevel", 1.0f}});
                 const Px faded = run(fd);
                 Check(faded.c[0] <= 3 && faded.c[1] <= 3 && faded.c[2] > 40, "GPU FadeColor: fully faded to blue");
+                fx::Graph fl;
+                fl.output = fl.Add("LensFlare", {fl.Add("Viewport")}, {{"posx", 960.0f}, {"posy", 540.0f}, {"Intensity", 3.0f}});
+                const Px flared = run(fl);
+                fl.nodes[fl.output].params["Flare"] = 0.0f;
+                const Px unflared = run(fl);
+                Check(flared.c[0] > unflared.c[0] + 20 && flared.c[2] > unflared.c[2] + 20, "GPU LensFlare: the light adds to the centre of the picture, off adds nothing");
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");
