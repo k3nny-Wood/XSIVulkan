@@ -1528,8 +1528,17 @@ struct FxState : fx::Backend {
             if (n > 1) { wide.assign(size_t(n) - 1, L' '); MultiByteToWideChar(CP_ACP, 0, file.c_str(), -1, &wide[0], n); }
         }
         if (!g_pictureLoader || !g_pictureLoader(wide, rgba, pw, ph) || pw <= 0 || ph <= 0 || rgba.size() < size_t(pw) * ph * 4) { rgba.assign(4, 0); rgba[3] = 255; pw = ph = 1; }
-        std::vector<uint8_t> top(rgba.size());
-        std::memcpy(top.data(), rgba.data(), top.size());   // the framebuffer's row 0 is the bottom (as the file's first row)
+        // The picture keeps its own size on the tree's 1920 x 1080 frame, in the bottom left corner (as the FX Viewer shows it); the rest is empty
+        // (alpha 0). Inside the picture the alpha is at least 1/255, so an empty pixel can be told from a transparent one (Obey Matte: outside = no mask).
+        const int cw = 1920, ch = 1080;
+        std::vector<uint8_t> top(size_t(cw) * ch * 4, 0);
+        for (int y = 0; y < (std::min)(ph, ch); ++y)
+            for (int x = 0; x < (std::min)(pw, cw); ++x) {
+                const uint8_t* from = &rgba[(size_t(y) * pw + x) * 4];
+                uint8_t* to = &top[(size_t(y) * cw + x) * 4];
+                to[0] = from[0]; to[1] = from[1]; to[2] = from[2]; to[3] = (std::max)(from[3], uint8_t(1));
+            }
+        pw = cw; ph = ch;
         Texture tex;
         Buffer staging;
         std::string e;

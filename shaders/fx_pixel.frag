@@ -212,7 +212,7 @@ void main() {
             }
             used = 3;
         }
-        if (matte >= 0) { const vec4 M = r[matte]; o.rgb = mix(A.rgb, o.rgb, clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a)); }     // Obey Matte
+        if (matte >= 0) { const vec4 M = r[matte]; o.rgb = mix(A.rgb, o.rgb, M.a <= 0.0001 ? 1.0 : clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a)); }     // Obey Matte: where the matte picture is empty (outside its image) the effect is not masked
         r[dst] = o;
         at += used;
     }

@@ -717,7 +717,8 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 Check(abs(int(run(wp).c[0]) - int(run(plain).c[0])) <= 2, "GPU Wipe: at 0 shows the first input");
                 // an image clip: a picture of its own (the stub gives red above, blue below), mixed in by Dissolve
                 InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) {
-                    pw = 1; ph = 2; rgba = {0, 0, 255, 255, 255, 0, 0, 255};      // bottom row first: blue, then red on top
+                    pw = 1920; ph = 1080; rgba.assign(size_t(pw) * ph * 4, 255);      // bottom row first: blue in the lower half, red in the upper half
+                    for (int y = 0; y < ph; ++y) for (int x = 0; x < pw; ++x) { uint8_t* q = &rgba[(size_t(y) * pw + x) * 4]; q[0] = y < ph / 2 ? 0 : 255; q[1] = 0; q[2] = y < ph / 2 ? 255 : 0; }
                     return true;
                 });
                 fx::Graph im;
@@ -791,14 +792,24 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     Check(abs(int(held.c[0]) - int(base3.c[0])) <= 3 && abs(int(passed.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte: black keeps the picture, white lets the Invert through");
                 }
                 {   // Obey Matte from an image clip (the stub picture: red above, blue below)
-                    InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) { pw = 1; ph = 1; rgba = {255, 255, 255, 255}; return true; });
+                    InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) { pw = 960; ph = 540; rgba.assign(size_t(pw) * ph * 4, 255); return true; });      // white, half the frame, bottom left
                     fx::Graph mg;
                     const int v = mg.Add("Viewport"), pic = mg.Add("ImageInput");
                     mg.nodes[pic].file = "white.png";
                     mg.output = mg.Add("Invert", {v, pic});
                     const Px thru = run(mg);
-                    printf("matte from picture: %d (picture %d)\n", thru.c[0], base3.c[0]);
                     Check(abs(int(thru.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte from an image clip: a white picture lets the effect through");
+                    InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) { pw = 960; ph = 540; rgba.assign(size_t(pw) * ph * 4, 0); for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255; return true; });
+                    mg.nodes[pic].file = "black.png";
+                    ++f.post.fxVersion; draw(walls);
+                    const Px inside = at(-0.5f, -0.5f);
+                    Check(abs(int(inside.c[0]) - int(base3.c[0])) <= 3, "GPU Obey Matte: inside a black picture the effect is masked out");
+                                        InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) { pw = 960; ph = 540; rgba.assign(size_t(pw) * ph * 4, 255); return true; });
+                    fx::Graph pl;
+                    { const int v2 = pl.Add("Viewport"), p2 = pl.Add("ImageInput"); pl.nodes[p2].file = "white2.png"; pl.output = pl.Add("Dissolve", {v2, p2}, {{"DissolveLevel", 1.0f}}); }
+                    f.post.fxGraph = &pl; ++f.post.fxVersion; draw(walls);
+                    const Px corner = at(-0.5f, -0.5f), faraway = at(0.5f, 0.5f);
+                    Check(corner.c[0] > 230 && corner.c[1] > 230 && faraway.c[0] < 200 && faraway.c[1] < 200, "GPU image clip: a half-frame picture sits in the bottom left corner, the rest is empty (transparent)");
                 }
                 fx::Graph ov;
                 {
