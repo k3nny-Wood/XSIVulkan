@@ -790,6 +790,16 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px passed = run(og);
                     Check(abs(int(held.c[0]) - int(base3.c[0])) <= 3 && abs(int(passed.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte: black keeps the picture, white lets the Invert through");
                 }
+                {   // Obey Matte from an image clip (the stub picture: red above, blue below)
+                    InteropSetPictureLoader([](const std::wstring&, std::vector<uint8_t>& rgba, int& pw, int& ph) { pw = 1; ph = 1; rgba = {255, 255, 255, 255}; return true; });
+                    fx::Graph mg;
+                    const int v = mg.Add("Viewport"), pic = mg.Add("ImageInput");
+                    mg.nodes[pic].file = "white.png";
+                    mg.output = mg.Add("Invert", {v, pic});
+                    const Px thru = run(mg);
+                    printf("matte from picture: %d (picture %d)\n", thru.c[0], base3.c[0]);
+                    Check(abs(int(thru.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte from an image clip: a white picture lets the effect through");
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");
