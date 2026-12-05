@@ -86,7 +86,7 @@ Function VkFxSel(treeName)
 End Function
 
 Function VkFxRead(treeName)
-    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks, t0, t1, v0, v1, cn, cl, fnm
+    Dim t, d, op, i, c, line, ins, up, seen, p, v, k, name, s, fc, j, ks, t0, t1, v0, v1, cn, cl, fnm, dbg
     Set t = Nothing
     On Error Resume Next
     Set t = Application.Dictionary.GetObject(treeName, False)
@@ -178,9 +178,14 @@ Function VkFxRead(treeName)
             cn = CStr(op.Parameters("ClipName").Value)
             Set cl = Nothing
             Set cl = Application.Dictionary.GetObject("Clips." & cn, False)
-            fnm = CStr(cl.Source.FileName)
+            fnm = CStr(cl.Source.Parameters("FileName").Value)
+            If fnm <> "" Then
+                If Not CreateObject("Scripting.FileSystemObject").FileExists(fnm) Then fnm = ""
+            End If
+            dbg = "clip '" & cn & "' " & TypeName(cl) & " " & Err.Description
             On Error GoTo 0
             If fnm <> "" Then line = line & "@file=" & Replace(Replace(fnm, "%", "%25"), ";", "%3B") & ";"
+            line = line & "@note=" & Replace(Replace(dbg, "%", "%25"), ";", "%3B") & ";"
         End If
         If op.Type = "FileInputOp" Then
             fnm = ""
@@ -189,8 +194,10 @@ Function VkFxRead(treeName)
             If fnm <> "" Then
                 If Not CreateObject("Scripting.FileSystemObject").FileExists(fnm) Then fnm = ""
             End If
+            dbg = "file '" & CStr(op.Parameters("FileName").Value) & "' " & Err.Description
             On Error GoTo 0
             If fnm <> "" Then line = line & "@file=" & Replace(Replace(fnm, "%", "%25"), ";", "%3B") & ";"
+            line = line & "@note=" & Replace(Replace(dbg, "%", "%25"), ";", "%3B") & ";"
         End If
         s = s & "N" & vbTab & CStr(d.Item(op.Name)) & vbTab & op.Type & vbTab & op.Name & vbTab & ins & vbTab & line & vbLf
     Next
@@ -287,6 +294,24 @@ void FxTreeUpdate(const std::wstring& tree, const std::wstring& output) {
     CValue text;
     if (!Run(L"VkFxRead", tree, text)) return;
     const std::string t = Narrow(text.GetAsText());
+    {   // what the input operators gave (once per change of the tree): the picture files the viewport can show
+        static std::string lastInputs;
+        std::string inputs;
+        size_t from = 0;
+        while (from < t.size()) {
+            size_t to = t.find('\n', from);
+            if (to == std::string::npos) to = t.size();
+            const std::string line = t.substr(from, to - from);
+            from = to + 1;
+            if (line.find("ClipInOp") == std::string::npos && line.find("FileInputOp") == std::string::npos) continue;
+            const size_t note = line.find("@note="), file = line.find("@file=");
+            std::string name = line;
+            for (int i = 0; i < 3; ++i) { const size_t tab = name.find('\t'); if (tab != std::string::npos) name = name.substr(tab + 1); }
+            name = name.substr(0, name.find('\t'));
+            inputs += "  " + name + ": " + (file != std::string::npos ? "picture file found" : "no picture file") + (note != std::string::npos ? " (" + line.substr(note + 6, line.find(';', note) - note - 6) + ")" : "") + "\n";
+        }
+        if (inputs != lastInputs) { lastInputs = inputs; if (!inputs.empty()) Application().LogMessage(CString("Vulkan viewport, FX Tree inputs:\n") + CString(inputs.c_str()), siInfoMsg); }
+    }
     const std::string key = t + "\n#" + g_selected;      // the picture changes with the tree and with the clicked operator
     if (g_have && key == g_text) return;
     fx::Graph graph;

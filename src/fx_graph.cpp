@@ -759,6 +759,7 @@ bool ParseTreeText(const std::string& text, const std::string& output, fx::Graph
         for (const std::string& kv : Split(f[5], ';')) {
             const size_t eq = kv.find('=');
             if (eq == std::string::npos) continue;
+            if (kv.compare(0, eq, "@note") == 0) continue;
             if (kv.compare(0, eq, "@file") == 0) {       // an image clip's file: ';' and '%' are escaped as %3B and %25
                 std::string v = kv.substr(eq + 1), r;
                 for (size_t i = 0; i < v.size(); ++i) {
