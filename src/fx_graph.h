@@ -81,6 +81,9 @@ bool GpuDepthOfField(const Node& node, DofParams& dof);
 struct GeoParams { int kind = 0; float v[3][4] = {}; float fill[3] = {}; };   // v: the shader's p2, p3 and p4.rgb
 bool GpuGeometry(const Node& node, GeoParams& geo);
 
+// True when the picture of `node` is a matte made by an extract or Cutout operator somewhere up its first input chain: then the matte is its alpha, not its brightness.
+bool MatteIsAlpha(const Graph& g, int node);
+
 struct PlanLimits { int maxRunInputs = 8; int maxRunNodes = 64; };
 Plan Compile(const Graph& graph, const PlanLimits& limits = PlanLimits());
 

@@ -811,6 +811,16 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px corner = at(-0.5f, -0.5f), faraway = at(0.5f, 0.5f);
                     Check(corner.c[0] > 230 && corner.c[1] > 230 && faraway.c[0] < 200 && faraway.c[1] < 200, "GPU image clip: a half-frame picture sits in the bottom left corner, the rest is empty (transparent)");
                 }
+                {   // a matte made by an extract is used by its alpha: a black picture gives alpha 0 (masked), a white one alpha 1
+                    fx::Graph eg;
+                    const int v = eg.Add("Viewport"), lvl = eg.Add("Exposure", {v}, {{"stops", -30.0f}});
+                    const int ext = eg.Add("LumaExtract", {lvl});
+                    eg.output = eg.Add("Invert", {v, ext});
+                    const Px masked = run(eg);
+                    eg.nodes[lvl].params["stops"] = 30.0f;
+                    const Px open = run(eg);
+                    Check(abs(int(masked.c[0]) - int(base3.c[0])) <= 3 && abs(int(open.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte from a LumaExtract: its alpha is the matte");
+                }
                 {   // Extract, Cutout, PreMultiply: a flat picture
                     fx::Graph xg;
                     xg.output = xg.Add("LumaExtract", {xg.Add("Viewport")}, {{"PreMultiplyRGB", 0.0f}});

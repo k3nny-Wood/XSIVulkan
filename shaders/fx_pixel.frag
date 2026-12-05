@@ -102,7 +102,7 @@ void main() {
     int at = base + 1;
     for (int s = 0; s < steps; ++s) {
         const vec4 h = prog.d[at];
-        const int kindRaw = int(h.x + 0.5), kind = kindRaw % 100, matte = kindRaw / 100 - 1, dst = int(h.y + 0.5), a = int(h.z + 0.5), b = int(h.w + 0.5);
+        const int kindAll = int(h.x + 0.5), kindRaw = kindAll % 100000, kind = kindRaw % 100, matte = kindRaw / 100 - 1, alphaMatte = kindAll / 100000, dst = int(h.y + 0.5), a = int(h.z + 0.5), b = int(h.w + 0.5);
         const vec4 A = r[a], B = r[b];
         vec4 o = A;
         int used = 1;
@@ -234,7 +234,12 @@ void main() {
             o.rgb = prog.d[at + 1].x > 0.5 ? (al > 1e-4 ? A.rgb / al : A.rgb) : A.rgb * al;
             used = 2;
         }
-        if (matte >= 0) { const vec4 M = r[matte]; o.rgb = mix(A.rgb, o.rgb, M.a <= 0.0001 ? 1.0 : clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a)); }     // Obey Matte: where the matte picture is empty (outside its image) the effect is not masked
+        if (matte >= 0) {      // Obey Matte: the matte picture's luminance * coverage, or its alpha when an extract made it; where the picture is empty (outside its image) nothing is masked
+            const vec4 M = r[matte];
+            const float cov = M.a > 1.5 ? M.a - 2.0 : M.a;
+            const float mv = alphaMatte != 0 ? clamp(cov, 0.0, 1.0) : (M.a <= 0.0001 ? 1.0 : clamp(dot(M.rgb, kLuma), 0.0, 1.0) * cov);
+            o.rgb = mix(A.rgb, o.rgb, mv);
+        }
         r[dst] = o;
         at += used;
     }

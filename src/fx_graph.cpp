@@ -394,6 +394,16 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
     return false;
 }
 
+bool MatteIsAlpha(const Graph& g, int node) {
+    for (int guard = 0; node >= 0 && node < int(g.nodes.size()) && guard < 64; ++guard) {
+        const std::string& t = g.nodes[node].type;
+        if (t == "LumaExtract" || t == "ChromaExtract" || t == "ColorExtract" || t == "HueExtract" || t == "Cutout") return true;
+        if (g.nodes[node].inputs.empty()) return false;
+        node = g.nodes[node].inputs[0];
+    }
+    return false;
+}
+
 bool GpuGeometry(const Node& n, GeoParams& g) {
     g = GeoParams();
     const float kW = 1920.0f, kH = 1080.0f, kRad = 3.14159265f / 180.0f;
@@ -525,7 +535,7 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
     if (t == "LumaExtract" || t == "ChromaExtract" || t == "ColorExtract" || t == "HueExtract") {      // the alpha from the luminance, the chroma, the likeness to a colour or to its hue, through the graph
         const char* graph = t == "LumaExtract" ? "LumaGraph" : t == "ChromaExtract" ? "ChromaGraph" : "Graph";
         const std::vector<float>* c = CurveOf(n, graph);
-        if (!need(3 + (c ? 16 : 0))) return 0;
+        if (!need(2 + (c ? 16 : 0))) return 0;
         out[0] = 19;
         v4(1, t == "LumaExtract" ? 0.0f : t == "ChromaExtract" ? 1.0f : t == "ColorExtract" ? 2.0f : 3.0f, n.Get("PreMultiplyRGB", 0.0f) != 0.0f ? 1.0f : 0.0f, c ? 1.0f : 0.0f, 0);
         v4(2, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 1.0f), 0);

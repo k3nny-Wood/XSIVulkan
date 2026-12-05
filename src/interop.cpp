@@ -1656,7 +1656,7 @@ struct FxState : fx::Backend {
             step[2] = float(ports.size() > 0 ? reg(ports[0]) : 0);
             step[3] = float(ports.size() > 1 ? reg(ports[1]) : 0);
             if (const fx::OpDef* def = fx::FindOp(g.nodes[op.nodes[k]].type)) {      // Obey Matte: the register of the matte + 1, times 100, added to the kind
-                if (int(ports.size()) > def->inputs && ports[def->inputs] >= 0) step[0] += 100.0f * float(reg(ports[def->inputs]) + 1);
+                if (int(ports.size()) > def->inputs && ports[def->inputs] >= 0) step[0] += (fx::MatteIsAlpha(g, ports[def->inputs]) ? 100000.0f : 0.0f) + 100.0f * float(reg(ports[def->inputs]) + 1);
             }
             if (std::fmod(step[0], 100.0f) == 5.0f && ports.size() > 2 && ports[2] >= 0) step[6] = float(reg(ports[2]) + 1);     // Composite's Matte port: its register + 1 in the settings (0: none)
             program.insert(program.end(), step, step + 4 * vec4s);
