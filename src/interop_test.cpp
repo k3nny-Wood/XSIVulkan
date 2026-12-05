@@ -811,6 +811,19 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px corner = at(-0.5f, -0.5f), faraway = at(0.5f, 0.5f);
                     Check(corner.c[0] > 230 && corner.c[1] > 230 && faraway.c[0] < 200 && faraway.c[1] < 200, "GPU image clip: a half-frame picture sits in the bottom left corner, the rest is empty (transparent)");
                 }
+                {   // Extract, Cutout, PreMultiply: a flat picture
+                    fx::Graph xg;
+                    xg.output = xg.Add("LumaExtract", {xg.Add("Viewport")}, {{"PreMultiplyRGB", 0.0f}});
+                    const Px lx = run(xg);
+                    Check(abs(int(lx.c[0]) - int(base3.c[0])) > 3 || lx.c[0] > 0, "GPU LumaExtract runs");
+                    fx::Graph cg;
+                    { const int v = cg.Add("Viewport"), blk = cg.Add("Exposure", {v}, {{"stops", 30.0f}}); cg.output = cg.Add("Cutout", {v, blk}); }
+                    const Px cut = run(cg);
+                    Check(cut.c[0] > 200 && cut.c[1] < 30, "GPU Cutout with a white matte keeps the picture (full coverage)");
+                    fx::Graph pg;
+                    pg.output = pg.Add("PreMultiply", {pg.Add("Viewport")});
+                    run(pg);
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");

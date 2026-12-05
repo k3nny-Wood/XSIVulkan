@@ -109,6 +109,8 @@ static void EvalLin2Log(const float* const* in, const Node& n, float* out) {
     }
     out[3] = in[0][3];
 }
+// Extract operators make a matte (the alpha) from the picture, Cutout applies a matte, PreMultiply multiplies by the alpha. GPU only (CPU: pass through).
+static void EvalPass(const float* const* in, const Node&, float* out) { for (int c = 0; c < 4; ++c) out[c] = in[0][c]; }
 static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
 
 // ---- curves --------------------------------------------------------------------------------------------------------------------------
@@ -306,6 +308,12 @@ static const OpDef kOps[] = {
     {"Wipe", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
     {"FadeColor", Kind::Pixel, 1, EvalFadeColor, nullptr},
+    {"LumaExtract", Kind::Pixel, 2, EvalPass, nullptr},
+    {"ChromaExtract", Kind::Pixel, 2, EvalPass, nullptr},
+    {"ColorExtract", Kind::Pixel, 2, EvalPass, nullptr},
+    {"HueExtract", Kind::Pixel, 2, EvalPass, nullptr},
+    {"Cutout", Kind::Pixel, 2, EvalPass, nullptr},
+    {"PreMultiply", Kind::Pixel, 1, EvalPass, nullptr},
     {"SwapComponent", Kind::Pixel, 1, EvalSwap, nullptr},
     {"Log2Lin", Kind::Pixel, 1, EvalLog2Lin, nullptr},
     {"Lin2Log", Kind::Pixel, 1, EvalLin2Log, nullptr},
@@ -514,6 +522,18 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
         v4(2, CineonOffset(n), 0, 0, 0);
         return count;
     }
+    if (t == "LumaExtract" || t == "ChromaExtract" || t == "ColorExtract" || t == "HueExtract") {      // the alpha from the luminance, the chroma, the likeness to a colour or to its hue, through the graph
+        const char* graph = t == "LumaExtract" ? "LumaGraph" : t == "ChromaExtract" ? "ChromaGraph" : "Graph";
+        const std::vector<float>* c = CurveOf(n, graph);
+        if (!need(3 + (c ? 16 : 0))) return 0;
+        out[0] = 19;
+        v4(1, t == "LumaExtract" ? 0.0f : t == "ChromaExtract" ? 1.0f : t == "ColorExtract" ? 2.0f : 3.0f, n.Get("PreMultiplyRGB", 0.0f) != 0.0f ? 1.0f : 0.0f, c ? 1.0f : 0.0f, 0);
+        v4(2, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 1.0f), 0);
+        if (c) std::memcpy(out + 4 * 3, c->data(), 64 * sizeof(float));
+        return count;
+    }
+    if (t == "Cutout") { if (!need(1)) return 0; out[0] = 20; v4(1, n.Get("PreMultiplyRGB", 0.0f) != 0.0f ? 1.0f : 0.0f, 0, 0, 0); return count; }
+    if (t == "PreMultiply") { if (!need(1)) return 0; out[0] = 21; v4(1, n.Get("Operation", 0.0f), 0, 0, 0); return count; }
     if (t == "FadeColor") { if (!need(1)) return 0; out[0] = 12; v4(1, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("FadeLevel", 0.0f)); return count; }
     if (t == "Tint") { if (!need(1)) return 0; out[0] = 6; v4(1, n.Get("R", 1.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("MixLevel", 1.0f)); return count; }
     // a curve is 16 vec4s (64 floats); the curves of an operator follow its other settings, in the order of the bits of a mask vec4

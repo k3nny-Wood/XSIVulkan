@@ -212,6 +212,28 @@ void main() {
             }
             used = 3;
         }
+        else if (kind == 19) {     // Luma / Chroma / Color / Hue Extract: the alpha is the graph of the luminance, the chroma, the likeness to a colour or to its hue
+            const vec4 p1 = prog.d[at + 1], p2 = prog.d[at + 2];
+            const int mode = int(p1.x + 0.5);
+            float x;
+            if (mode == 0) x = dot(A.rgb, kLuma);
+            else if (mode == 1) x = max(A.r, max(A.g, A.b)) - min(A.r, min(A.g, A.b));
+            else if (mode == 2) x = 1.0 - length(A.rgb - p2.xyz) / 1.7320508;
+            else { const float hd = abs(rgbToHsv(A.rgb).x - rgbToHsv(p2.xyz).x); x = 1.0 - 2.0 * min(hd, 1.0 - hd); }
+            const float al = clamp(p1.z > 0.5 ? curveAt(at + 3, x) : x, 0.0, 1.0);
+            o = vec4(p1.y > 0.5 ? A.rgb * al : A.rgb, al);
+            used = 3 + (p1.z > 0.5 ? 16 : 0);
+        }
+        else if (kind == 20) {     // Cutout: the picture with the matte's luminance as its alpha
+            const float m = clamp(dot(B.rgb, kLuma), 0.0, 1.0) * (B.a > 1.5 ? B.a - 2.0 : B.a);
+            o = vec4(prog.d[at + 1].x > 0.5 ? A.rgb * m : A.rgb, m);
+            used = 2;
+        }
+        else if (kind == 21) {     // PreMultiply (0) / un-premultiply (1) by the alpha
+            const float al = A.a > 1.5 ? A.a - 2.0 : A.a;
+            o.rgb = prog.d[at + 1].x > 0.5 ? (al > 1e-4 ? A.rgb / al : A.rgb) : A.rgb * al;
+            used = 2;
+        }
         if (matte >= 0) { const vec4 M = r[matte]; o.rgb = mix(A.rgb, o.rgb, M.a <= 0.0001 ? 1.0 : clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a)); }     // Obey Matte: where the matte picture is empty (outside its image) the effect is not masked
         r[dst] = o;
         at += used;
