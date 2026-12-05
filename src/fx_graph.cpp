@@ -345,6 +345,9 @@ static const OpDef kOps[] = {
     {"Pinch", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Spherize", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Resize", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"BumpShade", Kind::Neighbourhood, 2, nullptr, nullptr},      // the second picture is the bump matte (an unconnected one is black: flat)
+    {"BumpDistort", Kind::Neighbourhood, 2, nullptr, nullptr},
+    {"TurbDistort", Kind::Neighbourhood, 2, nullptr, nullptr},    // the second picture is the attenuation matte (not used yet)
 };
 
 const OpDef* FindOp(const std::string& type) {
@@ -440,6 +443,20 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[0][3] = angle ? a * kRad : (std::fabs(a) > 1.0f ? a / 100.0f : a);
         g.v[1][0] = n.type == "Swirl" ? 0.0f : n.type == "Pinch" ? 1.0f : n.type == "Spherize" ? 2.0f : 3.0f;
         g.v[1][1] = n.Get("Axis", 0.0f);
+        return true;
+    }
+    if (n.type == "BumpDistort") { g.kind = 5; g.v[0][0] = n.Get("BumpScale", 1.0f); return true; }       // models: the picture is moved along the slope of the bump matte's brightness
+    if (n.type == "BumpShade") {         // a light from LightDirection (degrees about the picture) shades the relief of the bump matte, tinted by R G B
+        g.kind = 6;
+        g.v[0][0] = n.Get("BumpScale", 1.0f); g.v[0][1] = n.Get("LightDirection", 70.0f) * kRad;
+        g.fill[0] = n.Get("R", 1.0f); g.fill[1] = n.Get("G", 1.0f); g.fill[2] = n.Get("B", 1.0f);
+        return true;
+    }
+    if (n.type == "TurbDistort") {       // a smooth noise on a lattice of LatXSize x LatYSize pixels moves the picture by XScale / YScale
+        g.kind = 7;
+        g.v[0][0] = (std::max)(n.Get("LatXSize", 50.0f), 1.0f) / kW; g.v[0][1] = (std::max)(n.Get("LatYSize", 50.0f), 1.0f) / kH;
+        g.v[0][2] = n.Get("LatXOff", 0.0f) / kW; g.v[0][3] = n.Get("LatYOff", 0.0f) / kH;
+        g.v[1][0] = n.Get("XScale", 1.0f); g.v[1][1] = n.Get("YScale", 1.0f); g.v[1][2] = n.Get("LatZOff", 0.0f);
         return true;
     }
     if (n.type == "EdgeDetect") { g.kind = 4; g.v[0][0] = 0; g.v[0][3] = n.Get("Scaling", 1.0f); g.v[1][0] = n.Get("MinLevel", 0.0f); return true; }

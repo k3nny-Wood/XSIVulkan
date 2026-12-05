@@ -767,6 +767,23 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                         Check(abs(int(w0.c[0]) - int(p0.c[0])) <= 2 && abs(int(w0.c[2]) - int(p0.c[2])) <= 2, "GPU lens warp at amount 0 leaves the picture alone");
                     }
                 }
+                {   // painterly: a flat bump matte or a flat picture changes nothing, a light colour tints the shade
+                    const Px p0 = run(plain3);
+                    fx::Graph bd;
+                    const int bv = bd.Add("Viewport");
+                    bd.output = bd.Add("BumpDistort", {bv, bd.Add("Exposure", {bv}, {{"stops", -30.0f}})});
+                    const Px b0 = run(bd);
+                    Check(abs(int(b0.c[0]) - int(p0.c[0])) <= 3 && abs(int(b0.c[2]) - int(p0.c[2])) <= 3, "GPU BumpDistort with a flat bump matte leaves the picture alone");
+                    fx::Graph bs;
+                    const int sv = bs.Add("Viewport");
+                    bs.output = bs.Add("BumpShade", {sv, bs.Add("Exposure", {sv}, {{"stops", -30.0f}})}, {{"R", 1.0f}, {"G", 0.5f}, {"B", 1.0f}});
+                    const Px s0 = run(bs);
+                    Check(abs(int(s0.c[0]) - int(p0.c[0])) <= 3 && abs(int(s0.c[1]) - int(p0.c[1]) / 2) <= 4, "GPU BumpShade on a flat matte is the picture times the light colour");
+                    fx::Graph td;
+                    td.output = td.Add("TurbDistort", {td.Add("Viewport"), -1});
+                    const Px t0 = run(td);
+                    Check(abs(int(t0.c[0]) - int(p0.c[0])) <= 3 && abs(int(t0.c[2]) - int(p0.c[2])) <= 3, "GPU TurbDistort on a flat area gives it back");
+                }
                 {   // window filters and the pass filters on a flat colour
                     fx::Graph eg;
                     eg.output = eg.Add("EdgeDetect", {eg.Add("Viewport")});

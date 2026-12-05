@@ -6,6 +6,7 @@
 #include "fx.glsl"
 vec2 toUp(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }
 vec2 toDown(vec2 p) { return vec2(p.x, 1.0 - p.y); }
+float hash2(vec2 c, float z) { return fract(sin(dot(c + z, vec2(127.1, 311.7))) * 43758.5453); }
 void main() {
     const vec2 size = fx.p[0].xy, uv = gl_FragCoord.xy / size;
     const int kind = int(fx.p[1].x + 0.5);
@@ -73,6 +74,35 @@ void main() {
                 outc[ch] = v[ch][pick];
             }
             oColor = vec4(outc, own.a);
+        }
+    } else if (kind >= 5 && kind <= 7) {
+        const vec2 px = 1.0 / size;
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        if (kind == 7) {
+            // turbulent distortion: p2 = (lattice x, y, offset x, y) as fractions, p3 = (scale x, y, z offset)
+            const vec2 q = (p + fx.p[2].zw) / fx.p[2].xy / vec2(1.0, 1.0);
+            const float z = fx.p[3].z * 0.37;
+            const vec2 a = vec2(hash2(floor(q), z), hash2(floor(q) + 17.0, z)), b = vec2(hash2(floor(q) + vec2(1, 0), z), hash2(floor(q) + vec2(1, 0) + 17.0, z));
+            const vec2 c = vec2(hash2(floor(q) + vec2(0, 1), z), hash2(floor(q) + vec2(0, 1) + 17.0, z)), d = vec2(hash2(floor(q) + vec2(1, 1), z), hash2(floor(q) + vec2(1, 1) + 17.0, z));
+            const vec2 f = fract(q), w = f * f * (3.0 - 2.0 * f);
+            const vec2 n = mix(mix(a, b, w.x), mix(c, d, w.x), w.y) * 2.0 - 1.0;
+            const vec2 move = n * fx.p[3].xy * 12.0 * px;
+            oColor = textureLod(inputs[0], clamp(uv + vec2(move.x, -move.y), 0.0, 1.0), 0.0);
+        } else {
+            // bump matte (inputs[1]): its brightness is the height; p2.x = scale, p2.y = light angle (kind 6), p4.rgb = light colour
+            const vec2 e = 2.0 * px;
+            const vec3 lw = vec3(0.3, 0.59, 0.11);
+            const float hx = dot(textureLod(inputs[1], uv + vec2(e.x, 0), 0.0).rgb - textureLod(inputs[1], uv - vec2(e.x, 0), 0.0).rgb, lw);
+            const float hy = dot(textureLod(inputs[1], uv + vec2(0, e.y), 0.0).rgb - textureLod(inputs[1], uv - vec2(0, e.y), 0.0).rgb, lw);
+            const vec2 grad = vec2(hx, hy) * 0.5;      // per pixel
+            if (kind == 5) {
+                oColor = textureLod(inputs[0], clamp(uv - grad * fx.p[2].x * 150.0 * px, 0.0, 1.0), 0.0);
+            } else {
+                const vec3 nrm = normalize(vec3(-grad * fx.p[2].x * 12.0, 1.0));
+                const vec3 light = normalize(vec3(cos(fx.p[2].y), -sin(fx.p[2].y), 1.0));
+                const float shade = dot(nrm, light) / dot(vec3(0, 0, 1), light);     // flat ground keeps the picture
+                oColor = vec4(own.rgb * max(shade, 0.0) * fx.p[4].rgb, own.a);
+            }
         }
     } else {
         const vec2 centre = fx.p[2].xy;

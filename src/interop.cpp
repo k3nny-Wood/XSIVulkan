@@ -1635,7 +1635,14 @@ struct FxState : fx::Backend {
                 v.p[1][0] = float(geo.kind);
                 for (int r = 0; r < 2; ++r) for (int c = 0; c < 4; ++c) v.p[2 + r][c] = geo.v[r][c];
                 for (int c = 0; c < 3; ++c) v.p[4][c] = geo.fill[c];
-                FxPass(*t, S.scatterPass, images[out[0]].fb, uint32_t(w), uint32_t(h), S.fxGeometryPipeline, images[in[0]].set, v);
+                VkDescriptorSet set = images[in[0]].set;
+                if (geo.kind >= 5 && in.size() >= 2) {         // bump and turbulence operators read a second picture
+                    set = NextRunSet(in[0]);
+                    if (!set) return;
+                    SetInput(set, 0, S.linearClamp, images[in[0]].img.view);
+                    SetInput(set, 1, S.linearClamp, images[in[1]].img.view);
+                }
+                FxPass(*t, S.scatterPass, images[out[0]].fb, uint32_t(w), uint32_t(h), S.fxGeometryPipeline, set, v);
                 return;
             }
         }
