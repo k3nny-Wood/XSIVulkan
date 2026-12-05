@@ -325,6 +325,10 @@ static const OpDef kOps[] = {
     {"Transform3D", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Crop", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"RadialBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Swirl", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Twist", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Pinch", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Spherize", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Resize", Kind::Neighbourhood, 1, nullptr, nullptr},
 };
 
@@ -393,6 +397,16 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         if (n.Get("FlipVert", 0.0f) != 0.0f) sy = -sy;
         g.v[0][0] = n.Get("SclOffX", 0.0f) / kW; g.v[0][1] = n.Get("SclOffY", 0.0f) / kH;
         g.v[1][0] = sx; g.v[1][1] = sy;
+        return true;
+    }
+    if (n.type == "Swirl" || n.type == "Twist" || n.type == "Pinch" || n.type == "Spherize") {     // lens warps about a centre (models: Amount in degrees for Swirl and Twist, a fraction or percent for the others)
+        g.kind = 3;
+        const float a = n.Get("Amount", 0.0f);
+        g.v[0][0] = n.Get("CenterX", 0.5f); g.v[0][1] = n.Get("CenterY", 0.5f); g.v[0][2] = n.Get("Diameter", 1.0f);
+        const bool angle = n.type == "Swirl" || n.type == "Twist";
+        g.v[0][3] = angle ? a * kRad : (std::fabs(a) > 1.0f ? a / 100.0f : a);
+        g.v[1][0] = n.type == "Swirl" ? 0.0f : n.type == "Pinch" ? 1.0f : n.type == "Spherize" ? 2.0f : 3.0f;
+        g.v[1][1] = n.Get("Axis", 0.0f);
         return true;
     }
     if (n.type == "RadialBlur") {        // the picture is averaged along the way from itself to a copy zoomed and turned about the centre

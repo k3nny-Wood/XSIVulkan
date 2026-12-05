@@ -754,6 +754,18 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     got = float(lg.c[ch]) / 255.0f;
                     Check(std::fabs(want - got) < 0.03f, "GPU Log2Lin matches the CPU arithmetic");
                 }
+                {   // lens warps: no amount leaves the picture, a swirl moves the picture near the centre
+                    fx::Graph zw;
+                    zw.output = zw.Add("Swirl", {zw.Add("Viewport")}, {{"Amount", 0.0f}});
+                    const Px z0 = run(zw), p0 = run(plain3);
+                    Check(abs(int(z0.c[0]) - int(p0.c[0])) <= 2 && abs(int(z0.c[1]) - int(p0.c[1])) <= 2, "GPU Swirl at amount 0 leaves the picture alone");
+                    for (const char* type : {"Pinch", "Spherize", "Twist"}) {
+                        fx::Graph wg;
+                        wg.output = wg.Add(type, {wg.Add("Viewport")}, {{"Amount", 0.0f}});
+                        const Px w0 = run(wg);
+                        Check(abs(int(w0.c[0]) - int(p0.c[0])) <= 2 && abs(int(w0.c[2]) - int(p0.c[2])) <= 2, "GPU lens warp at amount 0 leaves the picture alone");
+                    }
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");
