@@ -766,6 +766,21 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                         Check(abs(int(w0.c[0]) - int(p0.c[0])) <= 2 && abs(int(w0.c[2]) - int(p0.c[2])) <= 2, "GPU lens warp at amount 0 leaves the picture alone");
                     }
                 }
+                {   // window filters and the pass filters on a flat colour
+                    fx::Graph eg;
+                    eg.output = eg.Add("EdgeDetect", {eg.Add("Viewport")});
+                    Check(run(eg).c[0] <= 6, "GPU EdgeDetect: a flat area has no edge");
+                    for (const char* type : {"MedianFilter", "RankFilter", "MinMaxFilter", "LowPassFilter"}) {
+                        fx::Graph wg;
+                        wg.output = wg.Add(type, {wg.Add("Viewport")});
+                        const Px w0 = run(wg);
+                        Check(abs(int(w0.c[0]) - int(base3.c[0])) <= 3 && abs(int(w0.c[2]) - int(base3.c[2])) <= 3, "GPU window filter on a flat area gives it back");
+                    }
+                    fx::Graph hp;
+                    hp.output = hp.Add("HighPassFilter", {hp.Add("Viewport")}, {{"Bias", 1.0f}, {"EffectScale", 1.0f}});
+                    const Px h0 = run(hp);
+                    Check(abs(int(h0.c[0]) - 188) <= 4, "GPU HighPassFilter: a flat area is the bias, 0.5 (188 once encoded)");
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");

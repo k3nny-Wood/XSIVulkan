@@ -1569,11 +1569,11 @@ struct FxState : fx::Backend {
         }
         return runSets[runCursor++];
     }
-    void FilterPass(const fx::FilterPass& f, float sharpen, VkDescriptorSet inputs, int to) {
+    void FilterPass(const fx::FilterPass& f, float sharpen, VkDescriptorSet inputs, int to, bool high = false, float highBias = 0.0f) {
         FxValues v{};
         v.p[0][0] = float(w); v.p[0][1] = float(h); v.p[0][2] = f.dx; v.p[0][3] = f.dy;
         v.p[1][0] = float(f.kind); v.p[1][1] = f.radius; v.p[1][2] = f.sigma; v.p[1][3] = f.stride;
-        v.p[2][0] = sharpen;
+        v.p[2][0] = sharpen; v.p[2][1] = high ? 1.0f : 0.0f; v.p[2][2] = highBias;
         FxPass(*t, S.scatterPass, images[to].fb, uint32_t(w), uint32_t(h), S.fxFilterPipeline, inputs, v);
     }
     void RunDof(const fx::DofParams& d, int in, int out) {
@@ -1608,7 +1608,7 @@ struct FxState : fx::Backend {
             SetInput(second, 0, S.linearClamp, images[tempImage].img.view);
             SetInput(second, 1, S.linearClamp, images[in].img.view);
         }
-        FilterPass(plan.pass[1], plan.sharpen, second, out);
+        FilterPass(plan.pass[1], plan.sharpen, second, out, plan.high, plan.highBias);
     }
 
     void Run(const fx::Graph& g, const fx::Operation& op, const std::vector<int>& in, const std::vector<int>& out) override {

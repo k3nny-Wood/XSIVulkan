@@ -325,6 +325,13 @@ static const OpDef kOps[] = {
     {"Transform3D", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Crop", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"RadialBlur", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"LowPassFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"HighPassFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"EdgeDetect", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"MedianFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"RankFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"MinMaxFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"MinMaxChanFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Swirl", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Twist", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Pinch", Kind::Neighbourhood, 1, nullptr, nullptr},
@@ -359,6 +366,14 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
         const float s = n.Get("Radius", 2.0f);
         p.pass[0] = Line(0, 1, 0, s); p.pass[1] = Line(0, 0, 1, s); p.passes = 2;
         p.sharpen = n.Get("EffectScale", 1.0f);
+        if (p.sharpen == 0.0f) p.passes = 0;
+        return true;
+    }
+    if (t == "LowPassFilter") { const float r = n.Get("Radius", 2.0f); p.pass[0] = Line(0, 1, 0, r); p.pass[1] = Line(0, 0, 1, r); p.passes = 2; return true; }
+    if (t == "HighPassFilter") {       // what the blur takes away, scaled, around the Bias (a model)
+        const float r = n.Get("Radius", 2.0f);
+        p.pass[0] = Line(0, 1, 0, r); p.pass[1] = Line(0, 0, 1, r); p.passes = 2;
+        p.sharpen = n.Get("EffectScale", 1.0f); p.high = true; p.highBias = 0.5f * n.Get("Bias", 1.0f);
         if (p.sharpen == 0.0f) p.passes = 0;
         return true;
     }
@@ -407,6 +422,16 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[0][3] = angle ? a * kRad : (std::fabs(a) > 1.0f ? a / 100.0f : a);
         g.v[1][0] = n.type == "Swirl" ? 0.0f : n.type == "Pinch" ? 1.0f : n.type == "Spherize" ? 2.0f : 3.0f;
         g.v[1][1] = n.Get("Axis", 0.0f);
+        return true;
+    }
+    if (n.type == "EdgeDetect") { g.kind = 4; g.v[0][0] = 0; g.v[0][3] = n.Get("Scaling", 1.0f); g.v[1][0] = n.Get("MinLevel", 0.0f); return true; }
+    if (n.type == "MedianFilter" || n.type == "RankFilter" || n.type == "MinMaxFilter" || n.type == "MinMaxChanFilter") {      // a window up to 5 x 5 pixels
+        g.kind = 4;
+        g.v[0][0] = n.type == "MedianFilter" ? 1.0f : n.type == "RankFilter" ? 2.0f : 3.0f;
+        g.v[0][1] = (std::min)((std::max)(std::floor((n.Get("Width", 3.0f) - 1.0f) * 0.5f), 0.0f), 2.0f);
+        g.v[0][2] = (std::min)((std::max)(std::floor((n.Get("Height", 3.0f) - 1.0f) * 0.5f), 0.0f), 2.0f);
+        const float level = n.Get("Level", 0.0f);
+        g.v[0][3] = n.type == "RankFilter" ? (level > 1.0f ? level / 100.0f : level) : n.Get("MinMax", 0.0f);
         return true;
     }
     if (n.type == "RadialBlur") {        // the picture is averaged along the way from itself to a copy zoomed and turned about the centre

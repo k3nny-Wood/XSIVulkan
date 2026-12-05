@@ -39,6 +39,41 @@ void main() {
             else d *= mix(1.0, (1.0 - sqrt(max(1.0 - r * r, 0.0))) / max(r, 1e-4), clamp(amount, -1.0, 1.0));
         }
         oColor = textureLod(inputs[0], toDown(clamp(centre + d / k, 0.0, 1.0)), 0.0);
+    } else if (kind == 4) {
+        // window filters: p2 = (sub, radius x, radius y, a), p3.x = b. 0 edge detect (Sobel on the luminance, a = scale, b = minimum), 1 median, 2 rank (a = level 0..1), 3 min / max (a: 0 min, 1 max)
+        const vec2 px = 1.0 / size;
+        const int sub = int(fx.p[2].x + 0.5), rx = int(fx.p[2].y + 0.5), ry = int(fx.p[2].z + 0.5);
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        if (sub == 0) {
+            float l[9];
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) l[(j + 1) * 3 + i + 1] = dot(textureLod(inputs[0], uv + vec2(i, j) * px, 0.0).rgb, vec3(0.3, 0.59, 0.11));
+            const float gx = (l[2] + 2.0 * l[5] + l[8]) - (l[0] + 2.0 * l[3] + l[6]), gy = (l[6] + 2.0 * l[7] + l[8]) - (l[0] + 2.0 * l[1] + l[2]);
+            float e = length(vec2(gx, gy)) * fx.p[2].w;
+            if (e < fx.p[3].x) e = 0.0;
+            oColor = vec4(vec3(e), own.a);
+        } else {
+            float v[3][25];
+            int count = 0;
+            for (int j = -ry; j <= ry; ++j) for (int i = -rx; i <= rx; ++i) {
+                const vec3 c = textureLod(inputs[0], uv + vec2(i, j) * px, 0.0).rgb;
+                v[0][count] = c.r; v[1][count] = c.g; v[2][count] = c.b;
+                ++count;
+            }
+            vec3 outc = vec3(0.0);
+            for (int ch = 0; ch < 3; ++ch) {
+                for (int a = 1; a < count; ++a) {     // insertion sort
+                    const float key = v[ch][a];
+                    int b = a - 1;
+                    while (b >= 0 && v[ch][b] > key) { v[ch][b + 1] = v[ch][b]; --b; }
+                    v[ch][b + 1] = key;
+                }
+                int pick = count / 2;
+                if (sub == 2) pick = int(clamp(fx.p[2].w, 0.0, 1.0) * float(count - 1) + 0.5);
+                if (sub == 3) pick = fx.p[2].w > 0.5 ? count - 1 : 0;
+                outc[ch] = v[ch][pick];
+            }
+            oColor = vec4(outc, own.a);
+        }
     } else {
         const vec2 centre = fx.p[2].xy;
         vec4 sum = vec4(0.0);
