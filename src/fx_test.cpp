@@ -452,6 +452,24 @@ int main() {
         fx::Graph g; std::string err;
         Check(fx::ParseTreeText(text, "", g, err, "") && g.output == 3, "the output is the Dissolve, not the viewport clip's ClipOutOp");
     }
+    {   // SwapComponent and the Cineon pair
+        const float px[4] = {0.8f, 0.4f, 0.1f, 1.0f};
+        float o[4];
+        const fx::OpDef* swap = fx::FindOp("SwapComponent");
+        fx::Node n; n.type = "SwapComponent"; n.params["Red"] = 2.0f; n.params["Green"] = 1.0f;
+        const float* in[1] = {px};
+        swap->eval(in, n, o);
+        Check(o[0] == 0.4f && o[1] == 0.8f && o[2] == 0.1f && o[3] == 1.0f, "SwapComponent: red and green exchanged");
+        fx::Node l2; l2.type = "Log2Lin";
+        fx::Node l3; l3.type = "Lin2Log";
+        const float mid[4] = {0.5f, 0.2f, 0.9f, 1.0f};
+        const float* mi[1] = {mid};
+        float lin[4], back[4];
+        fx::FindOp("Log2Lin")->eval(mi, l2, lin);
+        const float* li[1] = {lin};
+        fx::FindOp("Lin2Log")->eval(li, l3, back);
+        Check(std::fabs(back[0] - 0.5f) < 1e-3f && std::fabs(back[1] - 0.2f) < 1e-3f && std::fabs(back[2] - 0.9f) < 1e-3f && lin[0] < 0.5f, "Lin2Log undoes Log2Lin");
+    }
     printf(g_failures ? "%d FAILED\n" : "fx tests: OK\n", g_failures);
     return g_failures ? 1 : 0;
 }

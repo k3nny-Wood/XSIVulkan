@@ -735,6 +735,25 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px white = at(-0.5f, 0.0f);
                     Check(abs(int(white.c[0]) - int(ivv.c[0])) <= 3 && abs(int(black.c[0]) - int(ivv.c[0])) >= 20, "GPU Composite: a black matte hides the foreground, a white one shows it");
                 }
+                fx::Graph swc;
+                swc.output = swc.Add("SwapComponent", {swc.Add("Viewport")}, {{"Red", 4.0f}, {"Blue", 1.0f}});
+                const Px swp = run(swc);
+                fx::Graph plain3; plain3.output = plain3.Add("Viewport");
+                const Px base3 = run(plain3);
+                Check(abs(int(swp.c[2]) - int(base3.c[0])) <= 3 && abs(int(swp.c[0]) - int(base3.c[2])) <= 3, "GPU SwapComponent: red and blue exchanged");
+                fx::Graph rt;
+                rt.output = rt.Add("Log2Lin", {rt.Add("Viewport")});
+                const Px lg = run(rt);
+                {   // the same arithmetic on the CPU, for the brightest channel of the picture
+                    const float off = std::pow(10.0f, (95.0f - 685.0f) * 0.002f / 0.6f);
+                    float want = 0.0f, got = 0.0f;
+                    const int ch = base3.c[0] >= base3.c[1] && base3.c[0] >= base3.c[2] ? 0 : base3.c[1] >= base3.c[2] ? 1 : 2;
+                    const float v = float(base3.c[ch]) / 255.0f;
+                    want = std::pow((std::max)((std::pow(10.0f, (1023.0f * v - 685.0f) * 0.002f / 0.6f) - off) / (1.0f - off), 0.0f), 1.0f / 1.7f);
+                    want = (std::min)(want, 1.0f);
+                    got = float(lg.c[ch]) / 255.0f;
+                    Check(std::fabs(want - got) < 0.03f, "GPU Log2Lin matches the CPU arithmetic");
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");

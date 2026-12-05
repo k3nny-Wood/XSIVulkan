@@ -82,6 +82,33 @@ static void EvalDissolve(const float* const* in, const Node& n, float* out) {
     const float k = (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f);
     for (int c = 0; c < 4; ++c) out[c] = in[0][c] + (in[1][c] - in[0][c]) * k;
 }
+// SwapComponent: each output channel is the source channel named by its setting (1 red, 2 green, 4 blue, 8 alpha; the defaults keep the picture).
+static int ChannelOf(float flag) { const int f = int(flag + 0.5f); return f >= 8 ? 3 : f >= 4 ? 2 : f >= 2 ? 1 : 0; }
+static void EvalSwap(const float* const* in, const Node& n, float* out) {
+    const char* names[4] = {"Red", "Green", "Blue", "Alpha"};
+    const float def[4] = {1, 2, 4, 8};
+    float v[4];
+    for (int c = 0; c < 4; ++c) v[c] = in[0][ChannelOf(n.Get(names[c], def[c]))];
+    for (int c = 0; c < 4; ++c) out[c] = v[c];
+}
+// Log2Lin / Lin2Log: the Cineon curve (10 bit codes, reference black and white, film gamma), then the display gamma. A model of the real operators.
+static float CineonOffset(const Node& n) { return std::pow(10.0f, (n.Get("refblack", 95.0f) - n.Get("refwhite", 685.0f)) * 0.002f / (std::max)(n.Get("FilmGamma", 0.6f), 1e-3f)); }
+static void EvalLog2Lin(const float* const* in, const Node& n, float* out) {
+    const float off = CineonOffset(n), film = (std::max)(n.Get("FilmGamma", 0.6f), 1e-3f), g = (std::max)(n.Get("Gamma", 1.7f), 1e-3f);
+    for (int c = 0; c < 3; ++c) {
+        const float lin = (std::pow(10.0f, (1023.0f * in[0][c] - n.Get("refwhite", 685.0f)) * 0.002f / film) - off) / (1.0f - off);
+        out[c] = std::pow((std::max)(lin, 0.0f), 1.0f / g);
+    }
+    out[3] = in[0][3];
+}
+static void EvalLin2Log(const float* const* in, const Node& n, float* out) {
+    const float off = CineonOffset(n), film = (std::max)(n.Get("FilmGamma", 0.6f), 1e-3f), g = (std::max)(n.Get("Gamma", 1.7f), 1e-3f);
+    for (int c = 0; c < 3; ++c) {
+        const float lin = std::pow((std::max)(in[0][c], 0.0f), g);
+        out[c] = (n.Get("refwhite", 685.0f) + std::log10((std::max)(lin * (1.0f - off) + off, 1e-6f)) * film / 0.002f) / 1023.0f;
+    }
+    out[3] = in[0][3];
+}
 static bool TintSupported(const Node& n) { return n.Get("TintMode", 0.0f) == 0.0f; }
 
 // ---- curves --------------------------------------------------------------------------------------------------------------------------
@@ -279,6 +306,9 @@ static const OpDef kOps[] = {
     {"Wipe", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
     {"FadeColor", Kind::Pixel, 1, EvalFadeColor, nullptr},
+    {"SwapComponent", Kind::Pixel, 1, EvalSwap, nullptr},
+    {"Log2Lin", Kind::Pixel, 1, EvalLog2Lin, nullptr},
+    {"Lin2Log", Kind::Pixel, 1, EvalLin2Log, nullptr},
     {"LensFlare", Kind::Pixel, 1, EvalFlarePass, nullptr},
     {"HSVAdjust", Kind::Pixel, 1, EvalHsvAdjust, nullptr},
     {"ColorCorrect", Kind::Pixel, 1, EvalColorCorrect, nullptr},
@@ -430,6 +460,19 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
             v4(6 + 2 * i, n.Get(("posx" + k).c_str(), dr[i][3]) / kW, n.Get(("posy" + k).c_str(), dr[i][4]) / kH, 0, 0);
         }
         v4(4, n.Get("GlowBri", 1.0f), n.Get("GlowFallOff", 1.0f), float(mask), 0);
+        return count;
+    }
+    if (t == "SwapComponent") {
+        if (!need(1)) return 0;
+        out[0] = 16;
+        v4(1, float(ChannelOf(n.Get("Red", 1.0f))), float(ChannelOf(n.Get("Green", 2.0f))), float(ChannelOf(n.Get("Blue", 4.0f))), float(ChannelOf(n.Get("Alpha", 8.0f))));
+        return count;
+    }
+    if (t == "Log2Lin" || t == "Lin2Log") {
+        if (!need(2)) return 0;
+        out[0] = t == "Log2Lin" ? 17.0f : 18.0f;
+        v4(1, n.Get("Gamma", 1.7f), n.Get("FilmGamma", 0.6f), n.Get("refblack", 95.0f), n.Get("refwhite", 685.0f));
+        v4(2, CineonOffset(n), 0, 0, 0);
         return count;
     }
     if (t == "FadeColor") { if (!need(1)) return 0; out[0] = 12; v4(1, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("FadeLevel", 0.0f)); return count; }

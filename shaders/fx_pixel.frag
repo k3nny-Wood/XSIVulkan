@@ -195,6 +195,23 @@ void main() {
             o = mix(B, A, smoothstep(edge - soft, edge + soft, pos));
             used = 2;
         }
+        else if (kind == 16) {     // SwapComponent: the source channel of each output channel (alpha too, so a matte can be swapped in)
+            const vec4 p1 = prog.d[at + 1];
+            o = vec4(A[int(p1.x + 0.5)], A[int(p1.y + 0.5)], A[int(p1.z + 0.5)], A[int(p1.w + 0.5)]);
+            used = 2;
+        }
+        else if (kind == 17 || kind == 18) {     // Log2Lin / Lin2Log: Cineon codes and the display gamma
+            const vec4 p1 = prog.d[at + 1];
+            const float off = prog.d[at + 2].x, film = max(p1.y, 1e-3), g = max(p1.x, 1e-3);
+            if (kind == 17) {
+                const vec3 lin = (pow(vec3(10.0), (1023.0 * A.rgb - p1.w) * 0.002 / film) - off) / (1.0 - off);
+                o.rgb = pow(max(lin, vec3(0.0)), vec3(1.0 / g));
+            } else {
+                const vec3 lin = pow(max(A.rgb, vec3(0.0)), vec3(g));
+                o.rgb = (p1.w + log(max(lin * (1.0 - off) + off, vec3(1e-6))) / log(10.0) * film / 0.002) / 1023.0;
+            }
+            used = 3;
+        }
         r[dst] = o;
         at += used;
     }
