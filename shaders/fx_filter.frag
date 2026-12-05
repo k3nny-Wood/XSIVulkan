@@ -1,7 +1,7 @@
 #version 450
 // One pass of an FX Tree neighbourhood operator (blurs, sharpen; src/fx_graph.cpp GpuFilter): a line of taps along a direction.
 // p[0] = (width, height, direction in pixels x, y); p[1] = (kind, radius in pixels, sigma, stride between taps); p[2].x = sharpen
-// amount (not 0; p[2].y set: a high pass, (original - blurred) * amount + p[2].z; the result is original + (original - blurred) * amount, the original being inputs[1]). Kinds: 0 gaussian, 1 box,
+// amount (not 0; p[2].y set: a high pass, original * p[2].z + (original - blurred) * amount; the result is original + (original - blurred) * amount, the original being inputs[1]). Kinds: 0 gaussian, 1 box,
 // 2 quartic. The alpha is the centre's (it is the picture's coverage, see fx_half.frag).
 #include "fx.glsl"
 void main() {
@@ -23,6 +23,6 @@ void main() {
         total += w;
     }
     vec3 blurred = sum / total;
-    if (fx.p[2].x != 0.0) { const vec3 o = textureLod(inputs[1], uv, 0.0).rgb; blurred = fx.p[2].y > 0.5 ? (o - blurred) * fx.p[2].x + fx.p[2].z : o + (o - blurred) * fx.p[2].x; }
+    if (fx.p[2].x != 0.0) { const vec3 o = textureLod(inputs[1], uv, 0.0).rgb; blurred = fx.p[2].y > 0.5 ? o * fx.p[2].z + (o - blurred) * fx.p[2].x : o + (o - blurred) * fx.p[2].x; }
     oColor = vec4(blurred, centre.a);
 }

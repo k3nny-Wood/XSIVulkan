@@ -370,10 +370,10 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
         return true;
     }
     if (t == "LowPassFilter") { const float r = n.Get("Radius", 2.0f); p.pass[0] = Line(0, 1, 0, r); p.pass[1] = Line(0, 0, 1, r); p.passes = 2; return true; }
-    if (t == "HighPassFilter") {       // what the blur takes away, scaled, around the Bias (a model)
+    if (t == "HighPassFilter") {       // the picture times Bias plus what the blur takes away, scaled (what the FX Viewer shows for the defaults: the picture with its detail raised)
         const float r = n.Get("Radius", 2.0f);
         p.pass[0] = Line(0, 1, 0, r); p.pass[1] = Line(0, 0, 1, r); p.passes = 2;
-        p.sharpen = n.Get("EffectScale", 1.0f); p.high = true; p.highBias = 0.5f * n.Get("Bias", 1.0f);
+        p.sharpen = n.Get("EffectScale", 1.0f); p.high = true; p.highBias = n.Get("Bias", 1.0f);
         if (p.sharpen == 0.0f) p.passes = 0;
         return true;
     }

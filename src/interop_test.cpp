@@ -779,7 +779,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     fx::Graph hp;
                     hp.output = hp.Add("HighPassFilter", {hp.Add("Viewport")}, {{"Bias", 1.0f}, {"EffectScale", 1.0f}});
                     const Px h0 = run(hp);
-                    Check(abs(int(h0.c[0]) - 188) <= 4, "GPU HighPassFilter: a flat area is the bias, 0.5 (188 once encoded)");
+                    Check(abs(int(h0.c[0]) - int(base3.c[0])) <= 3 && abs(int(h0.c[2]) - int(base3.c[2])) <= 3, "GPU HighPassFilter: a flat area is the picture times the bias");
                 }
                 fx::Graph ov;
                 {

@@ -68,7 +68,7 @@ int GpuProgramStep(const Node& node, float* out, int capacity);
 // How the viewport runs a neighbourhood operator: one or two passes of the line filter in shaders/fx_filter.frag (sizes in pixels of the
 // viewport picture; the tree's own size is not known to it). A sharpen amount other than 0 makes the last pass add back the original.
 struct FilterPass { int kind = 0; float dx = 1, dy = 0, radius = 0, sigma = 1, stride = 1; };   // kind 0 gaussian, 1 box, 2 quartic
-struct FilterPlan { FilterPass pass[2]; int passes = 0; float sharpen = 0; bool high = false; float highBias = 0; };   // high: the last pass gives (original - blurred) * sharpen + highBias
+struct FilterPlan { FilterPass pass[2]; int passes = 0; float sharpen = 0; bool high = false; float highBias = 0; };   // high: the last pass gives original * highBias + (original - blurred) * sharpen
 bool GpuFilter(const Node& node, FilterPlan& plan);     // false: no GPU form of this operator
 
 // The DepthOfField operator on the viewport's own depth (its Z Depth input is not used): the range in focus, how large the blur gets
