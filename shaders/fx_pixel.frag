@@ -112,7 +112,8 @@ void main() {
         else if (kind == 4) { o.rgb = vec3(dot(A.rgb, prog.d[at + 1].xyz)); used = 2; }
         else if (kind == 5) {
             const vec4 p1 = prog.d[at + 1];
-            const float a2 = p1.x * (p1.y != 0.0 ? (B.a > 1.5 ? B.a - 2.0 : B.a) : 1.0);
+            float a2 = p1.x * (p1.y != 0.0 ? (B.a > 1.5 ? B.a - 2.0 : B.a) : 1.0);
+            if (p1.z > 0.5) { const vec4 M = r[int(p1.z + 0.5) - 1]; a2 *= clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a); }     // the Matte port: its luminance
             o.rgb = (p1.y != 0.0 ? B.rgb : prog.d[at + 2].xyz) * a2 + A.rgb * (1.0 - a2);
             used = 3;
         }

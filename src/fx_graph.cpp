@@ -274,7 +274,7 @@ static const OpDef kOps[] = {
     {"Invert", Kind::Pixel, 1, EvalInvert, nullptr},
     {"Grayscale", Kind::Pixel, 1, EvalGrayscale, nullptr},
     {"Over", Kind::Pixel, 2, EvalOver, nullptr},
-    {"Composite", Kind::Pixel, 2, EvalOver, nullptr},
+    {"Composite", Kind::Pixel, 3, EvalOver, nullptr},
     {"Dissolve", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Wipe", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},

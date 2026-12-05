@@ -1646,6 +1646,7 @@ struct FxState : fx::Backend {
             step[1] = float(nIn + k);
             step[2] = float(ports.size() > 0 ? reg(ports[0]) : 0);
             step[3] = float(ports.size() > 1 ? reg(ports[1]) : 0);
+            if (step[0] == 5.0f && ports.size() > 2 && ports[2] >= 0) step[6] = float(reg(ports[2]) + 1);     // Composite's Matte port: its register + 1 in the settings (0: none)
             program.insert(program.end(), step, step + 4 * vec4s);
             ++steps;
         }

@@ -725,6 +725,16 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 f.post.fxGraph = &im; ++f.post.fxVersion; draw(walls);
                 const Px picTop = at(-0.5f, 0.5f), picBottom = at(-0.5f, -0.5f);
                 Check(picTop.c[0] > 200 && picTop.c[2] < 40 && picBottom.c[2] > 200 && picBottom.c[0] < 40, "GPU image clip: its picture shows (top red, bottom blue), stretched over the view");
+                fx::Graph mt;
+                {   // Composite with a Matte: black shows the background, white the foreground
+                    const int v = mt.Add("Viewport"), inv = mt.Add("Invert", {v}), blk = mt.Add("Exposure", {v}, {{"stops", -30.0f}});
+                    mt.output = mt.Add("Composite", {v, inv, blk}, {{"FGType", 1.0f}, {"Opacity", 1.0f}});
+                    f.post.fxGraph = &mt; ++f.post.fxVersion; draw(walls);
+                    const Px black = at(-0.5f, 0.0f);
+                    mt.nodes[2].params["stops"] = 30.0f; ++f.post.fxVersion; draw(walls);
+                    const Px white = at(-0.5f, 0.0f);
+                    Check(abs(int(white.c[0]) - int(ivv.c[0])) <= 3 && abs(int(black.c[0]) - int(ivv.c[0])) >= 20, "GPU Composite: a black matte hides the foreground, a white one shows it");
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");
