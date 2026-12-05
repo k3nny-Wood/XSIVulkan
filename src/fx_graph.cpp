@@ -631,6 +631,12 @@ Plan Compile(const Graph& g, const PlanLimits& limits) {
         }
         for (int port = d->inputs; port < int(nd.inputs.size()); ++port) {
             if (port == 1 && nd.type == "DepthOfField") continue;      // its Z Depth input: the viewport has its own depth
+            if (port == d->inputs && d->kind == Kind::Pixel && nd.inputs[port] >= 0) {     // "Obey Matte" of a per-pixel operator: applied (the effect only where the matte is)
+                int r = -1;
+                if (!resolve(nd.inputs[port], r)) return false;
+                if (r >= 0 && !visit(r)) return false;
+                continue;
+            }
             if (nd.inputs[port] >= 0 && noted.insert(id).second) p.notes.push_back(nd.type + ": the matte input is not applied");
         }
         state[id] = 2;
@@ -665,6 +671,11 @@ Plan Compile(const Graph& g, const PlanLimits& limits) {
             int r = -1;
             resolve(port < int(nd.inputs.size()) ? nd.inputs[port] : -1, r);
             ins.push_back(r);
+        }
+        if (d->kind == Kind::Pixel && int(nd.inputs.size()) > d->inputs && nd.inputs[d->inputs] >= 0) {      // the Obey Matte input, after the picture inputs
+            int r = -1;
+            resolve(nd.inputs[d->inputs], r);
+            if (r >= 0) ins.push_back(r);
         }
         if (d->kind != Kind::Pixel) flush();
         else if (!cur.nodes.empty() && (int(cur.inputs.size()) + outside(ins) > limits.maxRunInputs || int(cur.nodes.size()) >= limits.maxRunNodes)) flush();

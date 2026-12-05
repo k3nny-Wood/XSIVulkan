@@ -781,6 +781,15 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px h0 = run(hp);
                     Check(abs(int(h0.c[0]) - int(base3.c[0])) <= 3 && abs(int(h0.c[2]) - int(base3.c[2])) <= 3, "GPU HighPassFilter: a flat area is the picture times the bias");
                 }
+                {   // Obey Matte: a black matte keeps the picture, a white one lets the effect through
+                    fx::Graph og;
+                    const int v = og.Add("Viewport"), blk = og.Add("Exposure", {v}, {{"stops", -30.0f}});
+                    og.output = og.Add("Invert", {v, blk});
+                    const Px held = run(og);
+                    og.nodes[blk].params["stops"] = 30.0f;
+                    const Px passed = run(og);
+                    Check(abs(int(held.c[0]) - int(base3.c[0])) <= 3 && abs(int(passed.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte: black keeps the picture, white lets the Invert through");
+                }
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");

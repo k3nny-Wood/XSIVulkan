@@ -102,7 +102,7 @@ void main() {
     int at = base + 1;
     for (int s = 0; s < steps; ++s) {
         const vec4 h = prog.d[at];
-        const int kind = int(h.x + 0.5), dst = int(h.y + 0.5), a = int(h.z + 0.5), b = int(h.w + 0.5);
+        const int kindRaw = int(h.x + 0.5), kind = kindRaw % 100, matte = kindRaw / 100 - 1, dst = int(h.y + 0.5), a = int(h.z + 0.5), b = int(h.w + 0.5);
         const vec4 A = r[a], B = r[b];
         vec4 o = A;
         int used = 1;
@@ -212,6 +212,7 @@ void main() {
             }
             used = 3;
         }
+        if (matte >= 0) { const vec4 M = r[matte]; o.rgb = mix(A.rgb, o.rgb, clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a)); }     // Obey Matte
         r[dst] = o;
         at += used;
     }

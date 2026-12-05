@@ -260,9 +260,14 @@ int main() {
         fx::Graph g;
         const int v = g.Add("Viewport");
         const int m = g.Add("Viewport");
-        g.output = g.Add("Exposure", {v, m});
+        g.output = g.Add("GaussianBlur", {v, m});
         fx::Plan plan = fx::Compile(g);
-        Check(plan.notes.size() == 1, "a connected matte port is noted");
+        Check(plan.notes.size() == 1, "a connected matte port of a neighbourhood operator is noted");
+        fx::Graph g2;
+        const int v2 = g2.Add("Viewport"), m2 = g2.Add("Viewport");
+        g2.output = g2.Add("Exposure", {v2, m2});
+        fx::Plan plan2 = fx::Compile(g2);
+        Check(plan2.notes.empty() && plan2.operations.size() == 1 && plan2.operations[0].nodeInputs[0].size() == 2, "the matte port of a per-pixel operator is an input of its run");
     }
     // 9. the text of a read FX Tree
     {
