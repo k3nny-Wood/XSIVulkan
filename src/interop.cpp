@@ -1464,6 +1464,7 @@ struct FxState : fx::Backend {
     unsigned long long version = 0;
     float stops = 1e9f, gamma = 1e9f;
     bool failed = false;
+    bool flatten = false;             // the result's alpha comes from an extract: shown over black
     bool usesViewport = true;         // false: the plan never reads the viewport picture (the picture then stays as it is)
     std::string note;
 
@@ -1744,6 +1745,7 @@ VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
             s.graph = *p.fxGraph;
             s.plan = fx::Compile(s.graph, kFxLimits);
             s.usesViewport = false;
+            s.flatten = fx::MatteIsAlpha(s.graph, s.plan.result);
             auto isViewport = [&](int n) { return n >= 0 && s.graph.nodes[n].type == "Viewport"; };
             if (isViewport(s.plan.result)) s.usesViewport = true;
             for (const fx::Operation& op : s.plan.operations) for (int u : op.inputs) if (isViewport(u)) s.usesViewport = true;
@@ -1807,7 +1809,7 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
         const FxValues half{{{float(bw), float(bh), 1.0f / w, 1.0f / h}}};
         pass(S.scatterPass, t.fbHalf, bw, bh, S.halfPipeline, t.halfSet, half);
     }
-    const FxValues composite{{{float(w), float(h), displayReferred ? 4.0f : float(p.toneMap == 3 && !S.hasColourTable ? 2 : p.toneMap), glow ? 1.0f : 0.0f},
+    const FxValues composite{{{float(w), float(h), displayReferred ? (t.fx && t.fx->flatten ? 5.0f : 4.0f) : float(p.toneMap == 3 && !S.hasColourTable ? 2 : p.toneMap), glow ? 1.0f : 0.0f},
                               {depth ? p.depthOfField : 0.0f, p.focusDistance, p.bokeh ? 1.0f : 0.0f, p.bokeh ? std::floor(p.bokehBlades + 0.5f) : 0.0f},
                               {p.bokehHighlights, p.colourCorrect ? 1.0f : 0.0f, glass ? 1.0f : 0.0f, p.hue * 3.14159265f / 180.0f},
                               {p.brightness, p.contrast, p.gamma, p.saturation},

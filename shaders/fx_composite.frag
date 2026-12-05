@@ -81,6 +81,7 @@ void main() {
         }
     }
     vec3 shown = plain ? toScreen(clamp(colour, 0.0, 1.0)) : toneMapped(colour);
+    if (int(fx.p[0].z + 0.5) == 5) { shown *= clamp(cover, 0.0, 1.0); cover = 1.0; }    // a picture with an alpha made by the FX tree (an extract): shown over black, as the FX Viewer does
     if (fx.p[0].w > 0.5) {   // the glow, laid over after the tone map; over the empty background it adds coverage of its own
         const vec3 glow = clamp(toneMapped(textureLod(inputs[4], uv, 0.0).rgb) - toneMapped(vec3(0.0)), 0.0, 1.0);
         const float more = cover + (1.0 - cover) * clamp(max(glow.r, max(glow.g, glow.b)), 0.0, 1.0);

@@ -23,6 +23,6 @@ vec3 toneMapped(vec3 c) {
     const int which = int(fx.p[0].z + 0.5);
     if (which == 1) return agx(c);
     if (which == 3) return looked(c);
-    if (which == 4) return clamp(c, 0.0, 1.0);
+    if (which == 4 || which == 5) return clamp(c, 0.0, 1.0);
     return toScreen(which == 0 ? filmic(c) : clamp(c, 0.0, 1.0));
 }

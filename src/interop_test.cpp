@@ -821,6 +821,14 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px open = run(eg);
                     Check(abs(int(masked.c[0]) - int(base3.c[0])) <= 3 && abs(int(open.c[0]) - int(base3.c[0])) >= 20, "GPU Obey Matte from a LumaExtract: its alpha is the matte");
                 }
+                {   // the tree works on the picture as shown (display mode); an extract's alpha is flattened over black, as the FX Viewer shows it
+                    fx::Graph dg;
+                    dg.output = dg.Add("LumaExtract", {dg.Add("Viewport")});
+                    f.post.fxDisplay = true;
+                    const Px shownDark = run(dg);
+                    f.post.fxDisplay = false;
+                    Check(shownDark.c[0] < 150 && shownDark.c[1] < 20, "GPU LumaExtract in display mode: the colour times its alpha, over black");
+                }
                 {   // Extract, Cutout, PreMultiply: a flat picture
                     fx::Graph xg;
                     xg.output = xg.Add("LumaExtract", {xg.Add("Viewport")}, {{"PreMultiplyRGB", 0.0f}});
