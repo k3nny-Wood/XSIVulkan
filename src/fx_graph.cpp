@@ -372,6 +372,47 @@ static const OpDef kOps[] = {
     {"Smudge Stick", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Spatter", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Watercolor", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"AccentedEdges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Accented Edges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"AngledStrokes", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Angled Strokes", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"BasRelief", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Bas Relief", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"ColoredPencil", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Colored Pencil", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"ConteCrayon", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Conte Crayon", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"DiffuseGlow", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Diffuse Glow", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"GlowingEdges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Glowing Edges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"InkOutlines", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Ink Outlines", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"NotePaper", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Note Paper", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"PaintDaubs", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Paint Daubs", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"PaletteKnife", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Palette Knife", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Patchwork", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Photocopy", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Plaster", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"PlasticWrap", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Plastic Wrap", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Reticulation", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"RoughPastels", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Rough Pastels", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Sponge", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"SprayedStrokes", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Sprayed Strokes", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"StainedGlass", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Stained Glass", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"TornEdges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Torn Edges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Underpainting", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"WaterPaper", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Water Paper", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Texturizer", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Mosaic", Kind::Neighbourhood, 1, nullptr, nullptr},         // painterly plugin effects (painterlyfx.dll): stone tiles with grout
     {"BumpShade", Kind::Neighbourhood, 2, nullptr, nullptr},      // the second picture is the bump matte (an unconnected one is black: flat)
     {"BumpDistort", Kind::Neighbourhood, 2, nullptr, nullptr},
@@ -483,6 +524,31 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         };
         const float opacity = (std::min)((std::max)(P("Opacity", 100.0f), 0.0f), 100.0f) / 100.0f;
         g.v[1][3] = opacity;
+        if (type == "accentededges") { g.kind = 24; g.v[0][0] = P("Edge Width", 2.0f); g.v[0][1] = P("Edge Brightness", 38.0f); return true; }
+        if (type == "angledstrokes") { g.kind = 25; g.v[0][0] = P("Stroke Length", 15.0f); g.v[0][1] = P("Direction Balance", 50.0f); return true; }
+        if (type == "basrelief") { g.kind = 26; g.v[0][0] = P("Detail", 13.0f); g.v[0][1] = 135.0f * kRad; return true; }
+        if (type == "coloredpencil") { g.kind = 27; g.v[0][0] = P("Pencil Width", 4.0f); g.v[0][1] = P("Stroke Pressure", 8.0f); g.v[0][2] = P("Paper Brightness", 50.0f); return true; }
+        if (type == "contecrayon") { g.kind = 28; g.v[0][0] = P("Foreground Level", 11.0f); g.v[0][1] = P("Background Level", 7.0f); g.v[0][2] = P("Relief", 4.0f); return true; }
+        if (type == "diffuseglow") { g.kind = 29; g.v[0][0] = P("Graininess", 6.0f); g.v[0][1] = P("Glow Amount", 10.0f); g.v[0][2] = P("Clear Amount", 15.0f); return true; }
+        if (type == "glowingedges") { g.kind = 30; g.v[0][0] = P("Edge Width", 2.0f); g.v[0][1] = P("Edge Brightness", 6.0f); return true; }
+        if (type == "inkoutlines") { g.kind = 31; g.v[0][0] = P("Stroke Length", 4.0f); g.v[0][1] = P("Dark Intensity", 20.0f); g.v[0][2] = P("Light Intensity", 10.0f); return true; }
+        if (type == "notepaper") { g.kind = 32; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Graininess", 10.0f); g.v[0][2] = P("Relief", 11.0f); return true; }
+        if (type == "paintdaubs" || type == "paletteknife" || type == "roughpastels" || type == "underpainting") {
+            g.kind = 20; g.v[0][3] = type == "paintdaubs" ? 3.0f : type == "paletteknife" ? 4.0f : type == "roughpastels" ? 5.0f : 6.0f;
+            g.v[0][0] = type == "paletteknife" ? 4.0f : type == "roughpastels" ? 3.0f : (std::min)(P("Brush Size", 6.0f) * 0.5f, 5.0f); g.v[0][1] = 5.0f; g.v[0][2] = 1.0f;
+            return true;
+        }
+        if (type == "patchwork") { g.kind = 34; g.v[0][0] = (std::max)(P("Square Size", 4.0f) * 2.0f, 4.0f); g.v[0][1] = P("Relief", 8.0f); return true; }
+        if (type == "photocopy") { g.kind = 35; g.v[0][0] = P("Detail", 7.0f); g.v[0][1] = P("Darkness", 7.0f); return true; }
+        if (type == "plaster") { g.kind = 36; g.v[0][0] = P("Image Balance", 20.0f); g.v[0][1] = P("Smoothness", 2.0f); return true; }
+        if (type == "plasticwrap") { g.kind = 37; g.v[0][0] = P("Highlight Strength", 15.0f); g.v[0][1] = P("Detail", 9.0f); g.v[0][2] = P("Smoothness", 7.0f); return true; }
+        if (type == "reticulation") { g.kind = 38; g.v[0][0] = P("Density", 12.0f); g.v[0][1] = P("Black Level", 40.0f); g.v[0][2] = P("White Level", 5.0f); return true; }
+        if (type == "sponge") { g.kind = 39; g.v[0][0] = P("Brush Size", 2.0f); g.v[0][1] = P("Definition", 12.0f); return true; }
+        if (type == "sprayedstrokes") { g.kind = 40; g.v[0][0] = P("Stroke Length", 12.0f); g.v[0][1] = P("Spray Radius", 7.0f); return true; }
+        if (type == "stainedglass") { g.kind = 41; g.v[0][0] = (std::max)(P("Cell Size", 10.0f) * 2.0f, 6.0f); g.v[0][1] = P("Border Thickness", 4.0f); g.v[0][2] = P("Light Intensity", 3.0f); return true; }
+        if (type == "tornedges") { g.kind = 42; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Smoothness", 11.0f); g.v[0][2] = P("Contrast", 17.0f); return true; }
+        if (type == "waterpaper") { g.kind = 43; g.v[0][0] = P("Fiber Length", 15.0f); g.v[0][1] = P("Brightness", 60.0f); g.v[0][2] = P("Contrast", 80.0f); return true; }
+        if (type == "texturizer") { g.kind = 44; g.v[0][0] = P("Scaling", 100.0f); g.v[0][1] = P("Relief", 4.0f); return true; }
         if (type == "charcoal") { g.kind = 15; g.v[0][0] = P("Charcoal Thickness", 1.0f); g.v[0][1] = P("Detail", 5.0f); return true; }
         if (type == "chalkandcharcoal") { g.kind = 16; g.v[0][0] = P("Charcoal Area", 6.0f); g.v[0][1] = P("Chalk Area", 6.0f); g.v[0][2] = P("Stroke Pressure", 1.0f); return true; }
         if (type == "chrome") { g.kind = 17; g.v[0][0] = P("Detail", 4.0f); g.v[0][1] = P("Smoothness", 7.0f); return true; }

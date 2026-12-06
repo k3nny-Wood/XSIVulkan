@@ -796,7 +796,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 }
                 {   // painterly set: opacity 0 gives the picture back, 100 runs and keeps alpha
                     const Px p0 = run(plain3);
-                    for (const char* type : {"Emboss", "PosterEdges", "Ripple", "FilmGrain", "HalftoneScreen", "NeonGlow", "Charcoal", "ChalkAndCharcoal", "Chrome", "Craquelure", "DarkStrokes", "DryBrush", "Fresco", "Watercolor", "GraphicPen", "SmudgeStick", "Spatter"}) {
+                    for (const char* type : {"Emboss", "PosterEdges", "Ripple", "FilmGrain", "HalftoneScreen", "NeonGlow", "Charcoal", "ChalkAndCharcoal", "Chrome", "Craquelure", "DarkStrokes", "DryBrush", "Fresco", "Watercolor", "GraphicPen", "SmudgeStick", "Spatter", "AccentedEdges", "AngledStrokes", "BasRelief", "ColoredPencil", "ConteCrayon", "DiffuseGlow", "GlowingEdges", "InkOutlines", "NotePaper", "PaintDaubs", "PaletteKnife", "Patchwork", "Photocopy", "Plaster", "PlasticWrap", "Reticulation", "RoughPastels", "Sponge", "SprayedStrokes", "StainedGlass", "TornEdges", "Underpainting", "WaterPaper", "Texturizer"}) {
                         fx::Graph pg;
                         pg.output = pg.Add(type, {pg.Add("Viewport")}, {{"Opacity", 0.0f}});
                         const Px a0 = run(pg);

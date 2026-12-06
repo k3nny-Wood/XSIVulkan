@@ -6,6 +6,13 @@
 #include "fx.glsl"
 vec2 toUp(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }
 vec2 toDown(vec2 p) { return vec2(p.x, 1.0 - p.y); }
+float sobelAt(vec2 uv, vec2 e) {       // edge strength of the brightness
+    const vec3 lw = vec3(0.3, 0.59, 0.11);
+    float l[9];
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) l[(j + 1) * 3 + i + 1] = dot(textureLod(inputs[0], clamp(uv + vec2(i, j) * e, 0.0, 1.0), 0.0).rgb, lw);
+    const float gx = (l[2] + 2.0 * l[5] + l[8]) - (l[0] + 2.0 * l[3] + l[6]), gy = (l[6] + 2.0 * l[7] + l[8]) - (l[0] + 2.0 * l[1] + l[2]);
+    return length(vec2(gx, gy));
+}
 float hash2(vec2 c, float z) {       // Hoskins' hash without sine: no visible pattern in the cells
     vec3 p3 = fract(vec3(c.xyx + z * 0.1031) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -102,6 +109,107 @@ void main() {
         const float grout = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
         col = mix(col, src.rgb * (0.35 + 0.065 * fx.p[2].z), grout);
         oColor = vec4(mix(own.rgb, col, fx.p[2].w), own.a);
+    } else if (kind >= 24 && kind <= 44) {
+        // painterly effects of Painterly Effect 2 and 3, own models: p2 = (a, b, c, d), p3.w = opacity
+        const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        const vec3 lw = vec3(0.3, 0.59, 0.11);
+        const float lum = dot(own.rgb, lw);
+        const float noise = hash2(floor(pos), 21.0), grain = hash2(floor(pos * 0.5), 8.0);
+        vec3 col = own.rgb;
+        if (kind == 24) {                 // Accented Edges: edges drawn light over the picture
+            col = own.rgb + sobelAt(uv, px * max(fx.p[2].x, 1.0)) * fx.p[2].y * 0.05;
+        } else if (kind == 25 || kind == 40) {   // Angled / Sprayed Strokes: the picture smeared along a direction that follows the tone
+            const float ang = kind == 25 ? (lum > 0.5 ? 0.785 : -0.785) : 0.785;
+            const vec2 dir = vec2(cos(ang), -sin(ang));
+            const float len = fx.p[2].x * 0.5;
+            vec3 sum = vec3(0.0);
+            for (int i = 0; i < 8; ++i) {
+                const float t = (float(i) / 7.0 - 0.5) * len;
+                const float jitter = kind == 40 ? (hash2(floor(pos) + float(i), 14.0) - 0.5) * fx.p[2].y : 0.0;
+                sum += textureLod(inputs[0], clamp(uv + (dir * t + vec2(-dir.y, dir.x) * jitter) * px, 0.0, 1.0), 0.0).rgb;
+            }
+            col = sum / 8.0;
+        } else if (kind == 26 || kind == 36) {    // Bas Relief / Plaster: a two-tone relief of the brightness
+            const vec2 d = vec2(1.0, -1.0) * px * (1.0 + fx.p[2].y * 0.3);
+            const float h = dot(textureLod(inputs[0], uv + d, 0.0).rgb - textureLod(inputs[0], uv - d, 0.0).rgb, lw);
+            const float shade = clamp(0.5 + h * fx.p[2].x * (kind == 26 ? 1.0 : 0.8), 0.0, 1.0);
+            col = kind == 26 ? vec3(shade) : mix(vec3(0.25, 0.22, 0.2), vec3(0.95, 0.9, 0.85), shade) * (0.6 + 0.4 * lum);
+        } else if (kind == 27) {                  // Colored Pencil: hatched colour on paper, pencil outlines
+            const float hatch = 0.5 + 0.5 * sin((pos.x + pos.y) * 3.14159 / max(fx.p[2].x * 0.6, 1.0));
+            const float cover = clamp(0.55 + 0.45 * hatch * (0.5 + fx.p[2].y * 0.06), 0.0, 1.0);
+            const vec3 paper = vec3(0.6 + fx.p[2].z * 0.004);
+            col = mix(paper, own.rgb, cover) - sobelAt(uv, px * 2.0) * 0.5 * (0.4 + fx.p[2].y * 0.05);
+        } else if (kind == 28) {                  // Conte Crayon: brown and cream on a canvas weave
+            const float weave = 0.5 + 0.25 * sin(pos.x * 1.7) * sin(pos.y * 1.7) + 0.25 * (noise - 0.5);
+            const float t = clamp((lum - 0.5) * 2.0 + (weave - 0.5) * fx.p[2].z * 0.3, -1.0, 1.0);
+            col = t < 0.0 ? mix(vec3(0.5, 0.45, 0.4), vec3(0.2, 0.12, 0.08), -t) : mix(vec3(0.5, 0.45, 0.4), vec3(0.96, 0.92, 0.85), t);
+        } else if (kind == 29) {                  // Diffuse Glow: a white glow around the brights, with grain
+            vec3 glow = vec3(0.0);
+            for (int k = 0; k < 12; ++k) {
+                const float a = 6.2832 * float(k) / 12.0, rr = 6.0 + 8.0 * float(k % 3);
+                glow += max(textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * rr * px * 1.5, 0.0, 1.0), 0.0).rgb - 0.55, 0.0);
+            }
+            col = own.rgb + glow / 12.0 * fx.p[2].y * 0.35 + (noise - 0.5) * fx.p[2].x * 0.012;
+        } else if (kind == 30) {                  // Glowing Edges: bright edges on black
+            const float e = sobelAt(uv, px * max(fx.p[2].x, 1.0)) * fx.p[2].y * 0.35;
+            col = normalize(own.rgb + 0.05) * (1.2 * clamp(e, 0.0, 1.0));
+        } else if (kind == 31) {                  // Ink Outlines: ink edges over a light picture
+            const float e = clamp(sobelAt(uv, px * 1.5) * (1.5 + fx.p[2].y * 0.12), 0.0, 1.0);
+            col = mix(own.rgb * 0.9 + 0.1, vec3(0.04), e);
+        } else if (kind == 32) {                  // Note Paper: embossed paper in two tones
+            const float t = lum + (grain - 0.5) * fx.p[2].y * 0.04 + (noise - 0.5) * 0.1;
+            const vec2 d = px * 1.5;
+            const float h = dot(textureLod(inputs[0], uv + d, 0.0).rgb - textureLod(inputs[0], uv - d, 0.0).rgb, lw);
+            col = (t > 0.5 - (fx.p[2].x - 25.0) * 0.004 ? vec3(0.93, 0.9, 0.84) : vec3(0.55, 0.5, 0.45)) * clamp(1.0 + h * fx.p[2].z * 0.6, 0.5, 1.4);
+        } else if (kind == 34) {                  // Patchwork: square tiles in the picture's colour, lit bevel
+            const float cell = max(fx.p[2].x, 4.0);
+            const vec2 g = floor(pos / cell), f = fract(pos / cell);
+            const vec3 c = textureLod(inputs[0], clamp((g + 0.5) * cell / size, 0.0, 1.0), 0.0).rgb;
+            const float bev = (f.x < 0.15 || f.y > 0.85 ? 1.0 : 0.0) * 0.25 - (f.x > 0.85 || f.y < 0.15 ? 1.0 : 0.0) * 0.25;
+            col = c * (1.0 + bev * fx.p[2].y * 0.15);
+        } else if (kind == 35) {                  // Photocopy: black on white, strong edges
+            vec3 sum = vec3(0.0);
+            for (int k = 0; k < 8; ++k) { const float a = 0.785 * float(k); sum += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * 3.0 * px, 0.0, 1.0), 0.0).rgb; }
+            const float blur = dot(sum / 8.0, lw);
+            col = vec3(smoothstep(0.35, 0.5, blur + (lum - blur) * (1.0 + fx.p[2].x * 0.3) + 0.15 - fx.p[2].y * 0.04));
+        } else if (kind == 37) {                  // Plastic Wrap: glossy highlights following the relief
+            const vec2 d = px * 2.0;
+            const float h = dot(textureLod(inputs[0], uv + d, 0.0).rgb - textureLod(inputs[0], uv - d, 0.0).rgb, lw);
+            col = own.rgb * 0.85 + pow(clamp(0.5 + h * fx.p[2].y * 1.2, 0.0, 1.0), 6.0) * fx.p[2].x * 0.07;
+        } else if (kind == 38) {                  // Reticulation: black and white grain
+            col = vec3(lum + (noise - 0.5) * (0.3 + fx.p[2].x * 0.03) > 0.5 ? 1.0 : 0.0);
+        } else if (kind == 39) {                  // Sponge: blotchy dabs
+            const vec2 jump = (vec2(hash2(floor(pos / 4.0), 3.0), hash2(floor(pos / 4.0), 15.0)) - 0.5) * (4.0 + fx.p[2].x * 2.0);
+            col = floor(textureLod(inputs[0], clamp(uv + jump * px, 0.0, 1.0), 0.0).rgb * 8.0 + 0.5) / 8.0;
+        } else if (kind == 41) {                  // Stained Glass: cells of one colour, dark lead borders, a little light
+            const float cell = max(fx.p[2].x, 6.0);
+            const vec2 g = floor(pos / cell);
+            float d1 = 1e9, d2 = 1e9; vec2 c1 = vec2(0.0);
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+                const vec2 id = g + vec2(i, j);
+                const vec2 pt = (id + 0.15 + 0.7 * vec2(hash2(id, 3.0), hash2(id, 9.0))) * cell;
+                const float d = length(pos - pt);
+                if (d < d1) { d2 = d1; d1 = d; c1 = pt; } else if (d < d2) d2 = d;
+            }
+            const vec3 c = textureLod(inputs[0], clamp(c1 / size, 0.0, 1.0), 0.0).rgb;
+            const float edge = (d2 - d1) * 0.5;
+            const float lead = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
+            col = mix(c * (1.0 + 0.12 * fx.p[2].z * (1.0 - d1 / cell)), vec3(0.03), lead);
+        } else if (kind == 42) {                  // Torn Edges: two tones with ragged borders
+            const float ragged = (noise - 0.5) * fx.p[2].y * 0.025 + (hash2(floor(pos / 3.0), 7.0) - 0.5) * 0.1;
+            const float t = smoothstep(0.0, 0.05, lum + ragged - 0.5 + (25.0 - fx.p[2].x) * 0.004);
+            col = mix(vec3(0.1, 0.08, 0.06), vec3(0.95, 0.93, 0.88), t);
+        } else if (kind == 43) {                  // Water Paper: fibrous soft blotches
+            const float a = hash2(floor(pos / 8.0), 17.0) * 6.2832;
+            vec3 sum = vec3(0.0);
+            for (int i = 0; i < 6; ++i) sum += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * (float(i) - 2.5) * fx.p[2].x * 0.25 * px, 0.0, 1.0), 0.0).rgb;
+            col = (sum / 6.0 - 0.5) * (0.6 + fx.p[2].z * 0.008) + 0.5 + (fx.p[2].y - 60.0) * 0.004;
+        } else {                                  // Texturizer: a canvas weave lit over the picture
+            const float k = max(fx.p[2].x, 25.0) * 0.04;
+            col = own.rgb * (1.0 + 0.1 * fx.p[2].y * (sin(pos.x * 1.2 / k) * sin(pos.y * 1.2 / k)) * 0.5 + (noise - 0.5) * 0.04);
+        }
+        oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
     } else if (kind >= 15 && kind <= 23) {
         // painterly effects, own models: p2 = (a, b, c, d), p3.w = opacity
         const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
@@ -159,6 +267,12 @@ void main() {
             const int kindFinish = int(fx.p[2].w + 0.5);
             if (kindFinish == 1) { col = pow(max(col, 0.0), vec3(0.7)); col = mix(vec3(dot(col, lw)), col, 0.85); col = mix(col, vec3(1.0), 0.18) + (hash2(floor(pos * 0.5), 4.0) - 0.5) * 0.05 * fx.p[2].z; }      // Fresco: pale, bright, soft dabs (as the FX Viewer)
             else if (kindFinish == 2) col = mix(col, vec3(dot(col, lw)), -0.15) + (hash2(floor(pos * 0.5), 4.0) - 0.5) * 0.04 * fx.p[2].z - 0.04 * fx.p[2].y * (1.0 - dot(col, lw));   // Watercolor: soft, saturated, paper grain
+            else if (kindFinish >= 3) {                                                              // Paint Daubs / Palette Knife / Rough Pastels / Underpainting
+                const float canvas = 0.5 + 0.25 * sin(pos.x * 1.7) * sin(pos.y * 1.7) + 0.25 * (hash2(floor(pos), 21.0) - 0.5);
+                if (kindFinish == 4) col = mix(vec3(dot(col, lw)), col, 1.15);
+                else if (kindFinish == 5) col = col * (0.85 + 0.3 * canvas);
+                else if (kindFinish == 6) col = mix(col, vec3(1.0), 0.3) * (0.9 + 0.2 * canvas);
+            }
             else col = floor(col * 12.0 + 0.5) / 12.0;                                              // Dry Brush
         } else if (kind == 21) {                 // Graphic Pen: diagonal ink lines on paper
             const float line = abs(fract((pos.x + pos.y) / max(fx.p[2].x * 0.5, 3.0)) - 0.5) * 2.0;
