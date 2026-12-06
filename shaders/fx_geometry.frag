@@ -18,6 +18,13 @@ float hash2(vec2 c, float z) {       // Hoskins' hash without sine: no visible p
     p3 += dot(p3, p3.yzx + 33.33);
     return fract((p3.x + p3.y) * p3.z);
 }
+float vnoise(vec2 p) {                 // smooth value noise
+    const vec2 i = floor(p), f = fract(p), w = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(i, 41.0), hash2(i + vec2(1, 0), 41.0), w.x), mix(hash2(i + vec2(0, 1), 41.0), hash2(i + vec2(1, 1), 41.0), w.x), w.y);
+}
+float burlap(vec2 p) {                 // a woven canvas height
+    return 0.5 + 0.28 * sin(p.x * 1.3) * sin(p.y * 1.3) + 0.4 * (hash2(floor(p * 0.8), 31.0) - 0.5);
+}
 void main() {
     const vec2 size = fx.p[0].xy, uv = gl_FragCoord.xy / size;
     const int kind = int(fx.p[1].x + 0.5);
@@ -109,7 +116,7 @@ void main() {
         const float grout = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
         col = mix(col, src.rgb * (0.35 + 0.065 * fx.p[2].z), grout);
         oColor = vec4(mix(own.rgb, col, fx.p[2].w), own.a);
-    } else if (kind >= 24 && kind <= 45) {
+    } else if (kind >= 24 && kind <= 46) {
         // painterly effects of Painterly Effect 2 and 3, own models: p2 = (a, b, c, d), p3.w = opacity
         const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
         const vec4 own = textureLod(inputs[0], uv, 0.0);
@@ -119,6 +126,83 @@ void main() {
         vec3 col = own.rgb;
         if (kind == 24) {                 // Accented Edges: edges drawn light over the picture
             col = own.rgb + sobelAt(uv, px * max(fx.p[2].x, 1.0)) * fx.p[2].y * 0.05;
+        } else if (kind == 40) {                  // Sprayed Strokes: each line of pixels along the direction is shifted by its own random amount, so long ragged streaks appear
+            const int dirIndex = int(fx.p[2].z + 0.5) & 3;
+            const float ang = dirIndex == 0 ? 0.785 : dirIndex == 1 ? 0.0 : dirIndex == 2 ? -0.785 : 1.5708;
+            const vec2 dir = vec2(cos(ang), -sin(ang)), nrm = vec2(-dir.y, dir.x);
+            const float across = dot(pos, nrm), along = dot(pos, dir);
+            const float reach = (fx.p[2].x + fx.p[2].y) * 2.0;
+            const float off = (hash2(vec2(floor(across / 1.5), floor(along / (reach * 1.2 + 4.0))), 14.0) - 0.5) * 2.0 * reach;
+            const float side = (hash2(floor(pos), 19.0) - 0.5) * fx.p[2].y * 0.3;
+            col = textureLod(inputs[0], clamp(uv + (dir * off + nrm * side) * px, 0.0, 1.0), 0.0).rgb;
+        } else if (kind == 25) {   // Angled / Sprayed Strokes: the picture smeared along a direction that follows the tone
+            const float ang = lum > 0.5 ? 0.785 : -0.785;
+            const vec2 dir = vec2(cos(ang), -sin(ang));
+            const float len = fx.p[2].x * 0.5;
+            vec3 sum = vec3(0.0);
+            for (int i = 0; i < 8; ++i) {
+                const float t = (float(i) / 7.0 - 0.5) * len;
+                const float jitter = 0.0;
+                sum += textureLod(inputs[0], clamp(uv + (dir * t + vec2(-dir.y, dir.x) * jitter) * px, 0.0, 1.0), 0.0).rgb;
+            }
+            col = sum / 8.0;
+        } else if (kind == 26 || kind == 36) {    // Bas Relief / Plaster: a two-tone relief of the brightness
+            const vec2 d = vec2(1.0, -1.0) * px * (1.0 + fx.p[2].y * 0.3);
+            const float h = dot(textureLod(inputs[0], uv + d, 0.0).rgb - textureLod(inputs[0], uv - d, 0.0).rgb, lw);
+            const float shade = clamp(0.5 + h * fx.p[2].x * (kind == 26 ? 1.0 : 0.8), 0.0, 1.0);
+            col = kind == 26 ? vec3(shade) : mix(vec3(0.25, 0.22, 0.2), vec3(0.95, 0.9, 0.85), shade) * (0.6 + 0.4 * lum);
+        } else if (kind == 27) {                  // Colored Pencil: hatched colour on paper, pencil outlines
+            const float hatch = 0.5 + 0.5 * sin((pos.x + pos.y) * 3.14159 / max(fx.p[2].x * 0.6, 1.0));
+            const float cover = clamp(0.55 + 0.45 * hatch * (0.5 + fx.p[2].y * 0.06), 0.0, 1.0);
+            const vec3 paper = vec3(0.6 + fx.p[2].z * 0.004);
+            col = mix(paper, own.rgb, cover) - sobelAt(uv, px * 2.0) * 0.5 * (0.4 + fx.p[2].y * 0.05);
+        } else if (kind == 28) {                  // Conte Crayon: brown and cream on a canvas weave
+            const float weave = 0.5 + 0.25 * sin(pos.x * 1.7) * sin(pos.y * 1.7) + 0.25 * (noise - 0.5);
+            const float t = clamp((lum - 0.5) * 2.0 + (weave - 0.5) * fx.p[2].z * 0.3, -1.0, 1.0);
+            col = t < 0.0 ? mix(vec3(0.5, 0.45, 0.4), vec3(0.2, 0.12, 0.08), -t) : mix(vec3(0.5, 0.45, 0.4), vec3(0.96, 0.92, 0.85), t);
+        } else if (kind == 29) {                  // Diffuse Glow: a white glow around the brights, with grain
+            vec3 glow = vec3(0.0);
+            for (int k = 0; k < 12; ++k) {
+                const float a = 6.2832 * float(k) / 12.0, rr = 6.0 + 8.0 * float(k % 3);
+                glow += max(textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * rr * px * 1.5, 0.0, 1.0), 0.0).rgb - 0.55, 0.0);
+            }
+            col = own.rgb + glow / 12.0 * fx.p[2].y * 0.35 + (noise - 0.5) * fx.p[2].x * 0.012;
+        } else if (kind == 30) {                  // Glowing Edges: bright edges on black
+            const float e = sobelAt(uv, px * max(fx.p[2].x, 1.0)) * fx.p[2].y * 0.35;
+            col = normalize(own.rgb + 0.05) * (1.2 * clamp(e, 0.0, 1.0));
+        } else if (kind == 31) {                  // Ink Outlines: ink edges over a light picture
+            const float e = clamp(sobelAt(uv, px * 1.5) * (1.5 + fx.p[2].y * 0.12), 0.0, 1.0);
+            col = mix(own.rgb * 0.9 + 0.1, vec3(0.04), e);
+        } else if (kind == 32) {                  // Note Paper: grey grainy paper with the bright areas raised
+            float bl = lum;
+            for (int k = 0; k < 8; ++k) { const float a = 0.785 * float(k); bl += dot(textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * 2.5 * px, 0.0, 1.0), 0.0).rgb, lw); }
+            bl /= 9.0;
+            const float thr = 0.5 + (25.0 - fx.p[2].x) * 0.006;
+            const float up = bl > thr ? 1.0 : 0.0;
+            const vec2 d = vec2(1.0, -1.0) * px * 1.5;
+            const float upAt = dot(textureLod(inputs[0], clamp(uv + d, 0.0, 1.0), 0.0).rgb, lw) > thr ? 1.0 : 0.0;
+            const float paper = 0.78 + (burlap(pos * 0.9) - 0.5) * 0.02 * (2.0 + fx.p[2].y * 0.4) + (noise - 0.5) * 0.03;
+            col = vec3(mix(paper, 0.97, up) - (up - upAt) * 0.12 * (0.5 + fx.p[2].z * 0.1));
+        } else if (kind == 34) {                  // Patchwork: square tiles in the picture's colour with a one pixel bevel
+            const float cell = max(fx.p[2].x, 4.0);
+            const vec2 g = floor(pos / cell), f = (pos - g * cell);
+            const vec3 c = textureLod(inputs[0], clamp((g + 0.5) * cell / size, 0.0, 1.0), 0.0).rgb;
+            const float lightEdge = (f.x < 1.0 || f.y > cell - 1.0) ? 1.0 : 0.0, darkEdge = (f.x > cell - 1.0 || f.y < 1.0) ? 1.0 : 0.0;
+            col = c * (1.0 + (lightEdge - darkEdge) * (0.12 + fx.p[2].y * 0.05));
+        } else if (kind == 35) {                  // Photocopy: thin grey edge lines on white paper
+            col = vec3(1.0 - clamp(sobelAt(uv, px) * (0.7 + fx.p[2].y * 0.25), 0.0, 1.0));
+        } else if (kind == 37) {                  // Plastic Wrap: broad soft highlights over the full colour
+            const vec2 d = px * 4.0;
+            const float h = dot(textureLod(inputs[0], uv + d, 0.0).rgb - textureLod(inputs[0], uv - d, 0.0).rgb, lw);
+            col = own.rgb * 0.97 + pow(clamp(0.5 + h * fx.p[2].y * 0.9, 0.0, 1.0), 4.0) * fx.p[2].x * 0.045;
+        } else if (kind == 38) {                  // Reticulation: black and white grain
+            col = vec3(lum + (noise - 0.5) * (0.3 + fx.p[2].x * 0.03) > 0.5 ? 1.0 : 0.0);
+        } else if (kind == 39) {                  // Sponge: soft mottled blobs
+            const float sc = 3.0 + fx.p[2].x * 1.5;
+            const vec2 jump = (vec2(vnoise(pos / sc), vnoise(pos / sc + 17.3)) - 0.5) * (5.0 + fx.p[2].y * 0.6);
+            vec3 sum = vec3(0.0);
+            for (int k = 0; k < 4; ++k) sum += textureLod(inputs[0], clamp(uv + (jump + vec2(k & 1, k >> 1) - 0.5) * px, 0.0, 1.0), 0.0).rgb;
+            col = sum / 4.0;
         } else if (kind == 40) {                  // Sprayed Strokes: each line of pixels along the direction is shifted by its own random amount, so long ragged streaks appear
             const int dirIndex = int(fx.p[2].z + 0.5) & 3;
             const float ang = dirIndex == 0 ? 0.785 : dirIndex == 1 ? 0.0 : dirIndex == 2 ? -0.785 : 1.5708;
@@ -177,15 +261,12 @@ void main() {
             const vec3 c = textureLod(inputs[0], clamp((g + 0.5) * cell / size, 0.0, 1.0), 0.0).rgb;
             const float bev = (f.x < 0.15 || f.y > 0.85 ? 1.0 : 0.0) * 0.25 - (f.x > 0.85 || f.y < 0.15 ? 1.0 : 0.0) * 0.25;
             col = c * (1.0 + bev * fx.p[2].y * 0.15);
-        } else if (kind == 35) {                  // Photocopy: black on white, strong edges
-            vec3 sum = vec3(0.0);
-            for (int k = 0; k < 8; ++k) { const float a = 0.785 * float(k); sum += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * 3.0 * px, 0.0, 1.0), 0.0).rgb; }
-            const float blur = dot(sum / 8.0, lw);
-            col = vec3(smoothstep(0.35, 0.5, blur + (lum - blur) * (1.0 + fx.p[2].x * 0.3) + 0.15 - fx.p[2].y * 0.04));
-        } else if (kind == 37) {                  // Plastic Wrap: glossy highlights following the relief
-            const vec2 d = px * 2.0;
+        } else if (kind == 35) {                  // Photocopy: thin grey edge lines on white paper
+            col = vec3(1.0 - clamp(sobelAt(uv, px) * (0.7 + fx.p[2].y * 0.25), 0.0, 1.0));
+        } else if (kind == 37) {                  // Plastic Wrap: broad soft highlights over the full colour
+            const vec2 d = px * 4.0;
             const float h = dot(textureLod(inputs[0], uv + d, 0.0).rgb - textureLod(inputs[0], uv - d, 0.0).rgb, lw);
-            col = own.rgb * 0.85 + pow(clamp(0.5 + h * fx.p[2].y * 1.2, 0.0, 1.0), 6.0) * fx.p[2].x * 0.07;
+            col = own.rgb * 0.97 + pow(clamp(0.5 + h * fx.p[2].y * 0.9, 0.0, 1.0), 4.0) * fx.p[2].x * 0.045;
         } else if (kind == 38) {                  // Reticulation: black and white grain
             col = vec3(lum + (noise - 0.5) * (0.3 + fx.p[2].x * 0.03) > 0.5 ? 1.0 : 0.0);
         } else if (kind == 39) {                  // Sponge: blotchy dabs
@@ -223,18 +304,34 @@ void main() {
             const float edge = (d2 - d1) * 0.5;
             const float lead = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
             col = mix(c * (1.0 + 0.12 * fx.p[2].z * (1.0 - d1 / cell)), vec3(0.03), lead);
-        } else if (kind == 42) {                  // Torn Edges: two tones with ragged borders
-            const float ragged = (noise - 0.5) * fx.p[2].y * 0.025 + (hash2(floor(pos / 3.0), 7.0) - 0.5) * 0.1;
-            const float t = smoothstep(0.0, 0.05, lum + ragged - 0.5 + (25.0 - fx.p[2].x) * 0.004);
-            col = mix(vec3(0.1, 0.08, 0.06), vec3(0.95, 0.93, 0.88), t);
+        } else if (kind == 42) {                  // Torn Edges: pure black and white blobs with ragged borders
+            float bl = lum;
+            for (int k = 0; k < 8; ++k) { const float a = 0.785 * float(k); bl += dot(textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * (2.0 + fx.p[2].y * 0.4) * px, 0.0, 1.0), 0.0).rgb, lw); }
+            bl /= 9.0;
+            const float ragged = (vnoise(pos / 2.0) - 0.5) * (0.05 + fx.p[2].z * 0.004);
+            col = vec3(bl + ragged > 0.5 + (25.0 - fx.p[2].x) * 0.006 ? 1.0 : 0.0);
         } else if (kind == 43) {                  // Water Paper: fibrous soft blotches
             const float a = hash2(floor(pos / 8.0), 17.0) * 6.2832;
             vec3 sum = vec3(0.0);
             for (int i = 0; i < 6; ++i) sum += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * (float(i) - 2.5) * fx.p[2].x * 0.25 * px, 0.0, 1.0), 0.0).rgb;
             col = (sum / 6.0 - 0.5) * (0.6 + fx.p[2].z * 0.008) + 0.5 + (fx.p[2].y - 60.0) * 0.004;
-        } else {                                  // Texturizer: a canvas weave lit over the picture
-            const float k = max(fx.p[2].x, 25.0) * 0.04;
-            col = own.rgb * (1.0 + 0.1 * fx.p[2].y * (sin(pos.x * 1.2 / k) * sin(pos.y * 1.2 / k)) * 0.5 + (noise - 0.5) * 0.04);
+        } else if (kind == 46) {                  // Rough Pastels: long ragged strokes over a canvas weave (a = stroke length, b = detail, c = relief, d = scaling %)
+            const vec2 dir = normalize(vec2(1.0, -0.45)), nrm = vec2(-dir.y, dir.x);
+            const float across = dot(pos, nrm), along = dot(pos, dir);
+            const float reach = fx.p[2].x * 1.2 + 6.0;
+            vec3 sum = vec3(0.0);
+            for (int i = 0; i < 8; ++i) {
+                const float t = (float(i) / 7.0 - 0.5) * reach * (0.6 + 0.8 * hash2(vec2(floor(across / 2.0), floor(along / (reach * 1.5))), 23.0));
+                sum += textureLod(inputs[0], clamp(uv + dir * t * px, 0.0, 1.0), 0.0).rgb;
+            }
+            col = sum / 8.0;
+            const vec2 q = pos / max(fx.p[2].w / 100.0, 0.25);
+            const float lit = (burlap(q + vec2(1.0, 0.0)) - burlap(q - vec2(1.0, 0.0)) + burlap(q + vec2(0.0, 1.0)) - burlap(q - vec2(0.0, 1.0)));
+            col *= 1.0 + lit * fx.p[2].z * 0.05;
+        } else {                                  // Texturizer: a lit burlap bump over the picture
+            const vec2 q = pos / max(fx.p[2].x / 100.0, 0.25);
+            const float lit = (burlap(q + vec2(1.0, 0.0)) - burlap(q - vec2(1.0, 0.0)) + burlap(q + vec2(0.0, 1.0)) - burlap(q - vec2(0.0, 1.0)));
+            col = own.rgb * (1.0 + lit * fx.p[2].y * 0.12);
         }
         oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
     } else if (kind >= 15 && kind <= 23) {
