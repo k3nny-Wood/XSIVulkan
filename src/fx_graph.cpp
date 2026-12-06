@@ -345,6 +345,7 @@ static const OpDef kOps[] = {
     {"Pinch", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Spherize", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Resize", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Mosaic", Kind::Neighbourhood, 1, nullptr, nullptr},         // painterly plugin effects (painterlyfx.dll): stone tiles with grout
     {"BumpShade", Kind::Neighbourhood, 2, nullptr, nullptr},      // the second picture is the bump matte (an unconnected one is black: flat)
     {"BumpDistort", Kind::Neighbourhood, 2, nullptr, nullptr},
     {"TurbDistort", Kind::Neighbourhood, 2, nullptr, nullptr},    // the second picture is the attenuation matte (not used yet)
@@ -443,6 +444,12 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[0][3] = angle ? a * kRad : (std::fabs(a) > 1.0f ? a / 100.0f : a);
         g.v[1][0] = n.type == "Swirl" ? 0.0f : n.type == "Pinch" ? 1.0f : n.type == "Spherize" ? 2.0f : 3.0f;
         g.v[1][1] = n.Get("Axis", 0.0f);
+        return true;
+    }
+    if (n.type == "Mosaic") {            // irregular tiles of about TileSize pixels, GroutWidth wide gaps (darker, lighter with LightenGrout), a bevel lit from the top left; Opacity is a percent
+        g.kind = 8;
+        g.v[0][0] = (std::max)(n.Get("TileSize", 13.0f), 2.0f); g.v[0][1] = (std::max)(n.Get("GroutWidth", 2.0f), 0.0f);
+        g.v[0][2] = n.Get("LightenGrout", 5.0f); g.v[0][3] = (std::min)((std::max)(n.Get("Opacity", 100.0f), 0.0f), 100.0f) / 100.0f;
         return true;
     }
     if (n.type == "BumpDistort") { g.kind = 5; g.v[0][0] = n.Get("BumpScale", 1.0f); return true; }       // models: the picture is moved along the slope of the bump matte's brightness

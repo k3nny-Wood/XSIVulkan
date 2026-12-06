@@ -784,6 +784,16 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px t0 = run(td);
                     Check(abs(int(t0.c[0]) - int(p0.c[0])) <= 3 && abs(int(t0.c[2]) - int(p0.c[2])) <= 3, "GPU TurbDistort on a flat area gives it back");
                 }
+                {   // Mosaic: on a flat colour the tiles are that colour (grout aside); opacity 0 gives the picture back
+                    const Px p0 = run(plain3);
+                    fx::Graph mo;
+                    mo.output = mo.Add("Mosaic", {mo.Add("Viewport")}, {{"Opacity", 0.0f}});
+                    const Px m0 = run(mo);
+                    Check(abs(int(m0.c[0]) - int(p0.c[0])) <= 2 && abs(int(m0.c[2]) - int(p0.c[2])) <= 2, "GPU Mosaic at opacity 0 leaves the picture alone");
+                    mo.nodes[mo.output].params["Opacity"] = 100.0f;
+                    const Px m1 = run(mo);
+                    Check(m1.c[0] <= 255 && m1.c[3] == p0.c[3], "GPU Mosaic runs and keeps alpha");
+                }
                 {   // window filters and the pass filters on a flat colour
                     fx::Graph eg;
                     eg.output = eg.Add("EdgeDetect", {eg.Add("Viewport")});

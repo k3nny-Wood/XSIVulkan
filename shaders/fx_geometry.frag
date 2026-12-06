@@ -79,6 +79,29 @@ void main() {
             }
             oColor = vec4(outc, own.a);
         }
+    } else if (kind == 8) {
+        // Mosaic: p2 = (tile size px, grout width px, lighten grout 0..10, opacity 0..1). Jittered-grid cells; each is one flat colour with a lit bevel.
+        const vec2 pos = gl_FragCoord.xy;
+        const float cell = fx.p[2].x;
+        const vec2 g = floor(pos / cell);
+        float d1 = 1e9, d2 = 1e9;
+        vec2 c1 = vec2(0.0), c2 = vec2(0.0);
+        for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+            const vec2 id = g + vec2(i, j);
+            const vec2 pt = (id + 0.15 + 0.7 * vec2(hash2(id, 3.0), hash2(id, 9.0))) * cell;
+            const float d = length(pos - pt);
+            if (d < d1) { d2 = d1; c2 = c1; d1 = d; c1 = pt; } else if (d < d2) { d2 = d; c2 = pt; }
+        }
+        const float edge = (d2 - d1) * 0.5 * (1.0 + 0.0);       // approx distance to the border between the two cells
+        const vec4 src = textureLod(inputs[0], clamp(vec2(c1.x, size.y - c1.y) / size, 0.0, 1.0), 0.0);
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        const float bevel = clamp(edge / max(cell * 0.35, 1.0), 0.0, 1.0);
+        const vec2 lightDir = normalize(vec2(-1.0, 1.0));
+        const float lit = dot(normalize(pos - c1 + 1e-3), lightDir) * (1.0 - bevel) * 0.55;
+        vec3 col = src.rgb * (1.0 + lit);
+        const float grout = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
+        col = mix(col, src.rgb * (0.35 + 0.065 * fx.p[2].z), grout);
+        oColor = vec4(mix(own.rgb, col, fx.p[2].w), own.a);
     } else if (kind >= 5 && kind <= 7) {
         const vec2 px = 1.0 / size;
         const vec4 own = textureLod(inputs[0], uv, 0.0);
