@@ -192,22 +192,23 @@ void main() {
             const vec2 jump = (vec2(hash2(floor(pos / 4.0), 3.0), hash2(floor(pos / 4.0), 15.0)) - 0.5) * (4.0 + fx.p[2].x * 2.0);
             col = floor(textureLod(inputs[0], clamp(uv + jump * px, 0.0, 1.0), 0.0).rgb * 8.0 + 0.5) / 8.0;
         } else if (kind == 45) {                  // Palette Knife: flat irregular patches of the average colour under them (a = size, b = detail, c = softness)
-            const float cell = max(fx.p[2].x, 4.0);
+            const float cell = max(fx.p[2].x * 1.6, 6.0);
             const vec2 g = floor(pos / cell);
-            float d1 = 1e9, d2 = 1e9; vec2 c1 = vec2(0.0);
+            float d1 = 1e9; vec2 c1 = vec2(0.0);
             for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
                 const vec2 id = g + vec2(i, j);
                 const vec2 pt = (id + 0.1 + 0.8 * vec2(hash2(id, 3.0), hash2(id, 9.0))) * cell;
                 const float d = length(pos - pt);
-                if (d < d1) { d2 = d1; d1 = d; c1 = pt; } else if (d < d2) d2 = d;
+                if (d < d1) { d1 = d; c1 = pt; }
             }
-            vec3 sum = textureLod(inputs[0], clamp(c1 / size, 0.0, 1.0), 0.0).rgb;
-            const float rr = cell * 0.3;
-            for (int k = 0; k < 6; ++k) { const float a = 1.0472 * float(k); sum += textureLod(inputs[0], clamp((c1 + vec2(cos(a), sin(a)) * rr) / size, 0.0, 1.0), 0.0).rgb; }
-            col = sum / 7.0;
-            const float edge = (d2 - d1) * 0.5;
-            col = mix(own.rgb, col, smoothstep(0.0, 1.0 + fx.p[2].z * 0.5, edge) * 0.0 + 1.0);
-            col *= 0.92 + 0.12 * smoothstep(0.0, cell * 0.25, edge);       // the patch edges are a touch darker
+            vec3 cellCol = textureLod(inputs[0], clamp(c1 / size, 0.0, 1.0), 0.0).rgb;
+            const float rr = cell * 0.35;
+            for (int k = 0; k < 6; ++k) { const float a = 1.0472 * float(k); cellCol += textureLod(inputs[0], clamp((c1 + vec2(cos(a), sin(a)) * rr) / size, 0.0, 1.0), 0.0).rgb; }
+            cellCol /= 7.0;
+            vec3 local = own.rgb;
+            for (int k = 0; k < 6; ++k) { const float a = 1.0472 * float(k); local += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * cell * 0.3 * px, 0.0, 1.0), 0.0).rgb; }
+            local /= 7.0;
+            col = mix(local, cellCol, 0.55);      // smooth shading across patches, no visible borders
         } else if (kind == 41) {                  // Stained Glass: cells of one colour, dark lead borders, a little light
             const float cell = max(fx.p[2].x, 6.0);
             const vec2 g = floor(pos / cell);
