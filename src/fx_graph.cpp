@@ -355,6 +355,23 @@ static const OpDef kOps[] = {
     {"Halftone Screen", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"NeonGlow", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Neon Glow", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Charcoal", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"ChalkAndCharcoal", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Chalk and Charcoal", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"ChalkandCharcoal", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Chrome", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Craquelure", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"DarkStrokes", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Dark Strokes", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"DryBrush", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Dry Brush", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Fresco", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"GraphicPen", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Graphic Pen", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"SmudgeStick", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Smudge Stick", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Spatter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Watercolor", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Mosaic", Kind::Neighbourhood, 1, nullptr, nullptr},         // painterly plugin effects (painterlyfx.dll): stone tiles with grout
     {"BumpShade", Kind::Neighbourhood, 2, nullptr, nullptr},      // the second picture is the bump matte (an unconnected one is black: flat)
     {"BumpDistort", Kind::Neighbourhood, 2, nullptr, nullptr},
@@ -458,7 +475,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
     }
     {   // more painterly effects (own models): the shared Opacity (percent) is v[1][3]. The type may be spelled with or without spaces, a setting with or without too.
         std::string type;
-        for (char c : n.type) if (c != ' ') type += c;
+        for (char c : n.type) if (c != ' ') type += char(std::tolower((unsigned char)c));
         auto P = [&](const char* spaced, float def) {
             std::string plain;
             for (const char* c = spaced; *c; ++c) if (*c != ' ') plain += *c;
@@ -466,12 +483,25 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         };
         const float opacity = (std::min)((std::max)(P("Opacity", 100.0f), 0.0f), 100.0f) / 100.0f;
         g.v[1][3] = opacity;
-        if (type == "Emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); const float pos[8] = {135, 90, 45, 0, -45, -90, -135, 180}; g.v[0][1] = pos[(int(P("Light Position", 0.0f)) & 7)] * kRad; return true; }      // Light Position: top left, top, top right, right, bottom right, bottom, bottom left, left (a guess at the order)
-        if (type == "PosterEdges") { g.kind = 10; g.v[0][0] = P("Edge Thickness", 2.0f); g.v[0][1] = P("Edge Intensity", 1.0f); g.v[0][2] = P("Posterization", 2.0f); return true; }
-        if (type == "Ripple") { g.kind = 11; g.v[0][0] = P("Ripple Size", 5.0f); g.v[0][1] = P("Ripple Magnitude", 5.0f); return true; }
-        if (type == "FilmGrain") { g.kind = 12; g.v[0][0] = P("Grain", 4.0f); g.v[0][1] = P("Highlight Area", 0.0f); g.v[0][2] = P("Highlight Intensity", P("Intensity", 10.0f)); return true; }
-        if (type == "HalftoneScreen") { g.kind = 13; g.v[0][0] = (std::max)(P("Size", 12.0f), 2.0f); g.v[0][1] = P("Contrast", 5.0f); g.v[0][2] = P("Screen Type", 0.0f); return true; }
-        if (type == "NeonGlow") { g.kind = 14; g.v[0][0] = (std::max)(std::fabs(P("Glow Size", 5.0f)), 1.0f); g.v[0][1] = P("Glow Brightness", 15.0f); return true; }
+        if (type == "charcoal") { g.kind = 15; g.v[0][0] = P("Charcoal Thickness", 1.0f); g.v[0][1] = P("Detail", 5.0f); return true; }
+        if (type == "chalkandcharcoal") { g.kind = 16; g.v[0][0] = P("Charcoal Area", 6.0f); g.v[0][1] = P("Chalk Area", 6.0f); g.v[0][2] = P("Stroke Pressure", 1.0f); return true; }
+        if (type == "chrome") { g.kind = 17; g.v[0][0] = P("Detail", 4.0f); g.v[0][1] = P("Smoothness", 7.0f); return true; }
+        if (type == "craquelure") { g.kind = 18; g.v[0][0] = P("Crack Spacing", 15.0f); g.v[0][1] = P("Crack Width", 6.0f); g.v[0][2] = P("Crack Brightness", 9.0f); return true; }
+        if (type == "darkstrokes") { g.kind = 19; g.v[0][0] = P("Balance", 5.0f); g.v[0][1] = P("Black Intensity", 6.0f); g.v[0][2] = P("White Intensity", 2.0f); return true; }
+        if (type == "drybrush" || type == "fresco" || type == "watercolor") {      // paint: a Kuwahara filter (flat strokes keeping edges) with a different finish each
+            g.kind = 20; g.v[0][3] = type == "drybrush" ? 0.0f : type == "fresco" ? 1.0f : 2.0f;
+            g.v[0][0] = type == "watercolor" ? P("Brush Detail", 9.0f) * 0.3f : P("Brush Size", 2.0f) + 1.0f; g.v[0][1] = type == "watercolor" ? P("Shadow Intensity", 1.0f) : P("Brush Detail", 8.0f); g.v[0][2] = P("Texture", 1.0f);
+            return true;
+        }
+        if (type == "graphicpen") { g.kind = 21; g.v[0][0] = P("Stroke Length", 15.0f); return true; }
+        if (type == "smudgestick") { g.kind = 22; g.v[0][0] = P("Stroke Length", 2.0f); g.v[0][1] = P("Highlight Area", 12.0f); g.v[0][2] = P("Intensity", 10.0f); return true; }
+        if (type == "spatter") { g.kind = 23; g.v[0][0] = P("Spray Radius", 10.0f); g.v[0][1] = P("Smoothness", 5.0f); return true; }
+        if (type == "emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); const float pos[8] = {135, 90, 45, 0, -45, -90, -135, 180}; g.v[0][1] = pos[(int(P("Light Position", 0.0f)) & 7)] * kRad; return true; }      // Light Position: top left, top, top right, right, bottom right, bottom, bottom left, left (a guess at the order)
+        if (type == "posteredges") { g.kind = 10; g.v[0][0] = P("Edge Thickness", 2.0f); g.v[0][1] = P("Edge Intensity", 1.0f); g.v[0][2] = P("Posterization", 2.0f); return true; }
+        if (type == "ripple") { g.kind = 11; g.v[0][0] = P("Ripple Size", 5.0f); g.v[0][1] = P("Ripple Magnitude", 5.0f); return true; }
+        if (type == "filmgrain") { g.kind = 12; g.v[0][0] = P("Grain", 4.0f); g.v[0][1] = P("Highlight Area", 0.0f); g.v[0][2] = P("Highlight Intensity", P("Intensity", 10.0f)); return true; }
+        if (type == "halftonescreen") { g.kind = 13; g.v[0][0] = (std::max)(P("Size", 12.0f), 2.0f); g.v[0][1] = P("Contrast", 5.0f); g.v[0][2] = P("Screen Type", 0.0f); return true; }
+        if (type == "neonglow") { g.kind = 14; g.v[0][0] = (std::max)(std::fabs(P("Glow Size", 5.0f)), 1.0f); g.v[0][1] = P("Glow Brightness", 15.0f); return true; }
     }
     if (n.type == "Mosaic") {            // irregular tiles of about TileSize pixels, GroutWidth wide gaps (darker, lighter with LightenGrout), a bevel lit from the top left; Opacity is a percent
         g.kind = 8;

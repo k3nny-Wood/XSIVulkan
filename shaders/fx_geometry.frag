@@ -102,6 +102,79 @@ void main() {
         const float grout = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
         col = mix(col, src.rgb * (0.35 + 0.065 * fx.p[2].z), grout);
         oColor = vec4(mix(own.rgb, col, fx.p[2].w), own.a);
+    } else if (kind >= 15 && kind <= 23) {
+        // painterly effects, own models: p2 = (a, b, c, d), p3.w = opacity
+        const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        const vec3 lw = vec3(0.3, 0.59, 0.11);
+        const float lum = dot(own.rgb, lw);
+        vec3 col = own.rgb;
+        if (kind == 15 || kind == 16) {          // Charcoal / Chalk and Charcoal: strokes on paper
+            const float h = hash2(floor(pos * 0.5), 2.0);
+            float edge = 0.0;
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) edge += abs(dot(textureLod(inputs[0], uv + vec2(i, j) * px * 2.0, 0.0).rgb, lw) - lum);
+            edge *= 0.5;
+            if (kind == 15) col = vec3(1.0 - clamp(edge * (1.0 + fx.p[2].x) * 2.0 + (1.0 - lum) * (0.25 + 0.06 * fx.p[2].y) * (0.7 + 0.6 * h), 0.0, 1.0));
+            else {
+                const float dark = clamp((0.45 - lum) * 3.0 * (fx.p[2].x / 6.0), 0.0, 1.0), light = clamp((lum - 0.55) * 3.0 * (fx.p[2].y / 6.0), 0.0, 1.0);
+                col = vec3(0.55) * (1.0 - dark * (0.6 + 0.4 * h)) + light * (0.45 + 0.4 * h) * fx.p[2].z;
+                col -= edge * 0.6;
+            }
+        } else if (kind == 17) {                 // Chrome: the brightness bent through a reflection curve
+            const float t = lum * (1.5 + fx.p[2].x * 0.6) * 3.14159;
+            const float v = 0.5 + 0.5 * sin(t + 1.0) * (1.0 - 0.04 * fx.p[2].y) + 0.12 * (lum - 0.5);
+            col = vec3(v * 0.9, v * 0.97, v * 1.1);
+        } else if (kind == 18) {                 // Craquelure: a network of cracks (cell borders) on the picture
+            const float cell = max(fx.p[2].x, 4.0);
+            const vec2 g = floor(pos / cell);
+            float d1 = 1e9, d2 = 1e9;
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+                const vec2 id = g + vec2(i, j);
+                const float d = length(pos - (id + 0.15 + 0.7 * vec2(hash2(id, 3.0), hash2(id, 9.0))) * cell);
+                if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+            }
+            const float crack = 1.0 - smoothstep(0.3, 0.3 + max(fx.p[2].y * 0.25, 0.7), (d2 - d1) * 0.5);
+            col = own.rgb * (1.0 - crack * (0.8 - 0.05 * fx.p[2].z));
+        } else if (kind == 19) {                 // Dark Strokes: dark areas get dark strokes, light areas light ones
+            const vec2 r = vec2(pos.x * 0.8 + pos.y * 0.6, pos.y * 0.8 - pos.x * 0.6);
+            const float stroke = hash2(floor(vec2(r.x / 14.0, r.y / 2.0)), 1.0);
+            const float dark = clamp((0.4 - lum) * 2.5, 0.0, 1.0) * stroke * fx.p[2].y * 0.18, light = clamp((lum - 0.6) * 2.5, 0.0, 1.0) * (1.0 - stroke) * fx.p[2].z * 0.2;
+            col = own.rgb * (1.0 - dark) + light;
+        } else if (kind == 20) {                 // Dry Brush / Fresco / Watercolor: flat strokes, edges kept (Kuwahara)
+            const int r = int(clamp(fx.p[2].x, 1.0, 5.0));
+            vec3 meanBest = own.rgb;
+            float varBest = 1e9;
+            for (int q = 0; q < 4; ++q) {
+                const ivec2 o = ivec2((q & 1) == 0 ? -r : 0, (q & 2) == 0 ? -r : 0);
+                vec3 sum = vec3(0.0); float sq = 0.0; float cnt = 0.0;
+                for (int j = 0; j <= r; ++j) for (int i = 0; i <= r; ++i) {
+                    const vec3 c = textureLod(inputs[0], uv + vec2(o + ivec2(i, j)) * px, 0.0).rgb;
+                    sum += c; sq += dot(c, c); cnt += 1.0;
+                }
+                const vec3 m = sum / cnt;
+                const float v = sq / cnt - dot(m, m);
+                if (v < varBest) { varBest = v; meanBest = m; }
+            }
+            col = meanBest;
+            const int kindFinish = int(fx.p[2].w + 0.5);
+            if (kindFinish == 1) col = floor(col * 6.0 + 0.5) / 6.0 * 0.92;                         // Fresco: coarser, darker
+            else if (kindFinish == 2) col = mix(col, vec3(dot(col, lw)), -0.15) + (hash2(floor(pos * 0.5), 4.0) - 0.5) * 0.04 * fx.p[2].z - 0.04 * fx.p[2].y * (1.0 - dot(col, lw));   // Watercolor: soft, saturated, paper grain
+            else col = floor(col * 12.0 + 0.5) / 12.0;                                              // Dry Brush
+        } else if (kind == 21) {                 // Graphic Pen: diagonal ink lines on paper
+            const float line = abs(fract((pos.x + pos.y) / max(fx.p[2].x * 0.5, 3.0)) - 0.5) * 2.0;
+            const float ink = 1.0 - smoothstep(0.0, 0.25, line - (1.0 - lum) * 1.1 + 0.15);
+            col = vec3(1.0 - ink);
+        } else if (kind == 22) {                 // Smudge Stick: the picture smeared along a diagonal, highlights lightened
+            vec3 sum = vec3(0.0);
+            const float len = 2.0 + fx.p[2].x * 3.0;
+            for (int i = -4; i <= 4; ++i) sum += textureLod(inputs[0], uv + vec2(1.0, -1.0) * float(i) / 4.0 * len * px, 0.0).rgb;
+            col = sum / 9.0;
+            col += max(dot(col, lw) - (1.0 - fx.p[2].y * 0.03), 0.0) * fx.p[2].z * 0.25;
+        } else {                                 // Spatter: pixels scattered within a radius
+            const vec2 j = vec2(hash2(floor(pos), 6.0), hash2(floor(pos), 13.0)) - 0.5;
+            col = textureLod(inputs[0], clamp(uv + j * fx.p[2].x * 1.5 * px, 0.0, 1.0), 0.0).rgb;
+        }
+        oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
     } else if (kind >= 9 && kind <= 14) {
         // more painterly effects: p2 = (a, b, c, d), p3.w = opacity
         const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
