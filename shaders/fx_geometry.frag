@@ -463,6 +463,30 @@ void main() {
             col = mix(own.rgb * 0.35, vec3(0.25, 0.8, 1.0) * (0.5 + own.rgb), clamp(e * fx.p[2].y * 0.5, 0.0, 1.0));
         }
         oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
+    } else if (kind == 47) {
+        // Band Pass: p2 = (inner radius, outer radius, bias, scale): the picture times bias plus the band between two blurs
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        vec3 inner = own.rgb, outer = own.rgb;
+        const vec2 px = 1.0 / size;
+        for (int k = 0; k < 16; ++k) {
+            const float a = 2.39996 * float(k), r = sqrt((float(k) + 0.5) / 16.0);
+            inner += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * r * fx.p[2].x * px, 0.0, 1.0), 0.0).rgb;
+            outer += textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * r * fx.p[2].y * px, 0.0, 1.0), 0.0).rgb;
+        }
+        oColor = vec4(own.rgb * fx.p[2].z + (inner - outer) / 17.0 * fx.p[2].w, own.a);
+    } else if (kind == 48) {
+        // Video noise removal: a blur that keeps edges. p2.x = radius scale, p2.y = edge threshold
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        const vec2 px = 1.0 / size;
+        const float reach = max(fx.p[2].x, 0.0) * 2.0, sigma = max(1.0 - fx.p[2].y, 0.02) * 0.5 + 0.03;
+        vec3 sum = own.rgb; float wsum = 1.0;
+        for (int j = -2; j <= 2; ++j) for (int i = -2; i <= 2; ++i) {
+            if (i == 0 && j == 0) continue;
+            const vec3 c = textureLod(inputs[0], clamp(uv + vec2(i, j) * px * max(reach * 0.5, 1.0), 0.0, 1.0), 0.0).rgb;
+            const float d = length(c - own.rgb), w = exp(-d * d / (2.0 * sigma * sigma));
+            sum += c * w; wsum += w;
+        }
+        oColor = vec4(sum / wsum, own.a);
     } else if (kind >= 5 && kind <= 7) {
         const vec2 px = 1.0 / size;
         const vec4 own = textureLod(inputs[0], uv, 0.0);

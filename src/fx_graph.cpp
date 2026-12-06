@@ -325,6 +325,20 @@ static const OpDef kOps[] = {
     {"Over", Kind::Pixel, 2, EvalOver, nullptr},
     {"Composite", Kind::Pixel, 3, EvalOver, nullptr},
     {"Dissolve", Kind::Pixel, 2, EvalDissolve, nullptr},
+    {"DifferenceExtract", Kind::Pixel, 3, EvalPass, nullptr},      // inputs 1 and 2, then the Combine Matte (not used)
+    {"CompExtract", Kind::Pixel, 2, EvalPass, nullptr},            // the input, then the Combine Matte (not used)
+    {"ColorPaste", Kind::Pixel, 2, EvalPass, nullptr},             // the background, then the matte the colour is pasted through
+    {"Noise", Kind::Pixel, 1, EvalPass, nullptr},
+    {"NewGrain", Kind::Pixel, 1, EvalPass, nullptr},
+    {"FlareRing", Kind::Pixel, 1, EvalPass, nullptr},
+    {"BitDepth", Kind::Pixel, 1, EvalPass, nullptr},               // a picture here has no bit depth of its own: passed through
+    {"Interlace", Kind::Pixel, 1, EvalPass, nullptr},              // one picture has no fields: passed through
+    {"Deinterlace", Kind::Pixel, 1, EvalPass, nullptr},
+    {"BandPassFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"DespeckleFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Degrain", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"VideoNoiseRem", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Push", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"MathComposite", Kind::Pixel, 2, EvalMathComposite, nullptr},
     {"Wipe", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
@@ -490,7 +504,7 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
 bool MatteIsAlpha(const Graph& g, int node) {
     for (int guard = 0; node >= 0 && node < int(g.nodes.size()) && guard < 64; ++guard) {
         const std::string& t = g.nodes[node].type;
-        if (t == "LumaExtract" || t == "ChromaExtract" || t == "ColorExtract" || t == "HueExtract" || t == "Cutout") return true;
+        if (t == "LumaExtract" || t == "ChromaExtract" || t == "ColorExtract" || t == "HueExtract" || t == "Cutout" || t == "DifferenceExtract" || t == "CompExtract") return true;
         if (g.nodes[node].inputs.empty()) return false;
         node = g.nodes[node].inputs[0];
     }
@@ -612,6 +626,23 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[1][0] = n.Get("XScale", 1.0f); g.v[1][1] = n.Get("YScale", 1.0f); g.v[1][2] = n.Get("LatZOff", 0.0f);
         return true;
     }
+    if (n.type == "BandPassFilter") { g.kind = 47; g.v[0][0] = n.Get("InnerRadius", 2.0f); g.v[0][1] = n.Get("OuterRadius", 3.0f); g.v[0][2] = n.Get("Bias", 1.0f); g.v[0][3] = n.Get("EffectScale", 1.0f); return true; }      // models: the picture times Bias plus the band between two blurs
+    if (n.type == "VideoNoiseRem") { g.kind = 48; g.v[0][0] = (std::max)(n.Get("Scale", 1.0f), 0.0f); g.v[0][1] = n.Get("EdgeThreshold", 0.8f); return true; }      // an edge keeping blur
+    if (n.type == "DespeckleFilter" || n.type == "Degrain") {         // image mode: a median over the radius (up to 5 x 5)
+        g.kind = 4; g.v[0][0] = 1.0f;
+        const float r = n.type == "Degrain" ? (n.Get("Green", 3.0f) - 1.0f) * 0.5f : n.Get("Radius", 2.0f);
+        g.v[0][1] = g.v[0][2] = (std::min)((std::max)(std::floor(r), 1.0f), 2.0f);
+        return true;
+    }
+    if (n.type == "Push") {              // the picture slides out of the frame towards the corner or side named by PushType, Amount of its size, leaving the border colour
+        g.kind = 0;
+        static const float dir[8][2] = {{-1, -1}, {1, -1}, {0, 1}, {1, 0}, {-1, 0}, {-1, 1}, {1, 1}, {0, -1}};
+        const int t = (std::min)((std::max)(int(n.Get("PushType", 0.0f) + 0.5f), 0), 7);
+        const float k = n.Get("Amount", 0.0f) * (n.Get("Reverse", 0.0f) != 0.0f ? -1.0f : 1.0f);
+        g.v[0][0] = dir[t][0] * k; g.v[0][1] = dir[t][1] * k;
+        g.v[1][0] = 1.0f; g.v[1][1] = 1.0f;
+        return true;
+    }
     if (n.type == "EdgeDetect") { g.kind = 4; g.v[0][0] = 0; g.v[0][3] = n.Get("Scaling", 1.0f); g.v[1][0] = n.Get("MinLevel", 0.0f); return true; }
     if (n.type == "MedianFilter" || n.type == "RankFilter" || n.type == "MinMaxFilter" || n.type == "MinMaxChanFilter") {      // a window up to 5 x 5 pixels
         g.kind = 4;
@@ -654,6 +685,37 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
     if (t == "Gamma") { if (!need(1)) return 0; out[0] = 2; v4(1, n.Get("gamma", 1.0f), 0, 0, 0); return count; }
     if (t == "Invert") { if (!need(1)) return 0; out[0] = 3; v4(1, n.Get("InvertRGB", 1.0f), 0, 0, 0); return count; }
     if (t == "Grayscale") { if (!need(1)) return 0; out[0] = 4; v4(1, n.Get("RWeight", 0.3f), n.Get("GWeight", 0.59f), n.Get("BWeight", 0.11f), 0); return count; }
+    if (t == "BitDepth" || t == "Interlace" || t == "Deinterlace") return 1;      // passed through (head only: kind 0 copies)
+    if (t == "DifferenceExtract" || t == "CompExtract") {      // the alpha from how the pictures differ, or from one colour component, through the graph
+        const bool diff = t == "DifferenceExtract";
+        const std::vector<float>* c = CurveOf(n, diff ? "DifferenceGraph" : "CompGraph");
+        if (!need(2 + (c ? 16 : 0))) return 0;
+        out[0] = diff ? 23.0f : 24.0f;
+        v4(1, n.Get(diff ? "DifferenceType" : "Component", diff ? 0.0f : 2.0f), n.Get("PreMultiplyRGB", 0.0f) != 0.0f ? 1.0f : 0.0f, c ? 1.0f : 0.0f, n.Get("Gain", 1.0f));
+        if (c) std::memcpy(out + 4 * 3, c->data(), 64 * sizeof(float));
+        return count;
+    }
+    if (t == "ColorPaste") { if (!need(1)) return 0; out[0] = 25; v4(1, n.Get("R", 1.0f), n.Get("G", 1.0f), n.Get("B", 1.0f), n.Get("Opacity", 1.0f)); return count; }
+    if (t == "Noise" || t == "NewGrain") {       // grain added (or multiplied) in blocks of a window size; the three colours have their own strength and size
+        if (!need(2)) return 0;
+        out[0] = 26;
+        if (t == "Noise") {
+            const float k = n.Get("NoiseScale", 0.0f), sz = n.Get("NoiseSize", 1.0f);
+            v4(1, n.Get("NoiseType", 0.0f), k * n.Get("NoiseRedScale", 1.0f), k * n.Get("NoiseGreenScale", 1.0f), k * n.Get("NoiseBlueScale", 1.0f));
+            v4(2, sz, sz, sz, 0);
+        } else {
+            v4(1, 0.0f, n.Get("RScale", 0.02f), n.Get("GScale", 0.05f), n.Get("BScale", 0.12f));
+            v4(2, n.Get("RWindowSize", 1.0f), n.Get("GWindowSize", 3.0f), n.Get("BWindowSize", 5.0f), 0);
+        }
+        return count;
+    }
+    if (t == "FlareRing") {
+        if (!need(2)) return 0;
+        out[0] = 27;
+        v4(1, n.Get("Brightness", 1.0f), n.Get("Radius", 0.5f), n.Get("Width", 0.1f), n.Get("CompMode", 0.0f));
+        v4(2, n.Get("CenterX", 0.5f), n.Get("CenterY", 0.5f), n.Get("Jitter", 0.1f), n.Get("Seed", 171.0f));
+        return count;
+    }
     if (t == "MathComposite") { if (!need(1)) return 0; out[0] = 22; v4(1, n.Get("MathOp", 3.0f), n.Get("MixLevel", 1.0f), 0, 0); return count; }
     if (t == "Dissolve") { if (!need(1)) return 0; out[0] = 14; v4(1, (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f), 0, 0, 0); return count; }
     if (t == "Wipe") {       // WipeTrans 0..1 (or percent) moves an edge across the picture at Angle degrees (Direction flips it); Softness in pixels of 1080

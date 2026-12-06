@@ -248,6 +248,51 @@ void main() {
             o.rgb = mix(A.rgb, m, prog.d[at + 1].y);
             used = 2;
         }
+        else if (kind == 23 || kind == 24) {     // DifferenceExtract / CompExtract: the alpha is a graph of the difference of two pictures, or of one colour component
+            const vec4 p1 = prog.d[at + 1];
+            const int mode = int(p1.x + 0.5);
+            float x;
+            if (kind == 23) {
+                const vec3 d = abs(A.rgb - B.rgb);
+                const vec3 ha = rgbToHsv(A.rgb), hb = rgbToHsv(B.rgb);
+                if (mode == 0) x = length(d) / 1.7320508;
+                else if (mode == 1) x = d.r; else if (mode == 2) x = d.g; else if (mode == 3) x = d.b;
+                else if (mode == 4) x = length(vec3(min(abs(ha.x - hb.x), 1.0 - abs(ha.x - hb.x)) * 2.0, abs(ha.y - hb.y), abs(ha.z - hb.z))) / 1.7320508;
+                else if (mode == 5) x = min(abs(ha.x - hb.x), 1.0 - abs(ha.x - hb.x)) * 2.0;
+                else if (mode == 6) x = abs(ha.y - hb.y); else x = abs(ha.z - hb.z);
+                x *= p1.w;
+            } else {
+                x = mode == 0 ? A.r : mode == 1 ? A.g : mode == 2 ? A.b : mode == 3 ? 1.0 - A.r : mode == 4 ? 1.0 - A.g : 1.0 - A.b;
+            }
+            const float al = clamp(p1.z > 0.5 ? curveAt(at + 3, x) : x, 0.0, 1.0);
+            o = vec4(p1.y > 0.5 ? A.rgb * al : A.rgb, al);
+            used = 3 + (p1.z > 0.5 ? 16 : 0);
+        }
+        else if (kind == 25) {     // ColorPaste: the colour pasted through the matte (brightness x coverage), scaled by opacity
+            const float m = clamp(dot(B.rgb, kLuma), 0.0, 1.0) * (B.a > 1.5 ? B.a - 2.0 : B.a) * prog.d[at + 1].w;
+            o.rgb = mix(A.rgb, prog.d[at + 1].xyz, clamp(m, 0.0, 1.0));
+            used = 2;
+        }
+        else if (kind == 26) {     // Noise / NewGrain: grain per colour in blocks (p1 = type, strengths; p2 = block sizes)
+            const vec4 p1 = prog.d[at + 1], p2 = prog.d[at + 2];
+            const vec2 pp = gl_FragCoord.xy;
+            vec3 g;
+            for (int c = 0; c < 3; ++c) {
+                const vec2 blk = floor(pp / max(p2[c], 1.0)) + float(c) * 13.7;
+                const float h1 = fract(sin(dot(blk, vec2(127.1, 311.7))) * 43758.5453), h2 = fract(sin(dot(blk, vec2(269.5, 183.3))) * 24634.6345);
+                g[c] = (h1 + h2 - 1.0) * 2.0 * p1[c + 1];
+            }
+            o.rgb = p1.x > 0.5 ? A.rgb * (1.0 + g) : A.rgb + g;
+            used = 3;
+        }
+        else if (kind == 27) {     // FlareRing: a ring of light about the centre, jittered by the seed (radius and width are fractions of the picture's height)
+            const vec4 p1 = prog.d[at + 1], p2 = prog.d[at + 2];
+            const vec2 q = (vec2(uv.x, 1.0 - uv.y) - p2.xy) * vec2(fx.p[0].x / fx.p[0].y, 1.0);
+            const float ang = atan(q.y, q.x), jit = (fract(sin(floor((ang + 3.14159) * 24.0) * 12.9898 + p2.w) * 43758.5453) - 0.5) * p2.z * 0.3;
+            const float ring = exp(-pow((length(q) - p1.y - jit) / max(p1.z * 0.5, 1e-3), 2.0)) * p1.x;
+            o.rgb = p1.w > 0.5 ? A.rgb + ring - A.rgb * ring : A.rgb + ring;
+            used = 3;
+        }
         if (matte >= 0) {      // Obey Matte: the matte picture's luminance * coverage, or its alpha when an extract made it; where the picture is empty (outside its image) nothing is masked
             const vec4 M = r[matte];
             const float cov = M.a > 1.5 ? M.a - 2.0 : M.a;

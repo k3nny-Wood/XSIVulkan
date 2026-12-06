@@ -726,6 +726,46 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     m0.output = m0.Add("MathComposite", {v0, m0.Add("Invert", {v0})}, {{"MathOp", 2.0f}, {"MixLevel", 0.0f}});
                     Check(abs(int(run(m0).c[0]) - int(p0.c[0])) <= 2, "GPU MathComposite at mix level 0 gives the background");
                 }
+                {   // the nodes read from the SPDL files: no-ops and flat pictures give the picture back, ColorPaste follows its matte
+                    fx::Graph pg0;
+                    pg0.output = pg0.Add("Viewport");
+                    const Px p0 = run(pg0);
+                    for (const char* type : {"BitDepth", "Interlace", "Deinterlace", "Noise", "FlareRing", "BandPassFilter", "DespeckleFilter", "Degrain", "VideoNoiseRem", "Push"}) {
+                        fx::Graph g1;
+                        std::map<std::string, float> params;
+                        if (std::string(type) == "FlareRing") params["Brightness"] = 0.0f;
+                        g1.output = g1.Add(type, {g1.Add("Viewport")}, params);
+                        const Px r = run(g1);
+                        Check(abs(int(r.c[0]) - int(p0.c[0])) <= 3 && abs(int(r.c[2]) - int(p0.c[2])) <= 3, "SPDL node gives a flat picture back");
+                    }
+                    {   // the alpha of an extract is a matte: through Obey Matte it keeps or inverts the picture
+                        fx::Graph de;
+                        const int v = de.Add("Viewport");
+                        const int ext = de.Add("DifferenceExtract", {v, v, -1});
+                        de.output = de.Add("Invert", {v, ext});
+                        Check(abs(int(run(de).c[0]) - int(p0.c[0])) <= 3, "GPU DifferenceExtract: the same picture twice has no difference (no matte)");
+                        fx::Graph dd;
+                        const int v2 = dd.Add("Viewport");
+                        const int ext2 = dd.Add("DifferenceExtract", {v2, dd.Add("Exposure", {v2}, {{"stops", 30.0f}}), -1});
+                        dd.output = dd.Add("Invert", {v2, ext2});
+                        Check(abs(int(run(dd).c[0]) - int(p0.c[0])) >= 20, "GPU DifferenceExtract: a very different picture is a full matte");
+                        fx::Graph ce;
+                        const int v3 = ce.Add("Viewport");
+                        const int ext3 = ce.Add("CompExtract", {ce.Add("Exposure", {v3}, {{"stops", 30.0f}}), -1}, {{"Component", 3.0f}});
+                        ce.output = ce.Add("Invert", {v3, ext3});
+                        Check(abs(int(run(ce).c[0]) - int(p0.c[0])) <= 3, "GPU CompExtract: cyan of white is nothing (no matte)");
+                        ce.nodes[ext3].inputs[0] = ce.Add("Exposure", {v3}, {{"stops", -30.0f}});
+                        Check(abs(int(run(ce).c[0]) - int(p0.c[0])) >= 20, "GPU CompExtract: cyan of black is a full matte");
+                    }
+                    fx::Graph cp;
+                    { const int v = cp.Add("Viewport"), white = cp.Add("Exposure", {v}, {{"stops", 30.0f}}), black = cp.Add("Exposure", {v}, {{"stops", -30.0f}});
+                      cp.output = cp.Add("ColorPaste", {v, black}, {{"R", 1.0f}, {"G", 0.0f}, {"B", 0.0f}, {"Opacity", 1.0f}});
+                      const Px held = run(cp);
+                      Check(abs(int(held.c[0]) - int(p0.c[0])) <= 3, "GPU ColorPaste: a black matte pastes nothing");
+                      cp.nodes[cp.output].inputs[1] = white;
+                      const Px pasted = run(cp);
+                      Check(pasted.c[0] > pasted.c[1] + 60, "GPU ColorPaste: a white matte pastes the colour"); }
+                }
                 fx::Graph wp;
                 { const int v = wp.Add("Viewport"); const int inv = wp.Add("Invert", {v}); wp.output = wp.Add("Wipe", {v, inv}, {{"WipeTrans", 1.0f}, {"Angle", 0.0f}, {"Softness", 0.0f}}); }
                 Check(abs(int(run(wp).c[0]) - int(ivv.c[0])) <= 2, "GPU Wipe: fully through shows the second input");
