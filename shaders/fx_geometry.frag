@@ -141,7 +141,7 @@ void main() {
             const float dark = clamp((0.4 - lum) * 2.5, 0.0, 1.0) * stroke * fx.p[2].y * 0.18, light = clamp((lum - 0.6) * 2.5, 0.0, 1.0) * (1.0 - stroke) * fx.p[2].z * 0.2;
             col = own.rgb * (1.0 - dark) + light;
         } else if (kind == 20) {                 // Dry Brush / Fresco / Watercolor: flat strokes, edges kept (Kuwahara)
-            const int r = int(clamp(fx.p[2].x, 1.0, 5.0));
+            const int r = int(clamp(abs(fx.p[2].w - 1.0) < 0.5 ? fx.p[2].x * 0.5 : fx.p[2].x, 1.0, 5.0));      // Fresco keeps small dabs
             vec3 meanBest = own.rgb;
             float varBest = 1e9;
             for (int q = 0; q < 4; ++q) {
@@ -157,7 +157,7 @@ void main() {
             }
             col = meanBest;
             const int kindFinish = int(fx.p[2].w + 0.5);
-            if (kindFinish == 1) col = floor(col * 6.0 + 0.5) / 6.0 * 0.92;                         // Fresco: coarser, darker
+            if (kindFinish == 1) { col = pow(max(col, 0.0), vec3(0.7)); col = mix(vec3(dot(col, lw)), col, 0.85); col = mix(col, vec3(1.0), 0.18) + (hash2(floor(pos * 0.5), 4.0) - 0.5) * 0.05 * fx.p[2].z; }      // Fresco: pale, bright, soft dabs (as the FX Viewer)
             else if (kindFinish == 2) col = mix(col, vec3(dot(col, lw)), -0.15) + (hash2(floor(pos * 0.5), 4.0) - 0.5) * 0.04 * fx.p[2].z - 0.04 * fx.p[2].y * (1.0 - dot(col, lw));   // Watercolor: soft, saturated, paper grain
             else col = floor(col * 12.0 + 0.5) / 12.0;                                              // Dry Brush
         } else if (kind == 21) {                 // Graphic Pen: diagonal ink lines on paper
