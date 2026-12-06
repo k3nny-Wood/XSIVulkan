@@ -544,7 +544,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         if (type == "plasticwrap") { g.kind = 37; g.v[0][0] = P("Highlight Strength", 15.0f); g.v[0][1] = P("Detail", 9.0f); g.v[0][2] = P("Smoothness", 7.0f); return true; }
         if (type == "reticulation") { g.kind = 38; g.v[0][0] = P("Density", 12.0f); g.v[0][1] = P("Black Level", 40.0f); g.v[0][2] = P("White Level", 5.0f); return true; }
         if (type == "sponge") { g.kind = 39; g.v[0][0] = P("Brush Size", 2.0f); g.v[0][1] = P("Definition", 12.0f); return true; }
-        if (type == "sprayedstrokes") { g.kind = 40; g.v[0][0] = P("Stroke Length", 12.0f); g.v[0][1] = P("Spray Radius", 7.0f); return true; }
+        if (type == "sprayedstrokes") { g.kind = 40; g.v[0][0] = P("Stroke Length", 12.0f); g.v[0][1] = P("Spray Radius", 7.0f); g.v[0][2] = P("Stroke Direction", 1.0f); return true; }      // direction: 0 right diagonal, 1 horizontal, 2 left diagonal, 3 vertical (Photoshop's order, a guess)
         if (type == "stainedglass") { g.kind = 41; g.v[0][0] = (std::max)(P("Cell Size", 10.0f) * 2.0f, 6.0f); g.v[0][1] = P("Border Thickness", 4.0f); g.v[0][2] = P("Light Intensity", 3.0f); return true; }
         if (type == "tornedges") { g.kind = 42; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Smoothness", 11.0f); g.v[0][2] = P("Contrast", 17.0f); return true; }
         if (type == "waterpaper") { g.kind = 43; g.v[0][0] = P("Fiber Length", 15.0f); g.v[0][1] = P("Brightness", 60.0f); g.v[0][2] = P("Contrast", 80.0f); return true; }

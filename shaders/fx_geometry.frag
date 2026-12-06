@@ -119,14 +119,23 @@ void main() {
         vec3 col = own.rgb;
         if (kind == 24) {                 // Accented Edges: edges drawn light over the picture
             col = own.rgb + sobelAt(uv, px * max(fx.p[2].x, 1.0)) * fx.p[2].y * 0.05;
-        } else if (kind == 25 || kind == 40) {   // Angled / Sprayed Strokes: the picture smeared along a direction that follows the tone
-            const float ang = kind == 25 ? (lum > 0.5 ? 0.785 : -0.785) : 0.785;
+        } else if (kind == 40) {                  // Sprayed Strokes: each line of pixels along the direction is shifted by its own random amount, so long ragged streaks appear
+            const int dirIndex = int(fx.p[2].z + 0.5) & 3;
+            const float ang = dirIndex == 0 ? 0.785 : dirIndex == 1 ? 0.0 : dirIndex == 2 ? -0.785 : 1.5708;
+            const vec2 dir = vec2(cos(ang), -sin(ang)), nrm = vec2(-dir.y, dir.x);
+            const float across = dot(pos, nrm), along = dot(pos, dir);
+            const float reach = (fx.p[2].x + fx.p[2].y) * 2.0;
+            const float off = (hash2(vec2(floor(across / 1.5), floor(along / (reach * 1.2 + 4.0))), 14.0) - 0.5) * 2.0 * reach;
+            const float side = (hash2(floor(pos), 19.0) - 0.5) * fx.p[2].y * 0.3;
+            col = textureLod(inputs[0], clamp(uv + (dir * off + nrm * side) * px, 0.0, 1.0), 0.0).rgb;
+        } else if (kind == 25) {   // Angled / Sprayed Strokes: the picture smeared along a direction that follows the tone
+            const float ang = lum > 0.5 ? 0.785 : -0.785;
             const vec2 dir = vec2(cos(ang), -sin(ang));
             const float len = fx.p[2].x * 0.5;
             vec3 sum = vec3(0.0);
             for (int i = 0; i < 8; ++i) {
                 const float t = (float(i) / 7.0 - 0.5) * len;
-                const float jitter = kind == 40 ? (hash2(floor(pos) + float(i), 14.0) - 0.5) * fx.p[2].y : 0.0;
+                const float jitter = 0.0;
                 sum += textureLod(inputs[0], clamp(uv + (dir * t + vec2(-dir.y, dir.x) * jitter) * px, 0.0, 1.0), 0.0).rgb;
             }
             col = sum / 8.0;
