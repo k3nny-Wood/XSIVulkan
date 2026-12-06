@@ -93,7 +93,7 @@ void main() {
             if (d < d1) { d2 = d1; c2 = c1; d1 = d; c1 = pt; } else if (d < d2) { d2 = d; c2 = pt; }
         }
         const float edge = (d2 - d1) * 0.5 * (1.0 + 0.0);       // approx distance to the border between the two cells
-        const vec4 src = textureLod(inputs[0], clamp(vec2(c1.x, size.y - c1.y) / size, 0.0, 1.0), 0.0);
+        const vec4 src = textureLod(inputs[0], clamp(c1 / size, 0.0, 1.0), 0.0);
         const vec4 own = textureLod(inputs[0], uv, 0.0);
         const float bevel = clamp(edge / max(cell * 0.35, 1.0), 0.0, 1.0);
         const vec2 lightDir = normalize(vec2(-1.0, 1.0));
