@@ -533,7 +533,8 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         if (type == "glowingedges") { g.kind = 30; g.v[0][0] = P("Edge Width", 2.0f); g.v[0][1] = P("Edge Brightness", 6.0f); return true; }
         if (type == "inkoutlines") { g.kind = 31; g.v[0][0] = P("Stroke Length", 4.0f); g.v[0][1] = P("Dark Intensity", 20.0f); g.v[0][2] = P("Light Intensity", 10.0f); return true; }
         if (type == "notepaper") { g.kind = 32; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Graininess", 10.0f); g.v[0][2] = P("Relief", 11.0f); return true; }
-        if (type == "paintdaubs" || type == "paletteknife" || type == "roughpastels" || type == "underpainting") {
+        if (type == "paletteknife") { g.kind = 45; g.v[0][0] = (std::max)(P("Stroke Size", 25.0f), 4.0f); g.v[0][1] = P("Stroke Detail", 3.0f); g.v[0][2] = P("Softness", 5.0f); return true; }
+        if (type == "paintdaubs" || type == "roughpastels" || type == "underpainting") {
             g.kind = 20; g.v[0][3] = type == "paintdaubs" ? 3.0f : type == "paletteknife" ? 4.0f : type == "roughpastels" ? 5.0f : 6.0f;
             g.v[0][0] = type == "paletteknife" ? 4.0f : type == "roughpastels" ? 3.0f : (std::min)(P("Brush Size", 6.0f) * 0.5f, 5.0f); g.v[0][1] = 5.0f; g.v[0][2] = 1.0f;
             return true;
