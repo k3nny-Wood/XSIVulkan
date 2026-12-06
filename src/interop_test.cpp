@@ -708,6 +708,24 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 inv1.output = inv1.Add("Invert", {inv1.Add("Viewport")});
                 const Px dsv = run(ds), ivv = run(inv1);
                 Check(abs(int(dsv.c[0]) - int(ivv.c[0])) <= 2 && abs(int(dsv.c[1]) - int(ivv.c[1])) <= 2, "GPU Dissolve: full level shows the second input");
+                {   // MathComposite: A = the picture, B = its inverse (1 - A), so every operation has a known answer
+                    fx::Graph pg0;
+                    pg0.output = pg0.Add("Viewport");
+                    const Px p0 = run(pg0);
+                    const float a = float(p0.c[0]) / 255.0f, b = 1.0f - a;
+                    const float want[8] = {a + b, a - b, a * b, a + b - a * b, a + b - 2 * a * b, (std::min)(a, b), (std::max)(a, b), std::fabs(a - b)};
+                    for (int op = 0; op < 8; ++op) {
+                        fx::Graph mc;
+                        const int v = mc.Add("Viewport");
+                        mc.output = mc.Add("MathComposite", {v, mc.Add("Invert", {v})}, {{"MathOp", float(op)}, {"MixLevel", 1.0f}});
+                        const float got = float(run(mc).c[0]) / 255.0f;
+                        Check(std::fabs((std::min)((std::max)(want[op], 0.0f), 1.0f) - got) < 0.03f, "GPU MathComposite computes its operation");
+                    }
+                    fx::Graph m0;
+                    const int v0 = m0.Add("Viewport");
+                    m0.output = m0.Add("MathComposite", {v0, m0.Add("Invert", {v0})}, {{"MathOp", 2.0f}, {"MixLevel", 0.0f}});
+                    Check(abs(int(run(m0).c[0]) - int(p0.c[0])) <= 2, "GPU MathComposite at mix level 0 gives the background");
+                }
                 fx::Graph wp;
                 { const int v = wp.Add("Viewport"); const int inv = wp.Add("Invert", {v}); wp.output = wp.Add("Wipe", {v, inv}, {{"WipeTrans", 1.0f}, {"Angle", 0.0f}, {"Softness", 0.0f}}); }
                 Check(abs(int(run(wp).c[0]) - int(ivv.c[0])) <= 2, "GPU Wipe: fully through shows the second input");

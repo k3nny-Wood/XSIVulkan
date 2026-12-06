@@ -82,6 +82,26 @@ static void EvalDissolve(const float* const* in, const Node& n, float* out) {
     const float k = (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f);
     for (int c = 0; c < 4; ++c) out[c] = in[0][c] + (in[1][c] - in[0][c]) * k;
 }
+// MathComposite (MathComposite_IllFx.spdl): A = background, B = foreground; MathOp 0 Add, 1 Sub, 2 Multiply, 3 Screen, 4 Xor (A+B-2AB), 5 Min, 6 Max,
+// 7 Difference; MixLevel mixes the result with the background. The alpha of the background stays.
+static float MathOp(int op, float a, float b) {
+    switch (op) {
+        case 0: return a + b;
+        case 1: return a - b;
+        case 2: return a * b;
+        case 3: return a + b - a * b;
+        case 4: return a + b - 2.0f * a * b;
+        case 5: return (std::min)(a, b);
+        case 6: return (std::max)(a, b);
+        default: return std::fabs(a - b);
+    }
+}
+static void EvalMathComposite(const float* const* in, const Node& n, float* out) {
+    const int op = int(n.Get("MathOp", 3.0f) + 0.5f);
+    const float mix = n.Get("MixLevel", 1.0f);
+    for (int c = 0; c < 3; ++c) out[c] = in[0][c] + (MathOp(op, in[0][c], in[1][c]) - in[0][c]) * mix;
+    out[3] = in[0][3];
+}
 // SwapComponent: each output channel is the source channel named by its setting (1 red, 2 green, 4 blue, 8 alpha; the defaults keep the picture).
 static int ChannelOf(float flag) { const int f = int(flag + 0.5f); return f >= 8 ? 3 : f >= 4 ? 2 : f >= 2 ? 1 : 0; }
 static void EvalSwap(const float* const* in, const Node& n, float* out) {
@@ -305,6 +325,7 @@ static const OpDef kOps[] = {
     {"Over", Kind::Pixel, 2, EvalOver, nullptr},
     {"Composite", Kind::Pixel, 3, EvalOver, nullptr},
     {"Dissolve", Kind::Pixel, 2, EvalDissolve, nullptr},
+    {"MathComposite", Kind::Pixel, 2, EvalMathComposite, nullptr},
     {"Wipe", Kind::Pixel, 2, EvalDissolve, nullptr},
     {"Tint", Kind::Pixel, 1, EvalTint, TintSupported},
     {"FadeColor", Kind::Pixel, 1, EvalFadeColor, nullptr},
@@ -633,6 +654,7 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
     if (t == "Gamma") { if (!need(1)) return 0; out[0] = 2; v4(1, n.Get("gamma", 1.0f), 0, 0, 0); return count; }
     if (t == "Invert") { if (!need(1)) return 0; out[0] = 3; v4(1, n.Get("InvertRGB", 1.0f), 0, 0, 0); return count; }
     if (t == "Grayscale") { if (!need(1)) return 0; out[0] = 4; v4(1, n.Get("RWeight", 0.3f), n.Get("GWeight", 0.59f), n.Get("BWeight", 0.11f), 0); return count; }
+    if (t == "MathComposite") { if (!need(1)) return 0; out[0] = 22; v4(1, n.Get("MathOp", 3.0f), n.Get("MixLevel", 1.0f), 0, 0); return count; }
     if (t == "Dissolve") { if (!need(1)) return 0; out[0] = 14; v4(1, (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f), 0, 0, 0); return count; }
     if (t == "Wipe") {       // WipeTrans 0..1 (or percent) moves an edge across the picture at Angle degrees (Direction flips it); Softness in pixels of 1080
         if (!need(1)) return 0;

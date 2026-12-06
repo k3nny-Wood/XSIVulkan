@@ -234,6 +234,20 @@ void main() {
             o.rgb = prog.d[at + 1].x > 0.5 ? (al > 1e-4 ? A.rgb / al : A.rgb) : A.rgb * al;
             used = 2;
         }
+        else if (kind == 22) {     // MathComposite: A background, B foreground; op 0 add, 1 sub, 2 multiply, 3 screen, 4 xor, 5 min, 6 max, 7 difference
+            const int op = int(prog.d[at + 1].x + 0.5);
+            vec3 m;
+            if (op == 0) m = A.rgb + B.rgb;
+            else if (op == 1) m = A.rgb - B.rgb;
+            else if (op == 2) m = A.rgb * B.rgb;
+            else if (op == 3) m = A.rgb + B.rgb - A.rgb * B.rgb;
+            else if (op == 4) m = A.rgb + B.rgb - 2.0 * A.rgb * B.rgb;
+            else if (op == 5) m = min(A.rgb, B.rgb);
+            else if (op == 6) m = max(A.rgb, B.rgb);
+            else m = abs(A.rgb - B.rgb);
+            o.rgb = mix(A.rgb, m, prog.d[at + 1].y);
+            used = 2;
+        }
         if (matte >= 0) {      // Obey Matte: the matte picture's luminance * coverage, or its alpha when an extract made it; where the picture is empty (outside its image) nothing is masked
             const vec4 M = r[matte];
             const float cov = M.a > 1.5 ? M.a - 2.0 : M.a;
