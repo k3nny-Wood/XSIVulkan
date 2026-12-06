@@ -102,6 +102,56 @@ void main() {
         const float grout = 1.0 - smoothstep(fx.p[2].y * 0.5 - 0.5, fx.p[2].y * 0.5 + 0.5, edge);
         col = mix(col, src.rgb * (0.35 + 0.065 * fx.p[2].z), grout);
         oColor = vec4(mix(own.rgb, col, fx.p[2].w), own.a);
+    } else if (kind >= 9 && kind <= 14) {
+        // more painterly effects: p2 = (a, b, c, d), p3.w = opacity
+        const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        const vec3 lw = vec3(0.3, 0.59, 0.11);
+        vec3 col = own.rgb;
+        if (kind == 9) {            // Emboss: grey relief of the brightness slope, a = relief, b = light angle
+            const vec2 dir = vec2(cos(fx.p[2].y), -sin(fx.p[2].y)) * px;
+            const float h1 = dot(textureLod(inputs[0], uv + dir, 0.0).rgb, lw), h0 = dot(textureLod(inputs[0], uv - dir, 0.0).rgb, lw);
+            col = vec3(clamp(0.5 + (h1 - h0) * fx.p[2].x * 0.9, 0.0, 1.0));
+        } else if (kind == 10) {    // Poster Edges: a = edge thickness, b = edge intensity, c = posterization
+            const float levels = max(fx.p[2].z, 2.0) + 1.0;
+            col = floor(own.rgb * levels + 0.5) / levels;
+            const vec2 e = px * max(fx.p[2].x, 1.0);
+            float l[9];
+            for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) l[(j + 1) * 3 + i + 1] = dot(textureLod(inputs[0], uv + vec2(i, j) * e, 0.0).rgb, lw);
+            const float gx = (l[2] + 2.0 * l[5] + l[8]) - (l[0] + 2.0 * l[3] + l[6]), gy = (l[6] + 2.0 * l[7] + l[8]) - (l[0] + 2.0 * l[1] + l[2]);
+            col *= 1.0 - clamp(length(vec2(gx, gy)) * 2.0 * fx.p[2].y, 0.0, 1.0);
+        } else if (kind == 11) {    // Ripple: a = size, b = magnitude
+            const float period = max(fx.p[2].x, 1.0) * 4.0, amp = fx.p[2].y * 0.8;
+            const vec2 move = vec2(sin(pos.y / period * 6.2832 + sin(pos.x / period * 1.7) * 2.0), sin(pos.x / period * 6.2832 + sin(pos.y / period * 1.3) * 2.0)) * amp;
+            col = textureLod(inputs[0], clamp(uv + move * px, 0.0, 1.0), 0.0).rgb;
+        } else if (kind == 12) {    // Film Grain: a = grain, b = highlight area, c = highlight intensity
+            const float lum = dot(col, lw);
+            const float n = hash2(floor(pos), 5.0) + hash2(floor(pos), 11.0) - 1.0;
+            col += n * fx.p[2].x * 0.03 * (1.0 - 0.5 * lum);
+            col += max(lum - (1.0 - fx.p[2].y * 0.04), 0.0) * fx.p[2].z * 0.2;
+        } else if (kind == 13) {    // Halftone Screen: a = size, b = contrast, c = 0 circle, 1 dot, 2 line
+            float lum = dot(col, lw);
+            lum = clamp((lum - 0.5) * (1.0 + fx.p[2].y * 0.2) + 0.5, 0.0, 1.0);
+            const float ca = 0.7071, sa = 0.7071;
+            const vec2 r = vec2(pos.x * ca - pos.y * sa, pos.x * sa + pos.y * ca) / fx.p[2].x;
+            const vec2 f = fract(r) - 0.5;
+            float ink;
+            if (fx.p[2].z > 1.5) ink = 1.0 - smoothstep(0.0, 0.5, abs(f.y) / max(1.0 - lum, 1e-3) * 0.5 + 0.0) ;
+            else ink = 1.0 - smoothstep(0.0, 1.0, (length(f) - 0.7071 * sqrt(1.0 - lum)) * fx.p[2].x * 0.7 + 0.5);
+            col = vec3(1.0 - clamp(ink, 0.0, 1.0));
+        } else {                    // Neon Glow: a = glow size, b = brightness
+            const float rad = fx.p[2].x;
+            float e = 0.0;
+            for (int k = 0; k < 12; ++k) {
+                const float a = 6.2832 * float(k) / 12.0;
+                const vec2 q = uv + vec2(cos(a), sin(a)) * rad * px * (0.5 + 0.5 * float(k % 2));
+                const float c0 = dot(textureLod(inputs[0], q, 0.0).rgb, lw);
+                e += abs(c0 - dot(own.rgb, lw));
+            }
+            e /= 12.0;
+            col = mix(own.rgb * 0.35, vec3(0.25, 0.8, 1.0) * (0.5 + own.rgb), clamp(e * fx.p[2].y * 0.5, 0.0, 1.0));
+        }
+        oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
     } else if (kind >= 5 && kind <= 7) {
         const vec2 px = 1.0 / size;
         const vec4 own = textureLod(inputs[0], uv, 0.0);

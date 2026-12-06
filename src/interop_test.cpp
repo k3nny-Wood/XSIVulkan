@@ -794,6 +794,17 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                     const Px m1 = run(mo);
                     Check(m1.c[0] <= 255 && m1.c[3] == p0.c[3], "GPU Mosaic runs and keeps alpha");
                 }
+                {   // painterly set: opacity 0 gives the picture back, 100 runs and keeps alpha
+                    const Px p0 = run(plain3);
+                    for (const char* type : {"Emboss", "PosterEdges", "Ripple", "FilmGrain", "HalftoneScreen", "NeonGlow"}) {
+                        fx::Graph pg;
+                        pg.output = pg.Add(type, {pg.Add("Viewport")}, {{"Opacity", 0.0f}});
+                        const Px a0 = run(pg);
+                        Check(abs(int(a0.c[0]) - int(p0.c[0])) <= 2 && abs(int(a0.c[2]) - int(p0.c[2])) <= 2, "painterly effect at opacity 0 leaves the picture alone");
+                        pg.nodes[pg.output].params["Opacity"] = 100.0f;
+                        Check(run(pg).c[3] == p0.c[3], "painterly effect keeps alpha");
+                    }
+                }
                 {   // window filters and the pass filters on a flat colour
                     fx::Graph eg;
                     eg.output = eg.Add("EdgeDetect", {eg.Add("Viewport")});

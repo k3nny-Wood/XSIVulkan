@@ -345,6 +345,16 @@ static const OpDef kOps[] = {
     {"Pinch", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Spherize", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Resize", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Emboss", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"PosterEdges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Poster Edges", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Ripple", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"FilmGrain", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Film Grain", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"HalftoneScreen", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Halftone Screen", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"NeonGlow", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Neon Glow", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Mosaic", Kind::Neighbourhood, 1, nullptr, nullptr},         // painterly plugin effects (painterlyfx.dll): stone tiles with grout
     {"BumpShade", Kind::Neighbourhood, 2, nullptr, nullptr},      // the second picture is the bump matte (an unconnected one is black: flat)
     {"BumpDistort", Kind::Neighbourhood, 2, nullptr, nullptr},
@@ -445,6 +455,23 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[1][0] = n.type == "Swirl" ? 0.0f : n.type == "Pinch" ? 1.0f : n.type == "Spherize" ? 2.0f : 3.0f;
         g.v[1][1] = n.Get("Axis", 0.0f);
         return true;
+    }
+    {   // more painterly effects (own models): the shared Opacity (percent) is v[1][3]. The type may be spelled with or without spaces, a setting with or without too.
+        std::string type;
+        for (char c : n.type) if (c != ' ') type += c;
+        auto P = [&](const char* spaced, float def) {
+            std::string plain;
+            for (const char* c = spaced; *c; ++c) if (*c != ' ') plain += *c;
+            return n.params.count(plain) ? n.Get(plain.c_str(), def) : n.Get(spaced, def);
+        };
+        const float opacity = (std::min)((std::max)(P("Opacity", 100.0f), 0.0f), 100.0f) / 100.0f;
+        g.v[1][3] = opacity;
+        if (type == "Emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); g.v[0][1] = 135.0f * kRad; return true; }
+        if (type == "PosterEdges") { g.kind = 10; g.v[0][0] = P("Edge Thickness", 2.0f); g.v[0][1] = P("Edge Intensity", 1.0f); g.v[0][2] = P("Posterization", 2.0f); return true; }
+        if (type == "Ripple") { g.kind = 11; g.v[0][0] = P("Ripple Size", 5.0f); g.v[0][1] = P("Ripple Magnitude", 5.0f); return true; }
+        if (type == "FilmGrain") { g.kind = 12; g.v[0][0] = P("Grain", 4.0f); g.v[0][1] = P("Highlight Area", 0.0f); g.v[0][2] = P("Highlight Intensity", P("Intensity", 10.0f)); return true; }
+        if (type == "HalftoneScreen") { g.kind = 13; g.v[0][0] = (std::max)(P("Size", 12.0f), 2.0f); g.v[0][1] = P("Contrast", 5.0f); g.v[0][2] = P("Screen Type", 0.0f); return true; }
+        if (type == "NeonGlow") { g.kind = 14; g.v[0][0] = (std::max)(std::fabs(P("Glow Size", 5.0f)), 1.0f); g.v[0][1] = P("Glow Brightness", 15.0f); return true; }
     }
     if (n.type == "Mosaic") {            // irregular tiles of about TileSize pixels, GroutWidth wide gaps (darker, lighter with LightenGrout), a bevel lit from the top left; Opacity is a percent
         g.kind = 8;
