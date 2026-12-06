@@ -110,11 +110,16 @@ void main() {
         else if (kind == 2) { o.rgb = pow(max(A.rgb, vec3(0.0)), vec3(1.0 / max(prog.d[at + 1].x, 1e-4))); used = 2; }
         else if (kind == 3) { if (prog.d[at + 1].x != 0.0) o.rgb = vec3(1.0) - A.rgb; used = 2; }
         else if (kind == 4) { o.rgb = vec3(dot(A.rgb, prog.d[at + 1].xyz)); used = 2; }
-        else if (kind == 5) {
+        else if (kind == 5) {      // Over / Composite: p1 = (opacity, FGType, matte register + 1); FGType 0 not pre-multiplied, 1 pre-multiplied, 2 on the backing colour (p2), 3 on black
             const vec4 p1 = prog.d[at + 1];
-            float a2 = p1.x * (p1.y != 0.0 ? (B.a > 1.5 ? B.a - 2.0 : B.a) : 1.0);
-            if (p1.z > 0.5) { const vec4 M = r[int(p1.z + 0.5) - 1]; a2 *= clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a); }     // the Matte port: its luminance
-            o.rgb = (p1.y != 0.0 ? B.rgb : prog.d[at + 2].xyz) * a2 + A.rgb * (1.0 - a2);
+            const int fgType = int(p1.y + 0.5);
+            const float cov = B.a > 1.5 ? B.a - 2.0 : B.a;
+            float mk = p1.x;
+            if (p1.z > 0.5) { const vec4 M = r[int(p1.z + 0.5) - 1]; mk *= clamp(dot(M.rgb, kLuma), 0.0, 1.0) * (M.a > 1.5 ? M.a - 2.0 : M.a); }     // the Matte port: its luminance
+            vec3 fg = B.rgb;
+            float a2 = mk * cov;
+            if (fgType >= 2) { fg = B.rgb * cov + (fgType == 2 ? prog.d[at + 2].xyz : vec3(0.0)) * (1.0 - cov); a2 = mk; }
+            o.rgb = (fgType == 1 ? fg * mk : fg * a2) + A.rgb * (1.0 - a2);
             used = 3;
         }
         else if (kind == 6) { const vec4 p1 = prog.d[at + 1]; o.rgb = A.rgb + (dot(A.rgb, kLuma) * p1.xyz - A.rgb) * p1.w; used = 2; }

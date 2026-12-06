@@ -941,10 +941,12 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                 fx::Graph ov;
                 {
                     const int v = ov.Add("Viewport");
-                    ov.output = ov.Add("Over", {v, v}, {{"FGType", 0.0f}, {"R", 0.0f}, {"G", 0.0f}, {"B", 1.0f}, {"Opacity", 1.0f}});
+                    ov.output = ov.Add("Over", {v, ov.Add("Invert", {v})}, {{"FGType", 0.0f}, {"Opacity", 1.0f}});
                 }
-                const Px blue = run(ov);
-                Check(blue.c[2] > 40 && blue.c[0] <= 3 && blue.c[1] <= 3, "GPU Over: a constant colour over the picture");
+                fx::Graph ovInv;
+                ovInv.output = ovInv.Add("Invert", {ovInv.Add("Viewport")});
+                const Px blue = run(ov), invOnly = run(ovInv);
+                Check(abs(int(blue.c[0]) - int(invOnly.c[0])) <= 3 && abs(int(blue.c[2]) - int(invOnly.c[2])) <= 3, "GPU Over with FGType 0 shows the foreground picture");
                 fx::Graph ch;      // two fused nodes and a second input: tint of the viewport over an inverted viewport
                 {
                     const int v = ch.Add("Viewport");

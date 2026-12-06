@@ -367,12 +367,13 @@ int main() {
             Check(plan.skipped.size() == 1 && plan.skipped[0] == "Tint" && plan.operations.empty(), "Tint in another mode is passed over and reported");
         }
         {
-            fx::Graph g; const int v = g.Add("Viewport"); const int w2 = g.Add("Viewport"); g.output = g.Add("Over", {v, w2}, {{"FGType", 0.0f}, {"R", 1.0f}, {"G", 0.0f}, {"B", 0.0f}, {"Opacity", 0.5f}});
+            fx::Graph g; const int v = g.Add("Viewport"); const int w2 = g.Add("Viewport"); g.output = g.Add("Over", {v, w2}, {{"FGType", 2.0f}, {"R", 1.0f}, {"G", 0.0f}, {"B", 0.0f}, {"Opacity", 0.5f}});
             fx::Plan plan = fx::Compile(g);
-            const float* in[2] = {px, px};
+            const float clear[4] = {0, 0, 0, 0};
+            const float* in[2] = {px, clear};
             float* outs[1] = {o};
             fx::EvalPixel(g, plan.operations[0], in, outs);
-            Check(std::fabs(o[0] - 0.9f) < 1e-5f && std::fabs(o[1] - 0.2f) < 1e-5f, "Over with a constant colour as the foreground");
+            Check(std::fabs(o[0] - 0.9f) < 1e-5f && std::fabs(o[1] - 0.2f) < 1e-5f, "Over on the backing colour where the foreground is empty");
         }
     }
     {   // a new operator that is not connected yet does not take over as the output

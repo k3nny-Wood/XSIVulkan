@@ -1634,7 +1634,7 @@ struct FxState : fx::Backend {
                 v.p[0][0] = float(w); v.p[0][1] = float(h); v.p[0][2] = float(w) / float(h);
                 v.p[1][0] = float(geo.kind);
                 for (int r = 0; r < 2; ++r) for (int c = 0; c < 4; ++c) v.p[2 + r][c] = geo.v[r][c];
-                for (int c = 0; c < 3; ++c) v.p[4][c] = geo.fill[c];
+                for (int c = 0; c < 3; ++c) { v.p[4][c] = geo.fill[c]; v.p[5][c] = geo.v[2][c]; }
                 VkDescriptorSet set = images[in[0]].set;
                 if (geo.kind >= 5 && in.size() >= 2) {         // bump and turbulence operators read a second picture
                     set = NextRunSet(in[0]);

@@ -50,10 +50,16 @@ static void EvalGrayscale(const float* const* in, const Node& n, float* out) {
 static float Cover(float a) { return a > 1.5f ? a - 2.0f : a; }
 static void EvalOver(const float* const* in, const Node& n, float* out) {
     const float k = n.Get("Opacity", 1.0f);
-    const bool image = n.Get("FGType", 1.0f) != 0.0f;
-    const float fg[3] = {image ? in[1][0] : n.Get("R", 0.0f), image ? in[1][1] : n.Get("G", 0.0f), image ? in[1][2] : n.Get("B", 0.0f)};
-    const float a = k * (image ? Cover(in[1][3]) : 1.0f);
-    for (int c = 0; c < 3; ++c) out[c] = fg[c] * a + in[0][c] * (1.0f - a);
+    const int type = int(n.Get("FGType", 1.0f) + 0.5f);      // 0 not pre-multiplied, 1 pre-multiplied, 2 on the backing colour R G B, 3 on black (auto)
+    const float cov = Cover(in[1][3]);
+    float fg[3] = {in[1][0], in[1][1], in[1][2]};
+    float a = k * cov;
+    if (type >= 2) {
+        const float back[3] = {type == 2 ? n.Get("R", 0.0f) : 0.0f, type == 2 ? n.Get("G", 0.0f) : 0.0f, type == 2 ? n.Get("B", 0.0f) : 0.0f};
+        for (int c = 0; c < 3; ++c) fg[c] = in[1][c] * cov + back[c] * (1.0f - cov);
+        a = k;
+    }
+    for (int c = 0; c < 3; ++c) out[c] = (type == 1 ? fg[c] * k : fg[c] * a) + in[0][c] * (1.0f - a);
     out[3] = in[0][3];
 }
 
@@ -70,7 +76,7 @@ static void EvalTint(const float* const* in, const Node& n, float* out) {
 }
 // FadeColor: the picture towards the colour (R, G, B) by FadeLevel (FadeUpDown is not read: a model).
 static void EvalFadeColor(const float* const* in, const Node& n, float* out) {
-    const float col[3] = {n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f)}, k = n.Get("FadeLevel", 0.0f);
+    const float col[3] = {n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f)}, k = n.Get("FadeUpDown", 0.0f) != 0.0f ? 1.0f - n.Get("FadeLevel", 0.0f) : n.Get("FadeLevel", 0.0f);
     for (int c = 0; c < 3; ++c) out[c] = in[0][c] + (col[c] - in[0][c]) * k;
     out[3] = in[0][3];
 }
@@ -79,7 +85,8 @@ static void EvalFlarePass(const float* const* in, const Node&, float* out) { for
 // Dissolve: input 1 into input 2 by DissolveLevel (0..1, or percent when above 1). Wipe: drawn on the GPU only (needs the pixel's place).
 static float Level(float v) { return v > 1.0f ? v / 100.0f : v; }
 static void EvalDissolve(const float* const* in, const Node& n, float* out) {
-    const float k = (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f);
+    float k = (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f);
+    if (n.Get("DissolveInOut", 0.0f) != 0.0f) k = 1.0f - k;      // 0 in, 1 out (the level runs the other way: a model)
     for (int c = 0; c < 4; ++c) out[c] = in[0][c] + (in[1][c] - in[0][c]) * k;
 }
 // MathComposite (MathComposite_IllFx.spdl): A = background, B = foreground; MathOp 0 Add, 1 Sub, 2 Multiply, 3 Screen, 4 Xor (A+B-2AB), 5 Min, 6 Max,
@@ -476,7 +483,19 @@ bool GpuFilter(const Node& n, FilterPlan& p) {
     if (t == "GaussianBlur") { p.pass[0] = Line(0, 1, 0, n.Get("Width", 2.0f)); p.pass[1] = Line(0, 0, 1, n.Get("Height", 2.0f)); p.passes = 2; return true; }
     if (t == "BoxBlur") { p.pass[0] = Line(1, 1, 0, n.Get("Width", 3.0f)); p.pass[1] = Line(1, 0, 1, n.Get("Height", 3.0f)); p.passes = 2; return true; }
     if (t == "QuarticBlur") { p.pass[0] = Line(2, 1, 0, n.Get("Width", 3.0f)); p.pass[1] = Line(2, 0, 1, n.Get("Height", 3.0f)); p.passes = 2; return true; }
-    if (t == "FastBlur") { const float s = n.Get("Size", 3.0f); p.pass[0] = Line(0, 1, 0, s); p.pass[1] = Line(0, 0, 1, s); p.passes = 2; return true; }
+    if (t == "FastBlur") {      // BlurType: 0 horizontal, 1 vertical, 2 and 3 the diagonals, 4 + (both lines), 5 X (both diagonals), 6 all (a square)
+        const float s = n.Get("Size", 3.0f);
+        const int type = int(n.Get("BlurType", 6.0f) + 0.5f);
+        const float d = 0.70710678f, sd = s * d;
+        if (type == 0) { p.pass[0] = Line(0, 1, 0, s); p.passes = 1; }
+        else if (type == 1) { p.pass[0] = Line(0, 0, 1, s); p.passes = 1; }
+        else if (type == 2) { p.pass[0] = Line(0, d, -d, s); p.passes = 1; }
+        else if (type == 3) { p.pass[0] = Line(0, d, d, s); p.passes = 1; }
+        else if (type == 5) { p.pass[0] = Line(0, d, -d, s); p.pass[1] = Line(0, d, d, s); p.passes = 2; }
+        else { p.pass[0] = Line(0, 1, 0, s); p.pass[1] = Line(0, 0, 1, s); p.passes = 2; }
+        (void)sd;
+        return true;
+    }
     if (t == "SharpenFilter") {
         const float s = n.Get("Radius", 2.0f);
         p.pass[0] = Line(0, 1, 0, s); p.pass[1] = Line(0, 0, 1, s); p.passes = 2;
@@ -554,22 +573,27 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         for (char c : n.type) if (c != ' ') type += char(std::tolower((unsigned char)c));
         auto P = [&](const char* spaced, float def) {
             std::string plain;
-            for (const char* c = spaced; *c; ++c) if (*c != ' ') plain += *c;
+            for (const char* c = spaced; *c; ++c) if (*c != ' ') plain += (*c == '/' ? '_' : *c);
             return n.params.count(plain) ? n.Get(plain.c_str(), def) : n.Get(spaced, def);
         };
         const float opacity = (std::min)((std::max)(P("Opacity", 100.0f), 0.0f), 100.0f) / 100.0f;
         g.v[1][3] = opacity;
+        g.fill[0] = P("BgR", 0.0f); g.fill[1] = P("BgG", 0.0f); g.fill[2] = P("BgB", 0.0f);      // the background and foreground colours of the two-tone effects (Photocopy, Torn Edges...)
+        g.v[2][0] = P("FgR", 1.0f); g.v[2][1] = P("FgG", 1.0f); g.v[2][2] = P("FgB", 1.0f);
+        static const float kLightAngle[8] = {-90.0f, -135.0f, 180.0f, 135.0f, 90.0f, 45.0f, 0.0f, -45.0f};      // the SPDL order: bottom, bottom left, left, top left, top, top right, right, bottom right
+        auto lightAngle = [&](const char* name, float def) { return kLightAngle[int(P(name, def) + 0.5f) & 7] * kRad; };
+        g.v[1][0] = P("TexType", 1.0f); g.v[1][1] = lightAngle("TexLightPos", 5.0f); g.v[1][2] = P("TexScaling", 100.0f);
         if (type == "accentededges") { g.kind = 24; g.v[0][0] = P("Edge Width", 2.0f); g.v[0][1] = P("Edge Brightness", 38.0f); return true; }
         if (type == "angledstrokes") { g.kind = 25; g.v[0][0] = P("Stroke Length", 15.0f); g.v[0][1] = P("Direction Balance", 50.0f); return true; }
-        if (type == "basrelief") { g.kind = 26; g.v[0][0] = P("Detail", 13.0f); g.v[0][1] = 135.0f * kRad; return true; }
+        if (type == "basrelief") { g.kind = 26; g.v[0][0] = P("Detail", 13.0f); g.v[0][1] = P("Smoothness", 3.0f); g.v[0][3] = lightAngle("LightPosition", 3.0f); return true; }
         if (type == "coloredpencil") { g.kind = 27; g.v[0][0] = P("Pencil Width", 4.0f); g.v[0][1] = P("Stroke Pressure", 8.0f); g.v[0][2] = P("Paper Brightness", 50.0f); return true; }
-        if (type == "contecrayon") { g.kind = 28; g.v[0][0] = P("Foreground Level", 11.0f); g.v[0][1] = P("Background Level", 7.0f); g.v[0][2] = P("Relief", 4.0f); return true; }
+        if (type == "contecrayon") { g.kind = 28; g.v[0][0] = P("Foreground Level", 11.0f); g.v[0][1] = P("Background Level", 7.0f); g.v[0][2] = P("TexRelief", 4.0f); return true; }
         if (type == "diffuseglow") { g.kind = 29; g.v[0][0] = P("Graininess", 6.0f); g.v[0][1] = P("Glow Amount", 10.0f); g.v[0][2] = P("Clear Amount", 15.0f); return true; }
         if (type == "glowingedges") { g.kind = 30; g.v[0][0] = P("Edge Width", 2.0f); g.v[0][1] = P("Edge Brightness", 6.0f); return true; }
         if (type == "inkoutlines") { g.kind = 31; g.v[0][0] = P("Stroke Length", 4.0f); g.v[0][1] = P("Dark Intensity", 20.0f); g.v[0][2] = P("Light Intensity", 10.0f); return true; }
         if (type == "notepaper") { g.kind = 32; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Graininess", 10.0f); g.v[0][2] = P("Relief", 11.0f); return true; }
         if (type == "paletteknife") { g.kind = 45; g.v[0][0] = (std::max)(P("Stroke Size", 25.0f), 4.0f); g.v[0][1] = P("Stroke Detail", 3.0f); g.v[0][2] = P("Softness", 5.0f); return true; }
-        if (type == "roughpastels") { g.kind = 46; g.v[0][0] = P("Stroke Length", 6.0f); g.v[0][1] = P("Stroke Detail", 4.0f); g.v[0][2] = P("Relief", 20.0f); g.v[0][3] = P("Scaling", 100.0f); return true; }
+        if (type == "roughpastels") { g.kind = 46; g.v[0][0] = P("Stroke Length", 6.0f); g.v[0][1] = P("Stroke Detail", 4.0f); g.v[0][2] = P("TexRelief", 20.0f); g.v[0][3] = P("TexScaling", 100.0f); return true; }
         if (type == "paintdaubs" || type == "underpainting") {
             g.kind = 20; g.v[0][3] = type == "paintdaubs" ? 3.0f : 6.0f;
             g.v[0][0] = (std::min)(P("Brush Size", 6.0f) * 0.5f, 5.0f); g.v[0][1] = 5.0f; g.v[0][2] = 1.0f;
@@ -577,7 +601,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         }
         if (type == "patchwork") { g.kind = 34; g.v[0][0] = (std::max)(P("Square Size", 4.0f) * 1.3f, 4.0f); g.v[0][1] = P("Relief", 8.0f); return true; }
         if (type == "photocopy") { g.kind = 35; g.v[0][0] = P("Detail", 7.0f); g.v[0][1] = P("Darkness", 7.0f); return true; }
-        if (type == "plaster") { g.kind = 36; g.v[0][0] = P("Image Balance", 20.0f); g.v[0][1] = P("Smoothness", 2.0f); return true; }
+        if (type == "plaster") { g.kind = 36; g.v[0][0] = P("Image Balance", 20.0f); g.v[0][1] = P("Smoothness", 2.0f); g.v[0][3] = lightAngle("LightPosition", 3.0f); return true; }
         if (type == "plasticwrap") { g.kind = 37; g.v[0][0] = P("Highlight Strength", 15.0f); g.v[0][1] = P("Detail", 9.0f); g.v[0][2] = P("Smoothness", 7.0f); return true; }
         if (type == "reticulation") { g.kind = 38; g.v[0][0] = P("Density", 12.0f); g.v[0][1] = P("Black Level", 40.0f); g.v[0][2] = P("White Level", 5.0f); return true; }
         if (type == "sponge") { g.kind = 39; g.v[0][0] = P("Brush Size", 2.0f); g.v[0][1] = P("Definition", 12.0f); return true; }
@@ -585,7 +609,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         if (type == "stainedglass") { g.kind = 41; g.v[0][0] = (std::max)(P("Cell Size", 10.0f) * 3.0f, 8.0f); g.v[0][1] = P("Border Thickness", 4.0f); g.v[0][2] = P("Light Intensity", 3.0f); return true; }
         if (type == "tornedges") { g.kind = 42; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Smoothness", 11.0f); g.v[0][2] = P("Contrast", 17.0f); return true; }
         if (type == "waterpaper") { g.kind = 43; g.v[0][0] = P("Fiber Length", 15.0f); g.v[0][1] = P("Brightness", 60.0f); g.v[0][2] = P("Contrast", 80.0f); return true; }
-        if (type == "texturizer") { g.kind = 44; g.v[0][0] = P("Scaling", 100.0f); g.v[0][1] = P("Relief", 4.0f); return true; }
+        if (type == "texturizer") { g.kind = 44; g.v[0][0] = P("TexScaling", 100.0f); g.v[0][1] = P("TexRelief", 4.0f); return true; }
         if (type == "charcoal") { g.kind = 15; g.v[0][0] = P("Charcoal Thickness", 1.0f); g.v[0][1] = P("Detail", 5.0f); return true; }
         if (type == "chalkandcharcoal") { g.kind = 16; g.v[0][0] = P("Charcoal Area", 6.0f); g.v[0][1] = P("Chalk Area", 6.0f); g.v[0][2] = P("Stroke Pressure", 1.0f); return true; }
         if (type == "chrome") { g.kind = 17; g.v[0][0] = P("Detail", 4.0f); g.v[0][1] = P("Smoothness", 7.0f); return true; }
@@ -596,10 +620,10 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
             g.v[0][0] = type == "watercolor" ? P("Brush Detail", 9.0f) * 0.3f : P("Brush Size", 2.0f) + 1.0f; g.v[0][1] = type == "watercolor" ? P("Shadow Intensity", 1.0f) : P("Brush Detail", 8.0f); g.v[0][2] = P("Texture", 1.0f);
             return true;
         }
-        if (type == "graphicpen") { g.kind = 21; g.v[0][0] = P("Stroke Length", 15.0f); return true; }
+        if (type == "graphicpen") { g.kind = 21; g.v[0][0] = P("Stroke Length", 15.0f); g.v[0][1] = P("Stroke Direction", 0.0f); g.v[0][2] = P("Light/Dark Balance", 50.0f); return true; }
         if (type == "smudgestick") { g.kind = 22; g.v[0][0] = P("Stroke Length", 2.0f); g.v[0][1] = P("Highlight Area", 12.0f); g.v[0][2] = P("Intensity", 10.0f); return true; }
         if (type == "spatter") { g.kind = 23; g.v[0][0] = P("Spray Radius", 10.0f); g.v[0][1] = P("Smoothness", 5.0f); return true; }
-        if (type == "emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); const float pos[8] = {135, 90, 45, 0, -45, -90, -135, 180}; g.v[0][1] = pos[(int(P("Light Position", 0.0f)) & 7)] * kRad; return true; }      // Light Position: top left, top, top right, right, bottom right, bottom, bottom left, left (a guess at the order)
+        if (type == "emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); g.v[0][1] = lightAngle("LightPosition", 3.0f); return true; }      // Light Position: top left, top, top right, right, bottom right, bottom, bottom left, left (a guess at the order)
         if (type == "posteredges") { g.kind = 10; g.v[0][0] = P("Edge Thickness", 2.0f); g.v[0][1] = P("Edge Intensity", 1.0f); g.v[0][2] = P("Posterization", 2.0f); return true; }
         if (type == "ripple") { g.kind = 11; g.v[0][0] = P("Ripple Size", 5.0f); g.v[0][1] = P("Ripple Magnitude", 5.0f); return true; }
         if (type == "filmgrain") { g.kind = 12; g.v[0][0] = P("Grain", 4.0f); g.v[0][1] = P("Highlight Area", 0.0f); g.v[0][2] = P("Highlight Intensity", P("Intensity", 10.0f)); return true; }
@@ -717,18 +741,20 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
         return count;
     }
     if (t == "MathComposite") { if (!need(1)) return 0; out[0] = 22; v4(1, n.Get("MathOp", 3.0f), n.Get("MixLevel", 1.0f), 0, 0); return count; }
-    if (t == "Dissolve") { if (!need(1)) return 0; out[0] = 14; v4(1, (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f), 0, 0, 0); return count; }
+    if (t == "Dissolve") { if (!need(1)) return 0; out[0] = 14; v4(1, n.Get("DissolveInOut", 0.0f) != 0.0f ? 1.0f - (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f) : (std::min)((std::max)(Level(n.Get("DissolveLevel", 0.0f)), 0.0f), 1.0f), 0, 0, 0); return count; }
     if (t == "Wipe") {       // WipeTrans 0..1 (or percent) moves an edge across the picture at Angle degrees (Direction flips it); Softness in pixels of 1080
         if (!need(1)) return 0;
         out[0] = 15;
-        const float a = n.Get("Angle", 30.0f) * 3.14159265f / 180.0f;
+        static const float kDirAngle[4] = {180.0f, 0.0f, 90.0f, -90.0f};      // Direction: 0 right to left, 1 left to right, 2 up, 3 down, 4 use the Angle
+        const int dirType = int(n.Get("Direction", 0.0f) + 0.5f);
+        const float a = (dirType >= 0 && dirType < 4 ? kDirAngle[dirType] : n.Get("Angle", 30.0f)) * 3.14159265f / 180.0f;
         v4(1, (std::min)((std::max)(Level(n.Get("WipeTrans", 0.0f)), 0.0f), 1.0f), n.Get("Softness", 10.0f) / 1080.0f, std::cos(a), std::sin(a));
         return count;
     }
     if (t == "Over" || t == "Composite") {
         if (!need(2)) return 0;
         out[0] = 5;
-        v4(1, n.Get("Opacity", 1.0f), n.Get("FGType", 1.0f) != 0.0f ? 1.0f : 0.0f, 0, 0);
+        v4(1, n.Get("Opacity", 1.0f), n.Get("FGType", 1.0f), 0, 0);
         v4(2, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), 0);
         return count;
     }
@@ -777,7 +803,7 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
     }
     if (t == "Cutout") { if (!need(1)) return 0; out[0] = 20; v4(1, n.Get("PreMultiplyRGB", 0.0f) != 0.0f ? 1.0f : 0.0f, 0, 0, 0); return count; }
     if (t == "PreMultiply") { if (!need(1)) return 0; out[0] = 21; v4(1, n.Get("Operation", 0.0f), 0, 0, 0); return count; }
-    if (t == "FadeColor") { if (!need(1)) return 0; out[0] = 12; v4(1, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("FadeLevel", 0.0f)); return count; }
+    if (t == "FadeColor") { if (!need(1)) return 0; out[0] = 12; v4(1, n.Get("R", 0.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("FadeUpDown", 0.0f) != 0.0f ? 1.0f - n.Get("FadeLevel", 0.0f) : n.Get("FadeLevel", 0.0f)); return count; }      // FadeUpDown: 0 up, 1 down (the level runs the other way: a model)
     if (t == "Tint") { if (!need(1)) return 0; out[0] = 6; v4(1, n.Get("R", 1.0f), n.Get("G", 0.0f), n.Get("B", 0.0f), n.Get("MixLevel", 1.0f)); return count; }
     // a curve is 16 vec4s (64 floats); the curves of an operator follow its other settings, in the order of the bits of a mask vec4
     auto curves = [&](const char* const* names, int count, int maskAt, int firstAt, float* outMask) -> int {
