@@ -6,7 +6,11 @@
 #include "fx.glsl"
 vec2 toUp(vec2 uv) { return vec2(uv.x, 1.0 - uv.y); }
 vec2 toDown(vec2 p) { return vec2(p.x, 1.0 - p.y); }
-float hash2(vec2 c, float z) { return fract(sin(dot(c + z, vec2(127.1, 311.7))) * 43758.5453); }
+float hash2(vec2 c, float z) {       // Hoskins' hash without sine: no visible pattern in the cells
+    vec3 p3 = fract(vec3(c.xyx + z * 0.1031) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
 void main() {
     const vec2 size = fx.p[0].xy, uv = gl_FragCoord.xy / size;
     const int kind = int(fx.p[1].x + 0.5);
@@ -80,13 +84,22 @@ void main() {
         const vec4 own = textureLod(inputs[0], uv, 0.0);
         if (kind == 7) {
             // turbulent distortion: p2 = (lattice x, y, offset x, y) as fractions, p3 = (scale x, y, z offset)
-            const vec2 q = (p + fx.p[2].zw) / fx.p[2].xy / vec2(1.0, 1.0);
-            const float z = fx.p[3].z * 0.37;
-            const vec2 a = vec2(hash2(floor(q), z), hash2(floor(q) + 17.0, z)), b = vec2(hash2(floor(q) + vec2(1, 0), z), hash2(floor(q) + vec2(1, 0) + 17.0, z));
-            const vec2 c = vec2(hash2(floor(q) + vec2(0, 1), z), hash2(floor(q) + vec2(0, 1) + 17.0, z)), d = vec2(hash2(floor(q) + vec2(1, 1), z), hash2(floor(q) + vec2(1, 1) + 17.0, z));
-            const vec2 f = fract(q), w = f * f * (3.0 - 2.0 * f);
-            const vec2 n = mix(mix(a, b, w.x), mix(c, d, w.x), w.y) * 2.0 - 1.0;
-            const vec2 move = n * fx.p[3].xy * 12.0 * px;
+            // three octaves of smooth lattice noise (each twice as fine, half as strong); the picture moves by up to about one lattice cell times the scale
+            vec2 n = vec2(0.0);
+            float amp = 1.0, norm = 0.0;
+            for (int o = 0; o < 3; ++o) {
+                const float ang = 0.9 * float(o) + 0.4, ca = cos(ang), sa = sin(ang);
+                vec2 q = (p + fx.p[2].zw) / fx.p[2].xy;
+                q = vec2(q.x * ca - q.y * sa, q.x * sa + q.y * ca) * exp2(float(o)) + float(o) * 7.3;
+                const float z = fx.p[3].z * 0.37 + float(o);
+                const vec2 i = floor(q), f = fract(q), w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+                const vec2 a = vec2(hash2(i, z), hash2(i + 17.0, z)), b = vec2(hash2(i + vec2(1, 0), z), hash2(i + vec2(1, 0) + 17.0, z));
+                const vec2 c = vec2(hash2(i + vec2(0, 1), z), hash2(i + vec2(0, 1) + 17.0, z)), d = vec2(hash2(i + vec2(1, 1), z), hash2(i + vec2(1, 1) + 17.0, z));
+                n += (mix(mix(a, b, w.x), mix(c, d, w.x), w.y) * 2.0 - 1.0) * amp;
+                norm += amp; amp *= 0.5;
+            }
+            n /= norm;
+            const vec2 move = n * fx.p[3].xy * fx.p[2].xy * 1.5;
             oColor = textureLod(inputs[0], clamp(uv + vec2(move.x, -move.y), 0.0, 1.0), 0.0);
         } else {
             // bump matte (inputs[1]): its brightness is the height; p2.x = scale, p2.y = light angle (kind 6), p4.rgb = light colour
