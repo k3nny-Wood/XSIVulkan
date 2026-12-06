@@ -466,7 +466,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         };
         const float opacity = (std::min)((std::max)(P("Opacity", 100.0f), 0.0f), 100.0f) / 100.0f;
         g.v[1][3] = opacity;
-        if (type == "Emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); g.v[0][1] = 135.0f * kRad; return true; }
+        if (type == "Emboss") { g.kind = 9; g.v[0][0] = P("Relief", 3.0f); const float pos[8] = {135, 90, 45, 0, -45, -90, -135, 180}; g.v[0][1] = pos[(int(P("Light Position", 0.0f)) & 7)] * kRad; return true; }      // Light Position: top left, top, top right, right, bottom right, bottom, bottom left, left (a guess at the order)
         if (type == "PosterEdges") { g.kind = 10; g.v[0][0] = P("Edge Thickness", 2.0f); g.v[0][1] = P("Edge Intensity", 1.0f); g.v[0][2] = P("Posterization", 2.0f); return true; }
         if (type == "Ripple") { g.kind = 11; g.v[0][0] = P("Ripple Size", 5.0f); g.v[0][1] = P("Ripple Magnitude", 5.0f); return true; }
         if (type == "FilmGrain") { g.kind = 12; g.v[0][0] = P("Grain", 4.0f); g.v[0][1] = P("Highlight Area", 0.0f); g.v[0][2] = P("Highlight Intensity", P("Intensity", 10.0f)); return true; }

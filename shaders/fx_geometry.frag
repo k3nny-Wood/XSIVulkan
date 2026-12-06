@@ -111,7 +111,7 @@ void main() {
         if (kind == 9) {            // Emboss: grey relief of the brightness slope, a = relief, b = light angle
             const vec2 dir = vec2(cos(fx.p[2].y), -sin(fx.p[2].y)) * px;
             const float h1 = dot(textureLod(inputs[0], uv + dir, 0.0).rgb, lw), h0 = dot(textureLod(inputs[0], uv - dir, 0.0).rgb, lw);
-            col = vec3(clamp(0.5 + (h1 - h0) * fx.p[2].x * 0.9, 0.0, 1.0));
+            col = own.rgb * clamp((h1 - h0) * fx.p[2].x * 0.6, 0.0, 1.0);      // as the FX Viewer: the picture's colours where the relief faces the light, dark elsewhere
         } else if (kind == 10) {    // Poster Edges: a = edge thickness, b = edge intensity, c = posterization
             const float levels = max(fx.p[2].z, 2.0) + 1.0;
             col = floor(own.rgb * levels + 0.5) / levels;
