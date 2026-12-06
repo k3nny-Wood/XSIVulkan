@@ -113,13 +113,13 @@ void main() {
             const float h1 = dot(textureLod(inputs[0], uv + dir, 0.0).rgb, lw), h0 = dot(textureLod(inputs[0], uv - dir, 0.0).rgb, lw);
             col = own.rgb * clamp((h1 - h0) * fx.p[2].x * 0.6, 0.0, 1.0);      // as the FX Viewer: the picture's colours where the relief faces the light, dark elsewhere
         } else if (kind == 10) {    // Poster Edges: a = edge thickness, b = edge intensity, c = posterization
-            const float levels = 4.0 + max(fx.p[2].z, 0.0) * 2.0;      // finer steps: the FX Viewer keeps most of the colour
+            const float levels = 8.0 + max(fx.p[2].z, 0.0) * 4.0;      // finer steps: the FX Viewer keeps most of the colour
             col = floor(own.rgb * levels + 0.5) / levels;
-            const vec2 e = px * max(fx.p[2].x, 1.0);
+            const vec2 e = px * max(fx.p[2].x * 0.5, 1.0);
             float l[9];
             for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) l[(j + 1) * 3 + i + 1] = dot(textureLod(inputs[0], uv + vec2(i, j) * e, 0.0).rgb, lw);
             const float gx = (l[2] + 2.0 * l[5] + l[8]) - (l[0] + 2.0 * l[3] + l[6]), gy = (l[6] + 2.0 * l[7] + l[8]) - (l[0] + 2.0 * l[1] + l[2]);
-            col *= 1.0 - smoothstep(0.25, 0.6, length(vec2(gx, gy)) * fx.p[2].y);      // thin black outlines on the strong edges only
+            col *= 1.0 - smoothstep(0.4, 1.0, length(vec2(gx, gy)) * fx.p[2].y);      // thin black outlines on the strong edges only
         } else if (kind == 11) {    // Ripple: a = size, b = magnitude
             const float period = max(fx.p[2].x, 1.0) * 4.0, amp = fx.p[2].y * 0.8;
             const vec2 move = vec2(sin(pos.y / period * 6.2832 + sin(pos.x / period * 1.7) * 2.0), sin(pos.x / period * 6.2832 + sin(pos.y / period * 1.3) * 2.0)) * amp;
