@@ -471,6 +471,92 @@ void main() {
             col = mix(own.rgb * 0.35, vec3(0.25, 0.8, 1.0) * (0.5 + own.rgb), clamp(e * fx.p[2].y * 0.5, 0.0, 1.0));
         }
         oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
+    } else if (kind >= 49 && kind <= 54) {
+        // last painterly effects, own models: p2 = (a, b, c, d), p3 = (texture type, light angle, scaling %, opacity), p4.rgb = background, p5.rgb = foreground
+        const vec2 px = 1.0 / size, pos = gl_FragCoord.xy;
+        const vec4 own = textureLod(inputs[0], uv, 0.0);
+        const vec3 lw = vec3(0.3, 0.59, 0.11);
+        const float lum = dot(own.rgb, lw);
+        vec3 col = own.rgb;
+        if (kind == 49) {                 // Crosshatch: a = stroke length, b = sharpness, c = strength. Hatch lines in up to three directions, more where it is darker
+            vec3 sum = own.rgb;
+            for (int k = 1; k <= 4; ++k) sum += textureLod(inputs[0], clamp(uv + vec2(cos(float(k) * 1.5708 + 0.4), sin(float(k) * 1.5708 + 0.4)) * 2.0 * px, 0.0, 1.0), 0.0).rgb;
+            const vec3 soft = sum / 5.0;
+            const float sl = dot(soft, lw);
+            const float spacing = 3.0 + 0.0 * fx.p[2].x;
+            float ink = 0.0;
+            for (int d = 0; d < 3; ++d) {
+                const vec2 n = d == 0 ? vec2(0.7071, 0.7071) : d == 1 ? vec2(0.7071, -0.7071) : vec2(0.0, 1.0);
+                const float threshold = d == 0 ? 0.8 : d == 1 ? 0.55 : 0.3;
+                const float wob = (hash2(vec2(floor(dot(pos, vec2(-n.y, n.x)) / max(fx.p[2].x, 2.0)), floor(dot(pos, n) / spacing)), float(d) + 3.0) - 0.5) * 0.25;
+                const float line = abs(fract(dot(pos, n) / spacing) - 0.5) * 2.0;
+                const float width = clamp((threshold - sl) * 2.2 + wob, 0.0, 1.0);
+                ink = max(ink, 1.0 - smoothstep(width - 0.15 / max(fx.p[2].y * 0.25 + 0.3, 0.3), width, line));
+            }
+            col = soft * (1.0 - ink * clamp(0.35 + fx.p[2].z * 0.25, 0.0, 1.0));
+        } else if (kind == 50) {          // Cutout: a = number of levels, b = edge simplicity, c = edge fidelity. Flat colour regions like cut paper
+            const int r = int(clamp(fx.p[2].y, 0.0, 6.0));
+            vec3 sum = vec3(0.0); float cnt = 0.0;
+            for (int j = -r; j <= r; j += 2) for (int i = -r; i <= r; i += 2) { sum += textureLod(inputs[0], clamp(uv + vec2(i, j) * px * 1.5, 0.0, 1.0), 0.0).rgb; cnt += 1.0; }
+            const vec3 soft = mix(sum / cnt, own.rgb, clamp(fx.p[2].z * 0.2, 0.0, 0.8));
+            const float levels = max(fx.p[2].x, 2.0);
+            col = floor(soft * levels) / (levels - 1.0);
+        } else if (kind == 51) {          // Glass: a = distortion, b = smoothness, texture controls in p3. The picture seen through a bumpy glass
+            const float scale = max(fx.p[3].z / 100.0, 0.25);
+            const int type = int(fx.p[3].x + 0.5);
+            const vec2 q = pos / scale;
+            vec2 grad;
+            if (type == 0) {              // blocks: each tile bends the picture towards its own direction
+                const vec2 cell = floor(q / 16.0), f = fract(q / 16.0) - 0.5;
+                grad = vec2(hash2(cell, 3.0), hash2(cell, 8.0)) * 2.0 - 1.0 + f * 1.2;
+            } else if (type == 1) {       // canvas
+                grad = vec2(texH(2, q + vec2(1, 0)) - texH(2, q - vec2(1, 0)), texH(2, q + vec2(0, 1)) - texH(2, q - vec2(0, 1))) * 2.0;
+            } else if (type == 2) {       // frosted: fine noise
+                grad = vec2(hash2(floor(q * 0.7), 5.0), hash2(floor(q * 0.7), 6.0)) * 2.0 - 1.0;
+            } else {                      // tiny lenses: a grid of round lenses
+                const vec2 f = fract(q / 9.0) - 0.5;
+                grad = f * 3.0;
+            }
+            const float soften = 1.0 / (1.0 + 0.25 * fx.p[2].y);
+            col = textureLod(inputs[0], clamp(uv + grad * soften * fx.p[2].x * 1.6 * px, 0.0, 1.0), 0.0).rgb;
+        } else if (kind == 52) {          // Grain: a = graininess, b = grain type, c = contrast
+            const int gt = int(fx.p[2].y + 0.5);
+            const float amount = fx.p[2].x * 0.012;
+            float n = hash2(floor(pos), 5.0) - 0.5;
+            float mid = 1.0 - abs(lum - 0.5) * 1.2;       // grain shows most in the mid tones
+            if (gt == 1) n = (hash2(floor(pos), 5.0) + hash2(floor(pos + vec2(1, 0)), 5.0) + hash2(floor(pos + vec2(0, 1)), 5.0) + hash2(floor(pos + vec2(1, 1)), 5.0)) * 0.25 - 0.5;      // soft
+            else if (gt == 2) n = hash2(floor(pos), 5.0) > 0.97 ? 1.0 : (hash2(floor(pos), 5.0) < 0.02 ? -1.0 : 0.0);      // sprinkles: sparse light and dark dots
+            else if (gt == 3) n = vnoise(pos * 0.35) - 0.5;      // clumped
+            else if (gt == 4) n = (hash2(floor(pos), 5.0) - 0.5) * 1.6;      // contrasty
+            else if (gt == 5) n = hash2(floor(pos * 0.4), 5.0) - 0.5;      // enlarged
+            else if (gt == 6) { n = hash2(floor(pos * 0.6), 5.0) > 1.0 - 0.25 * (1.0 - lum) - 0.04 ? -1.0 : 0.0; mid = 1.0; }      // stippled: dark dots, denser in the dark
+            else if (gt == 7) n = hash2(vec2(floor(pos.y), 5.0), 7.0) * 0.6 + (hash2(floor(pos), 5.0) - 0.5) * 0.4 - 0.3;      // horizontal streaks
+            else if (gt == 8) n = hash2(vec2(floor(pos.x), 5.0), 9.0) * 0.6 + (hash2(floor(pos), 5.0) - 0.5) * 0.4 - 0.3;      // vertical streaks
+            else if (gt == 9) { n = hash2(floor(pos), 5.0) > 0.93 ? -1.0 : 0.0; mid = 1.0; }      // speckle: dark specks
+            col = own.rgb + n * amount * mid * (gt == 2 || gt == 6 || gt == 9 ? 1.0 : 1.0);
+            col = (col - 0.5) * (1.0 + (fx.p[2].z - 50.0) * 0.012) + 0.5;
+        } else if (kind == 53) {          // Stamp: a = light/dark balance, b = smoothness. Two flat tones: the foreground colour on the bright side
+            vec3 sum = own.rgb; float cnt = 1.0;
+            const int r = int(clamp(fx.p[2].y, 0.0, 8.0));
+            for (int j = -r; j <= r; j += 2) for (int i = -r; i <= r; i += 2) { sum += textureLod(inputs[0], clamp(uv + vec2(i, j) * px, 0.0, 1.0), 0.0).rgb; cnt += 1.0; }
+            const float bl = dot(sum / cnt, lw);
+            const float t = smoothstep(0.5 - (fx.p[2].x - 25.0) * 0.01 - 0.02, 0.5 - (fx.p[2].x - 25.0) * 0.01 + 0.02, bl);
+            col = mix(fx.p[4].rgb, fx.p[5].rgb, t);
+        } else {                          // Sumi-e: a = stroke width, b = stroke pressure, c = contrast. Soft black ink strokes on white paper
+            const float w = max(fx.p[2].x * 0.35, 1.0);
+            float bl = 0.0, wsum = 0.0;
+            for (int k = 0; k < 12; ++k) {
+                const float a = 2.39996 * float(k), rr = sqrt((float(k) + 0.5) / 12.0);
+                bl += dot(textureLod(inputs[0], clamp(uv + vec2(cos(a), sin(a)) * rr * w * 2.0 * px, 0.0, 1.0), 0.0).rgb, lw); wsum += 1.0;
+            }
+            bl /= wsum;
+            const float edge = sobelAt(uv, px * w);
+            const float bleed = 0.85 + 0.3 * vnoise(pos / 3.0);
+            float ink = (1.0 - bl) * (0.7 + 0.1 * fx.p[2].y) + edge * (0.8 + 0.3 * fx.p[2].y);
+            ink = clamp((ink - 0.35) * (1.0 + fx.p[2].z * 0.12) + 0.35, 0.0, 1.0) * bleed;
+            col = vec3(1.0 - clamp(ink, 0.0, 1.0) * 0.95);
+        }
+        oColor = vec4(mix(own.rgb, clamp(col, 0.0, 1.0), fx.p[3].w), own.a);
     } else if (kind == 47) {
         // Band Pass: p2 = (inner radius, outer radius, bias, scale): the picture times bias plus the band between two blurs
         const vec4 own = textureLod(inputs[0], uv, 0.0);

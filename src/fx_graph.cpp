@@ -455,6 +455,14 @@ static const OpDef kOps[] = {
     {"WaterPaper", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Water Paper", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Texturizer", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Crosshatch", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"PainterlyCutout", Kind::Neighbourhood, 1, nullptr, nullptr},      // the painterly Cutout; the plain name "Cutout" is the matte extractor
+    {"Painterly Cutout", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Glass", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Grain", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Stamp", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Sumi-e", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Sumi_e", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"Mosaic", Kind::Neighbourhood, 1, nullptr, nullptr},         // painterly plugin effects (painterlyfx.dll): stone tiles with grout
     {"BumpShade", Kind::Neighbourhood, 2, nullptr, nullptr},      // the second picture is the bump matte (an unconnected one is black: flat)
     {"BumpDistort", Kind::Neighbourhood, 2, nullptr, nullptr},
@@ -610,6 +618,12 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         if (type == "tornedges") { g.kind = 42; g.v[0][0] = P("Image Balance", 25.0f); g.v[0][1] = P("Smoothness", 11.0f); g.v[0][2] = P("Contrast", 17.0f); return true; }
         if (type == "waterpaper") { g.kind = 43; g.v[0][0] = P("Fiber Length", 15.0f); g.v[0][1] = P("Brightness", 60.0f); g.v[0][2] = P("Contrast", 80.0f); return true; }
         if (type == "texturizer") { g.kind = 44; g.v[0][0] = P("TexScaling", 100.0f); g.v[0][1] = P("TexRelief", 4.0f); return true; }
+        if (type == "crosshatch") { g.kind = 49; g.v[0][0] = P("Stroke Length", 9.0f); g.v[0][1] = P("Sharpness", 6.0f); g.v[0][2] = P("Strength", 1.0f); return true; }
+        if (type == "painterlycutout") { g.kind = 50; g.v[0][0] = P("No. of Levels", 6.0f); g.v[0][1] = P("Edge Simplicity", 4.0f); g.v[0][2] = P("Edge Fidelity", 2.0f); return true; }
+        if (type == "glass") { g.kind = 51; g.v[0][0] = P("Distortion", 5.0f); g.v[0][1] = P("Smoothness", 3.0f); g.v[1][0] = P("TexType", 0.0f); return true; }      // Glass types: 0 blocks, 1 canvas, 2 frosted, 3 tiny lens
+        if (type == "grain") { g.kind = 52; g.v[0][0] = P("Graininess", 40.0f); g.v[0][1] = P("GrainType", 0.0f); g.v[0][2] = P("Contrast", 50.0f); return true; }
+        if (type == "stamp") { g.kind = 53; g.v[0][0] = P("Light/Dark Balance", 25.0f); g.v[0][1] = P("Smoothness", 5.0f); return true; }
+        if (type == "sumie" || type == "sumi-e" || type == "sumi_e") { g.kind = 54; g.v[0][0] = P("Stroke Width", 10.0f); g.v[0][1] = P("Stroke Pressure", 2.0f); g.v[0][2] = P("Contrast", 16.0f); return true; }
         if (type == "charcoal") { g.kind = 15; g.v[0][0] = P("Charcoal Thickness", 1.0f); g.v[0][1] = P("Detail", 5.0f); return true; }
         if (type == "chalkandcharcoal") { g.kind = 16; g.v[0][0] = P("Charcoal Area", 6.0f); g.v[0][1] = P("Chalk Area", 6.0f); g.v[0][2] = P("Stroke Pressure", 1.0f); return true; }
         if (type == "chrome") { g.kind = 17; g.v[0][0] = P("Detail", 4.0f); g.v[0][1] = P("Smoothness", 7.0f); return true; }
