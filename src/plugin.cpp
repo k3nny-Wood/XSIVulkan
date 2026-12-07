@@ -161,7 +161,7 @@ void StopRepaints() {
 PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.PutAuthor(L"XsiVulkanViewport");
     reg.PutName(L"XsiVulkanViewport");
-    reg.PutVersion(1, 0);
+    reg.PutVersion(1, 1);
     InteropSetPictureLoader([](const std::wstring& path, std::vector<uint8_t>& rgba, int& w, int& h) {      // the picture files of FX Tree image clips
         const bool ok = ImageFileRead(path, rgba, w, h);
         Log(std::string(ok ? "FX Tree image clip read: " : "FX Tree image clip NOT read (only JPEG, PNG and BMP files are): ") + XSI::CString(path.c_str()).GetAsciiString());

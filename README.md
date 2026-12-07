@@ -205,31 +205,33 @@ after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**,
 - Bloom and lens flare come from what is brighter than the threshold: emission, highlights, the HDR background. The
   tone map applies to PBR materials and the HDR background; Phong and constant colours keep theirs.
 
-### FX Tree over the viewport (first version)
+### FX Tree over the viewport
 
 On the **FX Tree** tab of the post effects page: switch on *Show an FX Tree in the viewport*, give the tree's name (default `FxTree`) and, if
 you want, the operator to show. The picture goes through the tree's operators before the other effects of the page (tone map and colour
 correction come after, unless *Tone map and color correction after the tree* is off, then the result is only clipped).
 
-- An input operator (an image clip) whose name contains **viewport** stands for the viewport's picture. The tree's output operator
-  (`ClipOutOp`) is what is shown; with none, the viewport shows the chain up to the operator you last clicked in the FX Tree (clicking
-  makes Softimage run `SetFxOpPos`, which the add-on watches), else the end of the longest chain from the viewport input. Softimage's V (view)
-  button is not readable from scripts. Name an operator in the settings to override the click.
-- Running now (on the GPU, runs of them in one pass): `Invert`, `Grayscale`, `Over`, `Tint` (mode 0), `HSVAdjust` (gamma, gain, offset per
-  channel), `ColorCorrect` (master and the shadow / midtone / highlight sets), and the output operator. The maths of the last four is a
-  model of Softimage's, not a copy (see section 11 of `docs/PLAN_FXTREE.md`). Their curves are read (a curve is baked into 64 samples): the red /
-  green / blue / luminance graphs and hue and saturation graphs of `HSVAdjust`, the curves of `ColorCorrect` and its shadow / midtone / highlight
-  region curves (the real weights), and `RGBAdjust`, `LumaAdjust` and `CMYAdjust` (all curves). HSV Adjust's hue- and luminance-indexed graphs
-  (Suppress, HR..LB) are not applied. The "Obey Matte" inputs are not applied.
-  Also the neighbourhood operators `GaussianBlur`, `BoxBlur`, `FastBlur`, `QuarticBlur`, `DirBlur` and `SharpenFilter` (two line passes, or one for
-  the directional blur). Sizes are pixels of the viewport picture, whatever size the tree itself is set to.
-  `DepthOfField` uses the viewport's own depth (its Z Depth input is ignored): nearfocus / farfocus are the range in focus in scene units,
-  flength and scale set the blur (24 pixels at the defaults, at 1080 high), maxcoc limits it. A model, like the blurs.
-  `Crop` (the outside shows black), `Transform3D` (position, pivot, scale and turn about z; positions in tree pixels are taken against 1920 x 1080;
-  no perspective) and `RadialBlur` (zoom and angle about CenterX/CenterY) keep the viewport's size. `Resize` is not done (it changes the picture's size).
-  Every other operator is passed over (its first input goes through) and the add-on logs which ones. LensFlare and the rest come next.
-- The tree is read again when it changes (parameter edits, connections, operators added or removed).
-- **Application.XsiVkFxTree(Tree, Output)** returns how a tree reads: the operators, what is connected to what, what the viewport can run.
+- An input operator (an image clip) whose name contains **viewport** stands for the viewport's picture. Other image clips and file inputs
+  with a JPEG, PNG or BMP file are read as pictures too (drawn at their own size in the bottom left of a 1920 x 1080 frame). The tree's
+  output operator (`ClipOutOp`) is what is shown; with none, the viewport shows the operator you double-clicked or selected in the FX Tree
+  view, else the end of the longest chain from the viewport input. Name an operator in the settings to override.
+- The tree is read again when it changes (parameter edits, curves, connections, operators added or removed) and follows the frame for animated settings.
+- Almost all operators run on the GPU, runs of per-pixel ones in a single pass. **All the maths are models of Softimage's, tuned by eye
+  against the FX Viewer, not copies** (the exceptions are MathComposite's arithmetic and the meaning of settings, which come from Softimage's own
+  settings files). The full list and what is left is in `docs/PLAN_FXTREE.md`; `Application.XsiVkFxTree(Tree, Output)` reports how a tree reads.
+  - *Colour:* Invert, Grayscale, Exposure, Gamma, Tint, HSVAdjust, ColorCorrect, RGB/Luma/CMYAdjust (with their curves), Fade Color,
+    Log2Lin, Lin2Log, SwapComponent, PreMultiply, BitDepth (passed through).
+  - *Composite:* Over, Composite (all four FG types, Matte port), Dissolve, Wipe, MathComposite (all eight operations), ColorPaste.
+  - *Extract:* Luma, Chroma, Color, Hue, Difference and Comp Extract, Cutout (the keyers are not done).
+  - *Blur and filter:* the blurs (Gaussian, Box, Fast with its Blur Type, Quartic, Directional, Radial), Sharpen, Low/High/Band Pass,
+    Edge Detect (Sobel, Prewitt, Nevatia approximated), Median, Rank, Min/Max (search mode and tolerance), Despeckle, Degrain,
+    Video Noise Removal, Convolution (11 x 11 matrix), Depth of Field (uses the viewport's depth).
+  - *Transform and distort:* Transform3D, Crop, Resize (point or smooth), Swirl, Twist, Pinch, Spherize, BumpShade, BumpDistort, TurbDistort.
+  - *Generate:* Grad (stops, Directional / Radial / Angular / Flame), Noise, NewGrain, LensFlare, FlareRing.
+  - *Painterly Effect 1, 2 and 3:* all of them (Charcoal ... Crosshatch, Glass, Grain, Stamp, Sumi-e). Add them from the FX Tree's Ops menu.
+- **Obey Matte** is applied by per-pixel operators; blurs, filters, warps and the painterly effects ignore it.
+- Not done: the keyers, Shape Paste / Cutter, Comp / Chroma Adjust, Peel, the parser and expression operators, time, tracking, Morpher and
+  Warper. An operator the viewport cannot run is passed over (its first input goes through) and the add-on logs which ones.
 
 ## Model instances
 
