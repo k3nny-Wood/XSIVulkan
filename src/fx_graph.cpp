@@ -564,6 +564,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         if (n.Get("FlipVert", 0.0f) != 0.0f) sy = -sy;
         g.v[0][0] = n.Get("SclOffX", 0.0f) / kW; g.v[0][1] = n.Get("SclOffY", 0.0f) / kH;
         g.v[1][0] = sx; g.v[1][1] = sy;
+        g.v[2][0] = n.Get("Filtering", 1.0f) < 0.5f ? 1.0f : 0.0f;      // Point filtering: nearest pixel
         return true;
     }
     if (n.type == "Swirl" || n.type == "Twist" || n.type == "Pinch" || n.type == "Spherize") {     // lens warps about a centre (models: Amount in degrees for Swirl and Twist, a fraction or percent for the others)
@@ -681,7 +682,7 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[1][0] = 1.0f; g.v[1][1] = 1.0f;
         return true;
     }
-    if (n.type == "EdgeDetect") { g.kind = 4; g.v[0][0] = 0; g.v[0][3] = n.Get("Scaling", 1.0f); g.v[1][0] = n.Get("MinLevel", 0.0f); return true; }
+    if (n.type == "EdgeDetect") { g.kind = 4; g.v[0][0] = 0; g.v[0][3] = n.Get("Scaling", 1.0f); g.v[1][0] = n.Get("MinLevel", 0.0f); g.v[1][1] = n.Get("DetectType", 0.0f); return true; }      // DetectType: 0 Sobel, 1 Prewitt, 2 Nevatia (approximated by a wider gradient)
     if (n.type == "MedianFilter" || n.type == "RankFilter" || n.type == "MinMaxFilter" || n.type == "MinMaxChanFilter") {      // a window up to 5 x 5 pixels
         g.kind = 4;
         g.v[0][0] = n.type == "MedianFilter" ? 1.0f : n.type == "RankFilter" ? 2.0f : 3.0f;
@@ -689,6 +690,8 @@ bool GpuGeometry(const Node& n, GeoParams& g) {
         g.v[0][2] = (std::min)((std::max)(std::floor((n.Get("Height", 3.0f) - 1.0f) * 0.5f), 0.0f), 2.0f);
         const float level = n.Get("Level", 0.0f);
         g.v[0][3] = n.type == "RankFilter" ? (level > 1.0f ? level / 100.0f : level) : n.Get("MinMax", 0.0f);
+        g.v[1][0] = n.Get("Tolerance", 0.0f);      // a pixel whose search value is within the tolerance of the result keeps its own colour (a model)
+        g.v[1][1] = n.type == "MinMaxChanFilter" ? -1.0f : n.Get("SearchMode", 4.0f);      // the colour of the pixel picked by its red, green, blue, alpha or luminance; -1 sorts each channel alone
         return true;
     }
     if (n.type == "RadialBlur") {        // the picture is averaged along the way from itself to a copy zoomed and turned about the centre

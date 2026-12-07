@@ -48,7 +48,9 @@ void main() {
         c = vec2(c.x * ca - c.y * sa, c.x * sa + c.y * ca) / max(abs(fx.p[3].xy), vec2(1e-4)) * sign(fx.p[3].xy + vec2(1e-9));
         const vec2 src = c / vec2(aspect, 1.0) + pivot;
         if (src.x < 0.0 || src.x > 1.0 || src.y < 0.0 || src.y > 1.0) { oColor = fill; return; }
-        oColor = textureLod(inputs[0], toDown(src), 0.0);
+        vec2 srcDown = toDown(src);
+        if (fx.p[5].x > 0.5) srcDown = (floor(srcDown * size) + 0.5) / size;      // Point filtering (Resize)
+        oColor = textureLod(inputs[0], srcDown, 0.0);
     } else if (kind == 1) {
         if (p.x < fx.p[2].x || p.x > fx.p[2].z || p.y < fx.p[2].y || p.y > fx.p[2].w) { oColor = fill; return; }
         oColor = textureLod(inputs[0], uv, 0.0);
@@ -76,10 +78,40 @@ void main() {
         if (sub == 0) {
             float l[9];
             for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) l[(j + 1) * 3 + i + 1] = dot(textureLod(inputs[0], uv + vec2(i, j) * px, 0.0).rgb, vec3(0.3, 0.59, 0.11));
-            const float gx = (l[2] + 2.0 * l[5] + l[8]) - (l[0] + 2.0 * l[3] + l[6]), gy = (l[6] + 2.0 * l[7] + l[8]) - (l[0] + 2.0 * l[1] + l[2]);
+            const int dt = int(fx.p[3].y + 0.5);
+            const float wm = dt == 1 ? 1.0 : 2.0;      // Prewitt weights the middle row like the others
+            float gx = (l[2] + wm * l[5] + l[8]) - (l[0] + wm * l[3] + l[6]), gy = (l[6] + wm * l[7] + l[8]) - (l[0] + wm * l[1] + l[2]);
+            if (dt == 1) { gx *= 4.0 / 3.0; gy *= 4.0 / 3.0; }      // same overall weight as Sobel
+            if (dt == 2) {      // Nevatia: a gradient over a wider window
+                const float a = dot(textureLod(inputs[0], uv + vec2(2, 0) * px, 0.0).rgb - textureLod(inputs[0], uv - vec2(2, 0) * px, 0.0).rgb, vec3(0.3, 0.59, 0.11));
+                const float b = dot(textureLod(inputs[0], uv + vec2(0, 2) * px, 0.0).rgb - textureLod(inputs[0], uv - vec2(0, 2) * px, 0.0).rgb, vec3(0.3, 0.59, 0.11));
+                gx = gx * 0.5 + a * 2.0; gy = gy * 0.5 + b * 2.0;
+            }
             float e = length(vec2(gx, gy)) * fx.p[2].w;
             if (e < fx.p[3].x) e = 0.0;
             oColor = vec4(vec3(e), own.a);
+        } else if (int(fx.p[3].y + 0.5) >= 0 && fx.p[3].y > -0.5) {
+            // the whole pixel with the picked rank of the search value (red, green, blue, alpha or luminance)
+            float key[25]; vec4 cc[25];
+            int count = 0;
+            const int mode = int(fx.p[3].y + 0.5);
+            for (int j = -ry; j <= ry; ++j) for (int i = -rx; i <= rx; ++i) {
+                const vec4 c = textureLod(inputs[0], uv + vec2(i, j) * px, 0.0);
+                cc[count] = c;
+                key[count] = mode == 0 ? c.r : mode == 1 ? c.g : mode == 2 ? c.b : mode == 3 ? c.a : dot(c.rgb, vec3(0.3, 0.59, 0.11));
+                ++count;
+            }
+            for (int a = 1; a < count; ++a) {
+                const float k0 = key[a]; const vec4 c0 = cc[a];
+                int b = a - 1;
+                while (b >= 0 && key[b] > k0) { key[b + 1] = key[b]; cc[b + 1] = cc[b]; --b; }
+                key[b + 1] = k0; cc[b + 1] = c0;
+            }
+            int pick = count / 2;
+            if (sub == 2) pick = int(clamp(fx.p[2].w, 0.0, 1.0) * float(count - 1) + 0.5);
+            if (sub == 3) pick = fx.p[2].w > 0.5 ? count - 1 : 0;
+            const float ownKey = mode == 0 ? own.r : mode == 1 ? own.g : mode == 2 ? own.b : mode == 3 ? own.a : dot(own.rgb, vec3(0.3, 0.59, 0.11));
+            oColor = abs(key[pick] - ownKey) <= fx.p[3].x ? own : cc[pick];
         } else {
             float v[3][25];
             int count = 0;
