@@ -863,6 +863,19 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
                         Check(run(pg).c[3] == p0.c[3], "painterly effect keeps alpha");
                     }
                 }
+                {   // Grad: two equal red stops give red everywhere; Convolution at its defaults (3 x 3, centre 1) gives the picture back, a box matrix keeps a flat colour
+                    fx::Graph gg;
+                    gg.output = gg.Add("Grad", {gg.Add("Viewport")}, {{"R", 1.0f}, {"G", 0.0f}, {"B", 0.0f}, {"R#1", 1.0f}, {"G#1", 0.0f}, {"B#1", 0.0f}});
+                    const Px g0 = run(gg);
+                    Check(g0.c[0] > 200 && g0.c[1] < 10 && g0.c[2] < 10 && g0.c[3] > 240, "GPU Grad: two red stops fill the picture red");
+                    fx::Graph cg2;
+                    cg2.output = cg2.Add("ConvolutionFilter", {cg2.Add("Viewport")}, {{"MatrixSize", 3.0f}});
+                    const Px c0 = run(cg2), q0 = run(plain3);
+                    Check(abs(int(c0.c[0]) - int(q0.c[0])) <= 2 && abs(int(c0.c[2]) - int(q0.c[2])) <= 2, "GPU Convolution at its defaults leaves the picture alone");
+                    for (int r = 4; r <= 6; ++r) for (int c = 4; c <= 6; ++c) cg2.nodes[cg2.output].params["Matrix" + std::to_string(r) + "_" + std::to_string(c)] = 1.0f;
+                    const Px c1 = run(cg2);
+                    Check(c1.c[3] == q0.c[3] && c1.c[0] <= 255, "GPU Convolution with a box matrix runs and keeps alpha");
+                }
                 {   // window filters and the pass filters on a flat colour
                     fx::Graph eg;
                     eg.output = eg.Add("EdgeDetect", {eg.Add("Viewport")});

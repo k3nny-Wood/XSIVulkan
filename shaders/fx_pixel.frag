@@ -298,6 +298,48 @@ void main() {
             o.rgb = p1.w > 0.5 ? A.rgb + ring - A.rgb * ring : A.rgb + ring;
             used = 3;
         }
+        else if (kind == 28) {     // Grad: a colour ramp (up to 16 stops sorted by position) along a line, about a point, around a point or as flame. p1 = (stops, cubic, type, repeat + 2 * pixel type), p2 = (start, end) in pixels, p3 = (amount, octaves, size), p4 = (spacing x, y, offset x, y)
+            const vec4 p1 = prog.d[at + 1], p2 = prog.d[at + 2], p3 = prog.d[at + 3], p4 = prog.d[at + 4];
+            const int cnt = int(p1.x + 0.5), gtype = int(p1.z + 0.5), flags = int(p1.w + 0.5);
+            const vec2 q = vec2(uv.x, 1.0 - uv.y) * fx.p[0].xy, rel = q - p2.xy, d = p2.zw - p2.xy;
+            const float len2 = max(dot(d, d), 1e-6);
+            float t;
+            if (gtype == 0) t = dot(rel, d) / len2;
+            else if (gtype == 1) t = length(rel) / sqrt(len2);
+            else if (gtype == 2) t = fract((atan(rel.y, rel.x) - atan(d.y, d.x)) / 6.2831853);
+            else {                                  // flame: the ramp along the line, torn by noise that grows with the amount
+                float n = 0.0, amp = 0.5;
+                vec2 np = (q - p4.zw) / max(p4.xy * 40.0, vec2(1.0));
+                for (int o2 = 0; o2 < 4; ++o2) { if (o2 >= int(p3.y + 0.5)) break; const vec2 ip = floor(np), fp = fract(np), w = fp * fp * (3.0 - 2.0 * fp); n += amp * mix(mix(fract(sin(dot(ip, vec2(12.9898, 78.233))) * 43758.5453), fract(sin(dot(ip + vec2(1, 0), vec2(12.9898, 78.233))) * 43758.5453), w.x), mix(fract(sin(dot(ip + vec2(0, 1), vec2(12.9898, 78.233))) * 43758.5453), fract(sin(dot(ip + vec2(1, 1), vec2(12.9898, 78.233))) * 43758.5453), w.x), w.y); np *= 2.0; amp *= 0.5; }
+                t = dot(rel, d) / len2 + (n - 0.5) * 2.0 * p3.x;
+            }
+            t = (flags & 1) != 0 ? fract(t) : clamp(t, 0.0, 1.0);
+            vec4 col = prog.d[at + 5];
+            const float firstPos = prog.d[at + 21].x;
+            if (t > firstPos) {
+                col = prog.d[at + 5 + cnt - 1];
+                for (int i = 0; i < 15; ++i) {
+                    if (i + 1 >= cnt) break;
+                    const float pa = prog.d[at + 21 + (i >> 2)][i & 3], pb = prog.d[at + 21 + ((i + 1) >> 2)][(i + 1) & 3];
+                    if (t <= pb) { float f = clamp((t - pa) / max(pb - pa, 1e-6), 0.0, 1.0); if (p1.y > 0.5) f = f * f * (3.0 - 2.0 * f); col = mix(prog.d[at + 5 + i], prog.d[at + 5 + i + 1], f); break; }
+                }
+            }
+            const int ptype = flags >> 1;
+            o = ptype == 0 ? vec4(col.rgb, 1.0) : ptype == 1 ? vec4(col.rgb * col.a, col.a) : col;
+            used = 25;
+        }
+        else if (kind == 29) {     // Convolution: an 11 x 11 matrix (row 0 at the top), p1 = (size, scale)
+            const vec4 p1 = prog.d[at + 1];
+            const int hw = int(p1.x + 0.5) / 2;
+            vec4 sum = vec4(0.0);
+            for (int j = -5; j <= 5; ++j) for (int i = -5; i <= 5; ++i) {
+                if (abs(i) > hw || abs(j) > hw) continue;
+                const int idx = (j + 5) * 11 + (i + 5);
+                sum += prog.d[at + 2 + (idx >> 2)][idx & 3] * textureLod(inputs[0], clamp(uv + vec2(i, j) / fx.p[0].xy, 0.0, 1.0), 0.0);
+            }
+            o = vec4(max(sum.rgb * p1.y, vec3(0.0)), A.a);
+            used = 33;
+        }
         if (matte >= 0) {      // Obey Matte: the matte picture's luminance * coverage, or its alpha when an extract made it; where the picture is empty (outside its image) nothing is masked
             const vec4 M = r[matte];
             const float cov = M.a > 1.5 ? M.a - 2.0 : M.a;

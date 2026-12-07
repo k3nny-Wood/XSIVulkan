@@ -336,6 +336,9 @@ static const OpDef kOps[] = {
     {"CompExtract", Kind::Pixel, 2, EvalPass, nullptr},            // the input, then the Combine Matte (not used)
     {"ColorPaste", Kind::Pixel, 2, EvalPass, nullptr},             // the background, then the matte the colour is pasted through
     {"Noise", Kind::Pixel, 1, EvalPass, nullptr},
+    {"Grad", Kind::Pixel, 1, EvalPass, nullptr},      // a generator: the picture on its input is not used
+    {"ConvolutionFilter", Kind::Neighbourhood, 1, nullptr, nullptr},
+    {"Convolution", Kind::Neighbourhood, 1, nullptr, nullptr},
     {"NewGrain", Kind::Pixel, 1, EvalPass, nullptr},
     {"FlareRing", Kind::Pixel, 1, EvalPass, nullptr},
     {"BitDepth", Kind::Pixel, 1, EvalPass, nullptr},               // a picture here has no bit depth of its own: passed through
@@ -748,6 +751,44 @@ int GpuProgramStep(const Node& n, float* out, int cap) {
             v4(1, 0.0f, n.Get("RScale", 0.02f), n.Get("GScale", 0.05f), n.Get("BScale", 0.12f));
             v4(2, n.Get("RWindowSize", 1.0f), n.Get("GWindowSize", 3.0f), n.Get("BWindowSize", 5.0f), 0);
         }
+        return count;
+    }
+    if (t == "Grad") {       // up to 16 colour stops (a stop with a position below 0 is unused), sorted by position
+        if (!need(24)) return 0;
+        out[0] = 28;
+        struct Stop { float pos, c[4]; } stops[16];
+        int cnt = 0;
+        for (int i = 0; i < 16; ++i) {
+            const std::string sfx = i == 0 ? "" : "#" + std::to_string(i);
+            const float pos = n.Get(("Pos" + std::to_string(i)).c_str(), i == 0 ? 0.0f : i == 1 ? 1.0f : -1.0f);
+            if (pos < 0.0f) continue;
+            const float dflt = i == 1 ? 1.0f : 0.0f;
+            stops[cnt++] = {pos, {n.Get(("R" + sfx).c_str(), dflt), n.Get(("G" + sfx).c_str(), dflt), n.Get(("B" + sfx).c_str(), dflt), n.Get(("A" + sfx).c_str(), 1.0f)}};
+        }
+        if (cnt == 0) { stops[0] = {0.0f, {0, 0, 0, 1}}; cnt = 1; }
+        if (cnt == 1) { stops[1] = stops[0]; stops[1].pos = 1.0f; cnt = 2; }
+        std::stable_sort(stops, stops + cnt, [](const Stop& a, const Stop& b) { return a.pos < b.pos; });
+        v4(1, float(cnt), n.Get("InterpType", 1.0f), n.Get("GradType", 0.0f), (n.Get("Repeat", 0.0f) != 0.0f ? 1.0f : 0.0f) + 2.0f * n.Get("PixelType", 1.0f));
+        v4(2, n.Get("posx", 0.0f), n.Get("posy", 0.0f), n.Get("posx#1", 359.5f), n.Get("posy#1", 287.5f));
+        v4(3, n.Get("Amount", 0.0f), n.Get("Octaves", 3.0f), n.Get("SizeControl", 100.0f), 0.0f);
+        v4(4, n.Get("sclx", 10.0f), n.Get("scly", 10.0f), n.Get("posx#2", 0.0f), n.Get("posy#2", 0.0f));
+        for (int i = 0; i < 16; ++i) v4(5 + i, i < cnt ? stops[i].c[0] : 0.0f, i < cnt ? stops[i].c[1] : 0.0f, i < cnt ? stops[i].c[2] : 0.0f, i < cnt ? stops[i].c[3] : 1.0f);
+        for (int i = 0; i < 16; ++i) out[4 * 21 + i] = i < cnt ? stops[i].pos : 2.0f;
+        return count;
+    }
+    if (t == "ConvolutionFilter" || t == "Convolution") {       // an 11 x 11 matrix, only the MatrixSize x MatrixSize part about the centre is used
+        if (!need(32)) return 0;
+        out[0] = 29;
+        const int size = (std::min)((std::max)(int(n.Get("MatrixSize", 3.0f) + 0.5f), 1), 11);
+        float sum = 0.0f;
+        for (int r = 0; r < 11; ++r) for (int c = 0; c < 11; ++c) {
+            const bool inside = std::abs(r - 5) <= size / 2 && std::abs(c - 5) <= size / 2;
+            const float w = inside ? n.Get(("Matrix" + std::to_string(r) + "_" + std::to_string(c)).c_str(), r == 5 && c == 5 ? 1.0f : 0.0f) : 0.0f;
+            out[4 * 2 + r * 11 + c] = w;
+            sum += w;
+        }
+        const bool normalise = n.Get("Normalise", 1.0f) != 0.0f;
+        v4(1, float(size), normalise && std::fabs(sum) > 1e-6f ? 1.0f / sum : 1.0f, 0.0f, 0.0f);
         return count;
     }
     if (t == "FlareRing") {
