@@ -83,7 +83,7 @@ XsiVulkan mode.
   see masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
   picture's alpha channel through its Alpha output, its grey through its Color output (so a picture of its own makes
   the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).
-  Not yet: volume attenuation, clearcoat, sheen, anisotropy, texture transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
+  Not yet: volume attenuation, texture transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
   as white.
 - **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
 - **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
@@ -119,8 +119,11 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   alpha). The pictures use the same texture coordinates, and changing a setting makes the texture again.
   Softimage's Color to Scalar converter between a colour node and roughness or metallic is passed through; the colour
   counts by its brightness, as in Cycles.
-- Not read: other Cycles shaders and shader mixes, procedural textures, mapping nodes, bump, coat, sheen, thin film, alpha,
-  anisotropy, images on other settings, normal map strength.
+- Also read: the Principled BSDF's **Coat**, **Sheen** and **Anisotropic** inputs (the same clearcoat, sheen and anisotropy as the Vulkan PBR
+  node above), **Alpha** (below 1, or an image wired to it, blends), a picture on the **emission colour**, and the green or blue of a
+  picture split by a **Separate Color** node for roughness or metallic (glTF's packed picture).
+- Not read: other Cycles shaders and shader mixes, procedural textures, mapping nodes, bump, thin film, pictures on the coat, sheen
+  and anisotropy inputs, images on other settings, normal map strength.
 - Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
   some of the light from the front leaves at the far side (so thin red parts look darker and bluer), and light falling
   on the far side comes through, red farthest. Both follow curves fitted to Cycles random walk renders of slabs, using

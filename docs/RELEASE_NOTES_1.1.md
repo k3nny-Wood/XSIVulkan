@@ -30,12 +30,35 @@ for blurs / filters / warps.
 NURBS surfaces are drawn with Softimage's own tessellation and smooth normals (also across the seam of an open surface), and follow the
 curve or surface while you edit it. 1.0 skipped them.
 
+## New: Vulkan PBR node follows glTF 2.0
+
+The **Vulkan PBR** render tree node (XsiVulkan > Vulkan PBR) now uses glTF's metallic-roughness model and its input names.
+
+- **Base inputs:** Normal map with *Normal scale*, Ambient occlusion with *Occlusion strength*, **Emissive** (colour or picture) with
+  *Emissive strength*, and a **Packed map** for glTF's occlusion / roughness / metallic picture. *Albedo tint* multiplies a picture on Albedo.
+- **Extensions:** IOR, Specular and Specular color, Transmission (glass).
+- **Layers on the base:** **Clearcoat** (own roughness, IOR and tint: a second highlight and mirror over the base), **Sheen** (colour and
+  roughness: a soft glow at grazing angles, for cloth) and **Anisotropy** (strength and rotation: highlights stretch along the surface, for
+  brushed metal). Pictures for these three (clearcoat normal, sheen colour, anisotropy direction) are not read.
+- **Alpha:** *Alpha mode* opaque, mask or blend, with *Opacity* and *Alpha cutoff*. Mask cuts out texels, also from shadows; blend shows
+  the surface over what is behind it (one layer, shared with glass; blended surfaces cast no shadow). The alpha comes from the albedo
+  picture or a picture of its own.
+- Not done: volume attenuation, texture transforms.
+
+## New: more of Cycles materials is read
+
+- The Cycles **Principled BSDF's Coat, Sheen and Anisotropic inputs** now show in the viewport (the same clearcoat, sheen and anisotropy
+  as above), and so does **Alpha**: below 1, or an image wired to it, the surface blends.
+- A picture on the **emission colour** is read (it used to count as flat white, so whole models glowed).
+- Roughness or metallic coming through a **Separate Color** node now reads the green or blue of the picture (glTF's packed picture),
+  not its red.
+- Still not read: other Cycles shaders and mixes, procedural textures, mapping nodes, bump, thin film, pictures on coat / sheen / anisotropy.
+
 ## Also in this version
 
-- The viewport frees its copy of the scene when no view draws, and leaves no temporary files behind.
-- Alpha mask and blend, glTF 2.0 inputs on the Vulkan PBR node, one texture shared between clips using the same file, Separate Color
-  channels and emission pictures in Cycles materials, and clearcoat, sheen and anisotropy in the PBR shader.
-  (Several of these were added after the 1.0 tag on 2 December, so your copy of 1.0 may already have some of them.)
+- **Memory and speed:** clips that show the same picture file share one texture (a hallway of 186 materials over 24 pictures loads in
+  2.6 s instead of 40 s and no longer runs the video memory out). The viewport frees its copy of the scene after 30 s with no XsiVulkan
+  view drawing, and leaves no temporary files behind (the rewritten FBX copies for Quixel Bridge imports are deleted at once).
 
 ## Unchanged
 
