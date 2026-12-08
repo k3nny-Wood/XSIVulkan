@@ -28,7 +28,7 @@ REMOVE
 GOOD TO KNOW
   - No Softimage file is changed. Scenes keep their settings in properties on the scene root (XsiVk...); a scene
     opened without the add-on simply ignores them.
-  - Only polygon meshes are drawn by the add-on. Everything else is drawn by Softimage on top.
+  - Only polygon meshes and NURBS surfaces are drawn by the add-on. Everything else is drawn by Softimage on top.
   - Provided as is, without warranty. Please report what looks wrong.
 
 Source: https://github.com/k3nny-Wood/XSIVulkan
