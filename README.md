@@ -146,7 +146,8 @@ outline, shadows, occlusion and reflections follow the relief.
 - **Cycles materials:** a **cycDisplacement** node wired to the material's **Normal (bump map) port** (not its
   Displacement port, which Sycles does not read). Height, Midlevel, Scale and Space are used. As in Cycles, a mesh is
   only split when its **CyclesMesh** property (Subdivision Type) or its render subdivision level asks for it; without
-  either, its own points are moved. Bump only as the displacement method in the Cycles options shows no displacement.
+  either, its own points are moved. With the displacement method of the Cycles options set to Bump, the view shows no
+  displacement (nor the bump Cycles makes of it).
 - **Vulkan PBR node:** set **Displacement** to 1. **Displacement depth** is then a distance in the object's units and
   **Height that does not move** is the midlevel.
 - **How fine:** until a triangle's edge is about two texels of the height picture, up to the most triangles a mesh set

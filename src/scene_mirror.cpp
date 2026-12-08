@@ -1201,20 +1201,24 @@ long SubdivisionOf(const X3DObject& o) {
     return level.IsEmpty() ? 0 : (std::min)((std::max)(long(LONG(level)), 0l), 6l);
 }
 
-// How often Cycles splits a mesh it displaces: as its CyclesMesh property or its render subdivision says. Without
-// either it moves the mesh's own points only, and so does the viewport.
-int CyclesSplits(const X3DObject& o) {
-    const Property mesh(o.GetProperties().GetItem(L"CyclesMesh"));
-    if (mesh.IsValid()) {
-        const CValue type = mesh.GetParameterValue(L"subdiv_type"), level = mesh.GetParameterValue(L"subdiv_max_level");
-        if (!type.IsEmpty() && LONG(type) != 0) return level.IsEmpty() ? 8 : (std::min)((std::max)(int(LONG(level)), 0), 8);
-    }
+// How often to split a mesh that Cycles displaces: as often as Cycles splits each of the mesh's own edges (what its
+// CyclesMesh property says, else the render subdivision level), less the viewport's subdivision, which the mesh here
+// already has. Without either Cycles moves the mesh's own points only, and so does the viewport.
+int CyclesSplits(const X3DObject& o, long shown) {
+    long levels = 0;
     CRef found;
     found.Set(o.GetFullName() + L".geomapprox");
     const Property approximation(found);
-    if (!approximation.IsValid()) return 0;
-    const CValue level = approximation.GetParameterValue(L"gapproxmordl");
-    return level.IsEmpty() ? 0 : (std::min)((std::max)(int(LONG(level)), 0), 8);
+    if (approximation.IsValid()) {
+        const CValue level = approximation.GetParameterValue(L"gapproxmordrsl");
+        if (!level.IsEmpty()) levels = LONG(level);
+    }
+    const Property mesh(o.GetProperties().GetItem(L"CyclesMesh"));
+    if (mesh.IsValid()) {
+        const CValue type = mesh.GetParameterValue(L"subdiv_type"), level = mesh.GetParameterValue(L"subdiv_max_level");
+        if (!type.IsEmpty() && LONG(type) != 0 && !level.IsEmpty()) levels = LONG(level);
+    }
+    return int((std::min)((std::max)(levels - shown, 0l), 8l));
 }
 
 // A duplicated mesh with user normals (imported FBX files have them) gives wrong normals, many pointing straight up,
@@ -1450,7 +1454,7 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
                         const double mean = (std::fabs(size.GetX()) + std::fabs(size.GetY()) + std::fabs(size.GetZ())) / 3.0;
                         if (mean > 1e-9) range.how.scale = float(range.how.scale / mean);
                     }
-                    most = (std::max)(most, info.displaceCycles ? CyclesSplits(e.object) : 8);
+                    most = (std::max)(most, info.displaceCycles ? CyclesSplits(e.object, e.subdivision) : 8);
                     displaced = true;
                 }
             }
