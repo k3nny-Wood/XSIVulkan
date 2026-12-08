@@ -11,12 +11,16 @@ layout(set = 0, binding = 5) uniform sampler2D aoMap;
 layout(set = 0, binding = 6) uniform sampler2D heightMap;
 layout(set = 0, binding = 7) uniform sampler2D emissiveMap;
 layout(set = 0, binding = 8) uniform sampler2D alphaMap;       // where the alpha comes from (the albedo picture unless another is wired)
+layout(set = 0, binding = 9) uniform sampler2D maskMap;         // where the upper layer shows (white)
+layout(set = 0, binding = 10) uniform sampler2D baseMapB;
+layout(set = 0, binding = 11) uniform sampler2D normalMapB;
+layout(set = 0, binding = 12) uniform sampler2D roughnessMapB;
 #include "scene.glsl"
 #include "shadow.glsl"
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
 // maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
 // glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
@@ -290,26 +294,43 @@ void main() {
         const bool hasNormal = mod(flags, 2.0) > 0.5, invert = mod(flags, 4.0) > 1.5, hasHeight = flags > 3.5;
         const vec2 uv = hasHeight && pc.n2.w > 0.0 ? parallax(n, t, b, toEye, pc.n2.w, dx, dy) : vUV;
         const Extra extra = extras[vItem];
-        if (hasNormal) { vec3 m = textureGrad(normalMap, uv, dx, dy).xyz * 2.0 - 1.0; m.xy *= extra.maps.y; n = tilt(n, t, b, m, invert); }
-        const vec4 baseTexel = textureGrad(baseMap, uv, dx, dy);
-        const vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb, 0.0, 1.0));
-        const vec4 alphaTexel = textureGrad(alphaMap, uv, dx, dy);
+        // the pictures lie on the UVs by their tiling; where there are two layers the mask says which shows
+        const vec2 uvA = uv * extra.tile.xy + extra.tile.zw, dxA = dx * extra.tile.xy, dyA = dy * extra.tile.xy;
+        const vec2 uvB = uv * extra.tileB.xy + extra.tileB.zw, dxB = dx * extra.tileB.xy, dyB = dy * extra.tileB.xy;
+        const float where = extra.layers.x > 0.5 ? textureGrad(maskMap, uv * extra.tileMask.xy + extra.tileMask.zw, dx * extra.tileMask.xy, dy * extra.tileMask.xy).r : 0.0;
+        if (hasNormal) {
+            vec3 m = textureGrad(normalMap, uvA, dxA, dyA).xyz * 2.0 - 1.0;
+            m.xy *= sign(extra.tile.xy);   // a mirrored tiling leans the other way
+            if (extra.layers.z > 0.5) {
+                vec3 above = textureGrad(normalMapB, uvB, dxB, dyB).xyz * 2.0 - 1.0;
+                above.xy *= sign(extra.tileB.xy);
+                m = mix(m, above, where);
+            }
+            m.xy *= extra.maps.y;
+            n = tilt(n, t, b, m, invert);
+        }
+        const vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
+        vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb, 0.0, 1.0));
+        if (extra.layers.y > 0.5) albedo = mix(albedo, toLinear(clamp(textureGrad(baseMapB, uvB, dxB, dyB).rgb * pc.color.rgb, 0.0, 1.0)), where);
+        const vec4 alphaTexel = textureGrad(alphaMap, uvA, dxA, dyA);
         const bool greyAlpha = (int(extras[vItem].maps.z + 0.5) & 8) != 0;
         const float mode = extras[vItem].glass.z, alpha = clamp(extras[vItem].maps.w * (greyAlpha ? (alphaTexel.r + alphaTexel.g + alphaTexel.b) / 3.0 : alphaTexel.a), 0.0, 1.0);
         if (mode > 0.5 && mode < 1.5 && alpha < extras[vItem].glass.w) discard;   // alpha mask
         const bool blend = mode > 1.5;
         const int packedBits = int(extra.maps.z + 0.5) & 7;
-        const vec3 rough = textureGrad(roughnessMap, uv, dx, dy).rgb, metal = textureGrad(metallicMap, uv, dx, dy).rgb;
+        vec3 rough = textureGrad(roughnessMap, uvA, dxA, dyA).rgb;
+        if (extra.layers.w > 0.5) rough = mix(rough, textureGrad(roughnessMapB, uvB, dxB, dyB).rgb, where);
+        const vec3 metal = textureGrad(metallicMap, uvA, dxA, dyA).rgb;
         const float roughness = clamp(pc.n0.w * ((packedBits & 2) != 0 ? rough.g : rough.r), 0.045, 1.0);
         const float metallic = clamp(pc.n1.w * ((packedBits & 4) != 0 ? metal.b : metal.r), 0.0, 1.0);
-        const float ao = mix(1.0, textureGrad(aoMap, uv, dx, dy).r, extra.maps.x);
+        const float ao = mix(1.0, textureGrad(aoMap, uvA, dxA, dyA).r, extra.maps.x);
         const vec3 f0 = mix(0.04 * max(1.0 + extra.radius.w, 0.0) * max(1.0 - extra.shade.rgb, 0.0), albedo, metallic);
         gCoat = extra.coat.x; gCoatRough = extra.coat.y; gCoatTint = extra.coatTint.rgb;
         { const float c = (max(extra.coat.z, 1.0) - 1.0) / (max(extra.coat.z, 1.0) + 1.0); gCoatF0 = c * c; }
         gSheen = extra.sheen.x; gSheenRough = extra.sheen.y; gSheenTint = extra.sheenTint.rgb;
         gAniso = extra.sheen.z; gAnisoTurn = extra.sheen.w; gT = t;
         vec3 diffuse, weight;
-        vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uv, dx, dy).rgb);
+        vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uvA, dxA, dyA).rgb);
         const float through = blend ? 1.0 - alpha : seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;
         if (blend) { colour *= alpha; weight *= alpha; }   // the light the surface gives off counts by its alpha, as does its diffuse light below
         const float amount = seeThrough ? 0.0 : clamp(extra.scatter.a, 0.0, 1.0);

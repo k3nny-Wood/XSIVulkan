@@ -5,33 +5,47 @@
 // other UVs or another material both work out the average of the two.
 #include "split.glsl"
 
-float Value(uint m, uint level, ivec2 at) {
-    uvec4 l = push.settings.material[m].level[level];
+float Value(uint m, uint k, uint level, ivec2 at) {
+    uvec4 l = push.settings.material[m].layer[k].level[level];
     ivec2 size = ivec2(l.xy);
     at = ((at % size) + size) % size;
-    return push.settings.material[m].heights.h[l.z + uint(at.y) * l.x + uint(at.x)];
+    return push.settings.material[m].layer[k].heights.h[l.z + uint(at.y) * l.x + uint(at.x)];
 }
 
 // as HeightMap::Sample
-float Sample(uint m, vec2 uv, uint level) {
-    vec2 p = fract(uv) * vec2(push.settings.material[m].level[level].xy) - 0.5;
+float Sample(uint m, uint k, vec2 uv, uint level) {
+    vec2 p = fract(uv) * vec2(push.settings.material[m].layer[k].level[level].xy) - 0.5;
     ivec2 low = ivec2(floor(p));
     vec2 f = p - floor(p);
-    float below = mix(Value(m, level, low), Value(m, level, low + ivec2(1, 0)), f.x);
-    float above = mix(Value(m, level, low + ivec2(0, 1)), Value(m, level, low + ivec2(1, 1)), f.x);
+    float below = mix(Value(m, k, level, low), Value(m, k, level, low + ivec2(1, 0)), f.x);
+    float above = mix(Value(m, k, level, low + ivec2(0, 1)), Value(m, k, level, low + ivec2(1, 1)), f.x);
     return mix(below, above, f.y);
+}
+
+// one picture at the mesh's UVs, `lod` halvings from the finer layer's texels
+float Layer(uint m, uint k, vec2 uv, float lod) {
+    uint levels = push.settings.material[m].layer[k].levels;
+    float l = clamp(lod + push.settings.material[m].layer[k].bias, 0.0, float(levels - 1u));
+    uint level = uint(l);
+    vec4 tile = push.settings.material[m].layer[k].tile;
+    vec2 at = uv * tile.xy + tile.zw;
+    float h = Sample(m, k, at, level);
+    if (l > float(level)) h = mix(h, Sample(m, k, at, level + 1u), l - float(level));
+    return h;
+}
+
+// as Displacement::Sample
+float Height(uint m, vec2 uv, float lod) {
+    float h = Layer(m, 0u, uv, lod);
+    if (push.settings.material[m].blended == 0u) return h;
+    return mix(h, Layer(m, 1u, uv, lod), clamp(Layer(m, 2u, uv, lod), 0.0, 1.0));
 }
 
 // how far the point moves by material m at these UVs, when the points around it are `apart` texels apart
 float Moved(uint m, vec2 uv, float apart) {
     float scale = push.settings.material[m].scale, midlevel = push.settings.material[m].midlevel;
     if (push.settings.material[m].picture == 0u || scale == 0.0) return midlevel * scale;   // (a number: see gpu_split.inc)
-    uint levels = push.settings.material[m].levels;
-    float lod = clamp(log2(apart), 0.0, float(levels - 1u));
-    uint level = uint(lod);
-    float h = Sample(m, uv, level);
-    if (level + 1u < levels) h = mix(h, Sample(m, uv, level + 1u), lod - float(level));
-    return (h - midlevel) * scale;
+    return (Height(m, uv, log2(apart)) - midlevel) * scale;
 }
 
 void main() {
@@ -76,12 +90,11 @@ void main() {
         if (!found) move = Moved(m, c.uv, apart);
         vec3 p = c.p + Unpack(c.d) * move;
         if (push.settings.material[m].picture != 0u && scale != 0.0) {
-            // the new normal, from the picture's slope
-            uint levels = push.settings.material[m].levels;
-            uint level = uint(clamp(log2(apart), 0.0, float(levels - 1u)));
-            vec2 step = 1.0 / vec2(push.settings.material[m].level[level].xy);
-            float du = (Sample(m, c.uv + vec2(step.x, 0.0), level) - Sample(m, c.uv - vec2(step.x, 0.0), level)) / (2.0 * step.x);
-            float dv = (Sample(m, c.uv + vec2(0.0, step.y), level) - Sample(m, c.uv - vec2(0.0, step.y), level)) / (2.0 * step.y);
+            // the new normal, from the height's slope
+            float lod = float(uint(clamp(log2(apart), 0.0, 14.0)));
+            vec2 step = exp2(lod) / push.settings.material[m].texels;
+            float du = (Height(m, c.uv + vec2(step.x, 0.0), lod) - Height(m, c.uv - vec2(step.x, 0.0), lod)) / (2.0 * step.x);
+            float dv = (Height(m, c.uv + vec2(0.0, step.y), lod) - Height(m, c.uv - vec2(0.0, step.y), lod)) / (2.0 * step.y);
             vec3 slope = du * base.u + dv * base.v;
             slope -= n * dot(slope, n);
             n = normalize(n - scale * slope);

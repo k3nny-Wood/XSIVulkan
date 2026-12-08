@@ -47,6 +47,45 @@ float HeightMap::Sample(float u, float v, int level) const {
     return below * (1.0f - ty) + above * ty;
 }
 
+void Displacement::Texels(float size[2]) const {
+    size[0] = size[1] = 1.0f;
+    if (!map || map->levels.empty()) return;
+    size[0] = map->levels[0].width * std::fabs(tile[0]);
+    size[1] = map->levels[0].height * std::fabs(tile[1]);
+    if (!Blended()) return;
+    size[0] = (std::max)(size[0], mapB->levels[0].width * std::fabs(tileB[0]));
+    size[1] = (std::max)(size[1], mapB->levels[0].height * std::fabs(tileB[1]));
+}
+
+float Displacement::Bias(const HeightMap& picture, const float tiling[4]) const {
+    float size[2];
+    Texels(size);
+    const float own = (std::max)(picture.levels[0].width * std::fabs(tiling[0]), picture.levels[0].height * std::fabs(tiling[1]));
+    const float finest = (std::max)(size[0], size[1]);
+    return own > 0.0f && finest > 0.0f ? std::log2(own / finest) : 0.0f;
+}
+
+float Displacement::Sample(float u, float v, float lod) const {
+    if (!map || map->levels.empty()) return height;
+    auto read = [&](const HeightMap& picture, const float tiling[4]) {
+        const float l = (std::min)((std::max)(lod + Bias(picture, tiling), 0.0f), float(picture.levels.size() - 1));
+        const int level = int(l);
+        const float x = u * tiling[0] + tiling[2], y = v * tiling[1] + tiling[3];
+        float h = picture.Sample(x, y, level);
+        if (l > float(level)) h += (picture.Sample(x, y, level + 1) - h) * (l - float(level));
+        return h;
+    };
+    const float a = read(*map, tile);
+    if (!Blended()) return a;
+    const float where = (std::min)((std::max)(read(*mask, tileMask), 0.0f), 1.0f);
+    return a + (read(*mapB, tileB) - a) * where;
+}
+
+bool Displacement::Same(const Displacement& o) const {
+    return on == o.on && map == o.map && mapB == o.mapB && mask == o.mask && scale == o.scale && midlevel == o.midlevel && height == o.height
+           && std::equal(tile, tile + 4, o.tile) && std::equal(tileB, tileB + 4, o.tileB) && std::equal(tileMask, tileMask + 4, o.tileMask);
+}
+
 namespace {
 
 // A hash table of pairs of numbers, flat in memory: several times quicker than the standard one, and the splitting is
@@ -186,10 +225,10 @@ void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indi
     auto key = [](uint32_t a, uint32_t b) { if (a > b) std::swap(a, b); return uint64_t(a) << 32 | b; };
     float pixels = (std::max)(view.pixels, 0.5f);
     // how much an edge wants to be split: above 1 it does
-    auto wish = [&](uint32_t a, uint32_t b, const HeightMap& map, float& nearest) {
+    auto wish = [&](uint32_t a, uint32_t b, const float texels[2], float& nearest) {
         const float* p = &at[size_t(a) * 5];
         const float* q = &at[size_t(b) * 5];
-        const float du = (q[3] - p[3]) * map.levels[0].width, dv = (q[4] - p[4]) * map.levels[0].height;
+        const float du = (q[3] - p[3]) * texels[0], dv = (q[4] - p[4]) * texels[1];
         float want = std::sqrt(du * du + dv * dv) / 3.0f;   // three texels: the diagonals of a grid two apart
         if (!view.on || !(want > 1.0f)) return want;
         const float x = 0.5f * (p[0] + q[0]), y = 0.5f * (p[1] + q[1]), z = 0.5f * (p[2] + q[2]);
@@ -216,12 +255,14 @@ void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indi
         for (size_t r = 0; r < ranges.size(); ++r) {
             const std::vector<uint32_t>& list = active[r];
             const bool picture = pictured(r);
+            float texels[2];
+            ranges[r].how.Texels(texels);
             std::vector<double> sum(Pieces(list.size() / 3), 0.0);
             std::vector<float> nearest(sum.size(), 1e30f);
             InPieces(list.size() / 3, [&](size_t piece, size_t begin, size_t stop) {
                 for (size_t t = begin * 3; t < stop * 3; t += 3) {
                     float want = 1.0f;
-                    if (picture) for (int k = 0; k < 3; ++k) want = (std::max)(want, wish(list[t + k], list[t + (k + 1) % 3], *ranges[r].how.map, nearest[piece]));
+                    if (picture) for (int k = 0; k < 3; ++k) want = (std::max)(want, wish(list[t + k], list[t + (k + 1) % 3], texels, nearest[piece]));
                     if (std::isfinite(want)) sum[piece] += double((std::min)(want, 256.0f)) * (std::min)(want, 256.0f);
                 }
             });
@@ -239,13 +280,14 @@ void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indi
         std::vector<PairTable<Edge>> edges(kShards, PairTable<Edge>(8));
         for (size_t r = 0; r < ranges.size(); ++r) {
             if (!pictured(r)) continue;
-            const HeightMap& map = *ranges[r].how.map;
+            float texels[2];
+            ranges[r].how.Texels(texels);
             const std::vector<uint32_t>& list = active[r];
             std::vector<float> nearest(Pieces(list.size() / 3), 1e30f);
             const Binned<Wanted> found(list.size() / 3, [&](size_t triangle, auto give) {
                 for (int k = 0; k < 3; ++k) {
                     const uint32_t a = list[triangle * 3 + k], b = list[triangle * 3 + (k + 1) % 3];
-                    const float want = wish(a, b, map, nearest[triangle / kPiece]);
+                    const float want = wish(a, b, texels, nearest[triangle / kPiece]);
                     if (want > 1.0f) give(Wanted{key(out.weld[a], out.weld[b]), want});
                 }
             });
@@ -441,13 +483,15 @@ float DisplacePixels(const float* base, uint32_t nodes, const uint32_t* indices,
         for (const DisplaceRange& r : ranges) {
             const Displacement& how = r.how;
             const bool picture = how.on && how.scale != 0.0f && how.map && !how.map->levels.empty();
+            float texels[2];
+            how.Texels(texels);
             for (size_t t = r.first; t + 2 < size_t(r.first) + r.count && t + 2 < indexCount; t += 3) {
                 float most = 1.0f;
                 for (int k = 0; picture && k < 3; ++k) {
                     if (indices[t + k] >= nodes || indices[t + (k + 1) % 3] >= nodes) continue;
                     const float* p = base + size_t(indices[t + k]) * 8;
                     const float* q = base + size_t(indices[t + (k + 1) % 3]) * 8;
-                    const float du = (q[6] - p[6]) * how.map->levels[0].width, dv = (q[7] - p[7]) * how.map->levels[0].height;
+                    const float du = (q[6] - p[6]) * texels[0], dv = (q[7] - p[7]) * texels[1];
                     float want = std::sqrt(du * du + dv * dv) / 3.0f;
                     const float x = 0.5f * (p[0] + q[0]), y = 0.5f * (p[1] + q[1]), z = 0.5f * (p[2] + q[2]);
                     const float dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2], length = std::sqrt(dx * dx + dy * dy + dz * dz);
@@ -492,12 +536,14 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
         const Displacement& how = ranges[r].how;
         const size_t first = split.ranges[r].first, end = (std::min)(first + split.ranges[r].count, split.indices.size());
         const bool picture = how.on && how.map && !how.map->levels.empty();
+        float texels[2];
+        how.Texels(texels);
         if (picture)
             for (size_t t = first; t + 2 < end; t += 3)
                 for (int k = 0; k < 3; ++k) {
                     const uint32_t a = split.indices[t + k], b = split.indices[t + (k + 1) % 3];
-                    const float du = (out[size_t(b) * 8 + 6] - out[size_t(a) * 8 + 6]) * how.map->levels[0].width;
-                    const float dv = (out[size_t(b) * 8 + 7] - out[size_t(a) * 8 + 7]) * how.map->levels[0].height;
+                    const float du = (out[size_t(b) * 8 + 6] - out[size_t(a) * 8 + 6]) * texels[0];
+                    const float dv = (out[size_t(b) * 8 + 7] - out[size_t(a) * 8 + 7]) * texels[1];
                     const float length = std::sqrt(du * du + dv * dv);
                     spacing[a] += length; spacing[b] += length; ++edgesAt[a]; ++edgesAt[b];
                 }
@@ -516,7 +562,7 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
                     if (picture) {   // a copy of the picture whose texels are about as far apart as the points: no stray spikes
                         int mip = 0;
                         for (float e = edgesAt[n] ? spacing[n] / float(edgesAt[n]) : 0.0f; e >= 2.0f && std::isfinite(e); e *= 0.5f) ++mip;
-                        h = how.map->Sample(out[size_t(n) * 8 + 6], out[size_t(n) * 8 + 7], mip);
+                        h = how.Sample(out[size_t(n) * 8 + 6], out[size_t(n) * 8 + 7], float(mip));
                     }
                     moves[i] = (h - how.midlevel) * how.scale;
                 }

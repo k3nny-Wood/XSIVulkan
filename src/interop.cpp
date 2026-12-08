@@ -64,8 +64,8 @@ struct LightBlock {   // std140, as in scene.glsl
     float contact[4], sun[4];
 };
 constexpr uint32_t kRayTextures = 256;
-struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4]; };   // as in mesh.frag
-constexpr int kMaps = 9;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha
+struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
+constexpr int kMaps = 13;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha; mask, and the upper layer's base, normal, roughness
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 12;
 constexpr uint32_t kFxInputs = 6;
@@ -1413,10 +1413,12 @@ void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const floa
         Push pc{};
         Multiply(to, d.model, pc.mvp);
         if (masked) {   // the base picture's alpha decides
-            const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture, 0, 0, 0, 0, 0, 0, 0, 0});
+            const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture});
             if (!maps) continue;
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
             pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
+            for (int k = 0; k < 3; ++k) pc.normal[0][k] = d.tile[k];
+            pc.normal[1][0] = d.tile[3];
         }
         vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         const VkDeviceSize zero = 0;
@@ -1954,6 +1956,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         for (int k = 0; k < 3; ++k) { e.coatTint[k] = d.coatTint[k]; e.sheenTint[k] = d.sheenTint[k]; }
         e.coatTint[3] = e.sheenTint[3] = 0.0f;
         for (int k = 0; k < 3; ++k) e.shade[k] = d.specularShade[k];
+        std::memcpy(e.tile, d.tile, sizeof e.tile); std::memcpy(e.tileB, d.tileB, sizeof e.tileB); std::memcpy(e.tileMask, d.tileMask, sizeof e.tileMask);
+        const bool layered = d.mask && S.textures.count(d.mask);
+        auto upper = [&](uint32_t id) { return layered && id && S.textures.count(id) ? 1.0f : 0.0f; };
+        e.layers[0] = layered ? 1.0f : 0.0f; e.layers[1] = upper(d.textureB); e.layers[2] = upper(d.normalB); e.layers[3] = upper(d.roughnessB);
         e.maps[0] = d.aoStrength; e.maps[1] = d.normalScale; e.maps[2] = float(d.packedMaps | (d.alphaGrey ? 8 : 0));
         scatters = scatters || (!through && d.pbr && d.subsurface > 0.0f && (d.subsurfaceRadius[0] > 0.0f || d.subsurfaceRadius[1] > 0.0f || d.subsurfaceRadius[2] > 0.0f));
     }
@@ -2068,7 +2074,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
             if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
             const bool bumped = d.normalMap && S.textures.count(d.normalMap) && (d.pbr || d.color[3] > 0.5f);
-            const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap, d.alphaMap ? d.alphaMap : d.texture});
+            const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap, d.alphaMap ? d.alphaMap : d.texture,
+                                                       d.mask, d.textureB, d.normalB, d.roughnessB});
             if (!maps) continue;
             vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
             if (d.pbr) {

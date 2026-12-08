@@ -167,6 +167,10 @@ struct MaterialInfo {
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
     float subsurfaceColor[3] = {-1, 0, 0}, subsurfaceRadius[3] = {0, 0, 0}, emission[3] = {0, 0, 0};
     std::wstring uvName;
+    // how the pictures lie on the UVs (a Mapping node: u * tile[0] + tile[2], v * tile[1] + tile[3]), and a second
+    // layer of them blended in where the mask is white
+    float tile[4] = {1, 1, 0, 0}, tileB[4] = {1, 1, 0, 0}, tileMask[4] = {1, 1, 0, 0};
+    uint32_t mask = 0, textureB = 0, normalB = 0, roughnessB = 0;
     // true displacement: from a Cycles Displacement node, or the PBR node set to it
     Displacement displacement;
     bool displaceCycles = false, displaceWorld = false;
@@ -175,6 +179,10 @@ std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whe
 std::map<std::wstring, uint32_t> g_textures;        // by clip and file: loaded once (0 = could not be read)
 uint32_t g_nextTexture = 1;
 std::set<uint32_t> g_reportedMaterials;
+std::vector<std::string> g_warnings;   // what the material being read has that the viewport does not follow
+std::set<std::string> g_warned;        // ... and what has been said already
+
+void Warn(std::string& text, const std::string& what) { text += "; " + what; g_warnings.push_back(what); }
 std::map<std::wstring, std::shared_ptr<const HeightMap>> g_heights;   // by clip and file: read once (empty = could not be)
 std::set<uint32_t> g_leftOut;   // what the view of the latest redraw has not isolated
 
@@ -363,44 +371,6 @@ Shader ShaderBehind(const CRef& source) {
 
 bool FindNormalClip(const CRef& source, bool inside, int depth, CRef& found);
 
-// A Cycles Displacement node on the material's Normal (bump map) port, which is where Sycles reads displacement from.
-void DisplacementOf(const Material& material, MaterialInfo& info, std::string& text) {
-    CRef source;
-    CParameterRefArray& params = material.GetParameters();
-    for (LONG i = 0; i < params.GetCount(); ++i) {
-        const Parameter p(params[i]);
-        if (std::string(p.GetScriptName().GetAsciiString()) == "normal") { source = p.GetSource(); break; }
-    }
-    Shader shader = ShaderBehind(source);
-    for (int pass = 0; pass < 3 && shader.IsValid() && ProgramOf(shader).find("cyclesdisplacement") == std::string::npos; ++pass) {   // past a type converter
-        CRef next;
-        CParameterRefArray& own = shader.GetParameters();
-        for (LONG i = 0; i < own.GetCount() && !next.IsValid(); ++i) next = Parameter(own[i]).GetSource();
-        shader = ProgramOf(shader).find("converter") != std::string::npos || ProgramOf(shader).find("_to_") != std::string::npos ? ShaderBehind(next) : Shader();
-    }
-    if (!shader.IsValid() || ProgramOf(shader).find("cyclesdisplacement") == std::string::npos) return;
-    Displacement d;
-    d.scale = 1.0f;
-    CParameterRefArray& inputs = shader.GetParameters();
-    for (LONG i = 0; i < inputs.GetCount(); ++i) {
-        const Parameter p(inputs[i]);
-        const std::string name = p.GetScriptName().GetAsciiString();
-        if (name == "Midlevel") d.midlevel = float(double(p.GetValue()));
-        else if (name == "Scale") d.scale = float(double(p.GetValue()));
-        else if (name == "Space") info.displaceWorld = CString(p.GetValue()) == L"world";
-        else if (name == "Height") {
-            if (!p.GetSource().IsValid()) { d.height = float(double(p.GetValue())); continue; }
-            CRef clipRef;
-            if (FindNormalClip(p.GetSource(), true, 0, clipRef)) { ImageClip2 clip(clipRef); d.map = LoadHeight(clip, text); }
-            if (!d.map) { text += "; displacement height is wired to something without a readable image"; return; }
-        }
-    }
-    d.on = true;
-    info.displacement = d;
-    info.displaceCycles = true;
-    text += "; displacement " + std::to_string(d.scale) + (d.map ? " by an image" : " by a number");
-}
-
 // The Strength of the normal map node found on the way from a Normal input (1 when it has none).
 bool NormalStrength(const CRef& source, int depth, float& strength) {
     const Shader shader = ShaderBehind(source);
@@ -421,7 +391,11 @@ bool NormalStrength(const CRef& source, int depth, float& strength) {
 std::string ShiftOf(const MaterialInfo& info) {
     const Displacement& d = info.displacement;
     if (!d.on) return std::string();
+    std::string layers;
+    for (const float* tile : {d.tile, d.tileB, d.tileMask})
+        for (int k = 0; k < 4; ++k) layers += " " + std::to_string(tile[k]);
     return std::to_string(d.height) + " " + std::to_string(d.midlevel) + " " + std::to_string(d.scale) + " " + std::to_string(reinterpret_cast<uintptr_t>(d.map.get()))
+        + " " + std::to_string(reinterpret_cast<uintptr_t>(d.mapB.get())) + " " + std::to_string(reinterpret_cast<uintptr_t>(d.mask.get())) + layers
         + (info.displaceWorld ? " world" : "") + (info.displaceCycles ? " cycles" : "");
 }
 
@@ -734,6 +708,255 @@ void MixOf(const Shader& shader, const Parameter& p, bool colour, uint32_t& map,
     text += "; " + name + " from colour nodes " + std::to_string(w) + "x" + std::to_string(h) + notes;
 }
 
+char SplitOutput(const CRef& source);
+
+// ---- layers: pictures tiled by Mapping nodes, and two of them blended through a mask ----
+bool Untiled(const float tile[4]) { return tile[0] == 1.0f && tile[1] == 1.0f && tile[2] == 0.0f && tile[3] == 0.0f; }
+
+// The node that holds the first picture behind a connection (coordinates are not followed into).
+bool ImageNodeOf(const CRef& source, int depth, Shader& node, CRef& clip) {
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid() || depth > 8) return false;
+    CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        const CRef from = p.GetSource();
+        if (!from.IsValid() || std::string(p.GetScriptName().GetAsciiString()) == "Vector") continue;
+        if (ImageClip2(from).IsValid()) { node = shader; clip = from; return true; }
+        if (ImageNodeOf(from, depth + 1, node, clip)) return true;
+    }
+    return false;
+}
+
+// How an image texture lies on the UVs: its Vector from a Mapping node. What cannot be followed is said.
+void TilingOf(const Shader& node, float tile[4], std::string& text) {
+    tile[0] = tile[1] = 1.0f; tile[2] = tile[3] = 0.0f;
+    if (!IsProgram(node, "CyclesImageTexture")) return;
+    auto isUv = [](const Parameter& p) {
+        const Shader from = SourceShader(p);
+        if (!from.IsValid() || IsProgram(from, "CyclesUVMap")) return true;
+        const Parameter port(SourceOf(p));
+        return IsProgram(from, "CyclesTextureCoordinate") && port.IsValid() && std::wcsstr(port.GetScriptName().GetWideString(), L"UV") != nullptr;
+    };
+    const Parameter vector = Through(node.GetParameter(L"Vector"));
+    const Shader mapping = SourceShader(vector);
+    if (!IsProgram(mapping, "CyclesMapping")) {
+        if (!isUv(vector)) Warn(text, "a picture's coordinates are not UVs: shown on the UVs");
+        return;
+    }
+    auto number = [&](const wchar_t* name, float without) { const Parameter q = mapping.GetParameter(name); return q.IsValid() ? float(double(q.GetValue())) : without; };
+    const Parameter type = mapping.GetParameter(L"Type");
+    std::string kind = type.IsValid() ? CString(type.GetValue()).GetAsciiString() : "Point";
+    for (char& c : kind) c = char(tolower(static_cast<unsigned char>(c)));
+    const float sx = number(L"ScaleX", 1), sy = number(L"ScaleY", 1), tx = number(L"TranslationX", 0), ty = number(L"TranslationY", 0);
+    if (number(L"RotationX", 0) != 0 || number(L"RotationY", 0) != 0 || number(L"RotationZ", 0) != 0) Warn(text, "a Mapping's rotation is not followed");
+    if (!isUv(Through(mapping.GetParameter(L"Vector")))) Warn(text, "a Mapping's coordinates are not UVs: shown on the UVs");
+    if (kind == "texture") {   // the inverse mapping
+        tile[0] = sx != 0 ? 1.0f / sx : 0.0f; tile[1] = sy != 0 ? 1.0f / sy : 0.0f;
+        tile[2] = -tx * tile[0]; tile[3] = -ty * tile[1];
+    } else { tile[0] = sx; tile[1] = sy; tile[2] = tx; tile[3] = ty; }
+}
+
+// A Mix node that blends two layers: of the Mix type, with a picture as its factor or tiled pictures on its sides.
+struct Layering { Shader shader; Parameter factor, a, b; };
+
+bool LayeringOf(const Parameter& wired, Layering& m) {
+    if (!wired.IsValid()) return false;
+    m.shader = SourceShader(Through(wired));
+    const bool old = IsProgram(m.shader, "CyclesMixRGB"), numbers = IsProgram(m.shader, "CyclesMixFloat");
+    if (!old && !numbers && !IsProgram(m.shader, "CyclesMixColor")) return false;
+    if (!numbers) {
+        const Parameter type = m.shader.GetParameter(L"Type");
+        if (type.IsValid() && CString(type.GetValue()) != L"Mix" && !CString(type.GetValue()).IsEmpty()) return false;
+    }
+    m.factor = m.shader.GetParameter(old ? L"Fac" : L"Factor");
+    m.a = m.shader.GetParameter(old ? L"Color1" : L"A");
+    m.b = m.shader.GetParameter(old ? L"Color2" : L"B");
+    CRef clip;
+    const CRef factor = SourceOf(Through(m.factor));
+    if (factor.IsValid() && FindNormalClip(factor, true, 0, clip)) return true;
+    for (int k = 0; k < 2; ++k) {
+        Shader node;
+        float tile[4];
+        std::string unused;
+        const CRef from = SourceOf(Through(k ? m.b : m.a));
+        if (!from.IsValid() || !ImageNodeOf(from, 0, node, clip)) continue;
+        TilingOf(node, tile, unused);
+        if (!Untiled(tile)) return true;
+    }
+    return false;
+}
+
+// One input of a Mix: a picture taken as it is, or colour nodes and plain values to be worked out.
+struct LayerSide {
+    bool pictured = false, direct = false;   // a picture is behind it; and wired straight in
+    CRef clip;
+    float tile[4] = {1, 1, 0, 0};
+};
+
+LayerSide LayerSideOf(const Parameter& p, std::string& text) {
+    LayerSide side;
+    const Parameter fed = Through(p);
+    const CRef source = SourceOf(fed);
+    Shader node;
+    if (!source.IsValid() || !ImageNodeOf(source, 0, node, side.clip)) return side;
+    side.pictured = true;
+    TilingOf(node, side.tile, text);
+    const Parameter port(source);
+    const bool alpha = port.IsValid() && std::wcsstr(port.GetScriptName().GetWideString(), L"Alpha") != nullptr;
+    side.direct = !alpha && !IsMix(SourceShader(fed));
+    if (side.direct && SplitOutput(source) && SplitOutput(source) != 'A') Warn(text, "a channel split from a layer's picture is read as the picture");
+    return side;
+}
+
+enum class LayerKind { Colour, Normal, Number };
+
+// The texture for one side of a layering. `numbers`: its value is wanted as Cycles sees it (the mask).
+uint32_t LayerTexture(const Shader& shader, const Parameter& p, LayerKind kind, bool numbers, LayerSide& side, std::string& made, std::string& text) {
+    side = LayerSideOf(p, text);
+    if (side.direct && !numbers) {
+        ImageClip2 clip(side.clip);
+        std::string loaded;
+        const uint32_t id = LoadClip(clip, kind == LayerKind::Normal, loaded);
+        text += "; " + std::string(p.GetScriptName().GetAsciiString()) + " " + loaded;
+        made = "picture " + std::to_string(id);
+        return id;
+    }
+    std::string notes;
+    made = kind == LayerKind::Colour ? "screen " : kind == LayerKind::Normal ? "normal " : "numbers ";
+    const MixInput in = MixInputOf(p, 0, made, notes);
+    int w = 1, h = 1;
+    const bool sized = MixSize(in, w, h);
+    if (!sized) w = h = 1;
+    Baked& baked = g_baked[std::wstring(shader.GetFullName().GetWideString()) + L"." + p.GetScriptName().GetWideString() + L"|layer"];
+    if (baked.id && baked.made == made) return baked.id;
+    std::vector<uint8_t> rgba;
+    if (kind == LayerKind::Normal) {   // three numbers: only a plain value can stand in for a picture
+        if (sized) { Warn(text, "a normal layer behind colour nodes is not read"); }
+        rgba = {128, 128, 255, 255};
+        if (!sized && (in.value[0] != 0 || in.value[1] != 0 || in.value[2] != 0))
+            for (int k = 0; k < 3; ++k) rgba[k] = uint8_t((std::min)((std::max)(in.value[k], 0.0f), 1.0f) * 255.0f + 0.5f);
+        w = h = 1;
+    } else MixBake(in, kind == LayerKind::Colour, w, h, rgba);
+    const uint32_t id = baked.id ? baked.id : g_nextTexture;
+    std::string err;
+    if (!InteropSetTexture(id, rgba.data(), w, h, err)) { Warn(text, "layer not made: " + err); return 0; }
+    if (!baked.id) ++g_nextTexture;
+    baked.id = id; baked.made = made;
+    return id;
+}
+
+// The same for the heights, which stay with the processor.
+std::shared_ptr<const HeightMap> LayerHeight(const Parameter& p, bool numbers, float tile[4], std::string& text) {
+    const LayerSide side = LayerSideOf(p, text);
+    std::memcpy(tile, side.tile, sizeof side.tile);
+    if (side.direct && !numbers) { ImageClip2 clip(side.clip); return LoadHeight(clip, text); }
+    std::string made, notes;
+    const MixInput in = MixInputOf(p, 0, made, notes);
+    const std::wstring key = L"made|" + std::wstring(CString(made.c_str()).GetWideString());
+    const auto known = g_heights.find(key);
+    if (known != g_heights.end()) return known->second;
+    int w = 1, h = 1;
+    if (!MixSize(in, w, h)) w = h = 1;
+    std::vector<uint8_t> rgba;
+    MixBake(in, false, w, h, rgba);
+    auto map = std::make_shared<HeightMap>();
+    map->Make(rgba.data(), w, h);
+    while (map->levels.size() > 1 && (std::max)(map->levels[0].width, map->levels[0].height) > 2048) map->levels.erase(map->levels.begin());
+    g_heights[key] = map;
+    return map;
+}
+
+// What a material's inputs have told about its tiling and its mask so far.
+struct LayersRead { bool tiled = false, tiledB = false, masked = false; std::string mask; };
+
+void TakeTiling(float into[4], bool& taken, const float found[4], const std::string& what, std::string& text) {
+    if (!taken) { std::memcpy(into, found, 4 * sizeof(float)); taken = true; }
+    else if (!std::equal(into, into + 4, found)) Warn(text, what + " is tiled unlike the material's other pictures: shown with their tiling");
+}
+
+// A layered input of a Cycles shader: the pictures of both layers and the material's mask.
+void LayerOf(const Layering& m, LayerKind kind, const std::string& name, MaterialInfo& info, LayersRead& read, uint32_t& below, uint32_t& above, std::string& text) {
+    LayerSide a, b, mask;
+    std::string madeA, madeB, madeMask;
+    const uint32_t first = LayerTexture(m.shader, m.a, kind, false, a, madeA, text), second = LayerTexture(m.shader, m.b, kind, false, b, madeB, text);
+    // the mask is worked out as numbers, so that a screen-colour picture, an alpha or colour nodes count as in Cycles
+    const uint32_t between = LayerTexture(m.shader, m.factor, LayerKind::Number, true, mask, madeMask, text);
+    if (!first || !second || !between) { Warn(text, name + " layers not read"); below = first; above = 0; return; }
+    below = first; above = second;
+    if (a.pictured) TakeTiling(info.tile, read.tiled, a.tile, name, text);
+    if (b.pictured) TakeTiling(info.tileB, read.tiledB, b.tile, name + " (upper layer)", text);
+    if (!read.masked) {
+        info.mask = between;
+        read.masked = true; read.mask = madeMask;
+        std::memcpy(info.tileMask, mask.tile, sizeof mask.tile);
+    } else if (read.mask != madeMask || !std::equal(info.tileMask, info.tileMask + 4, mask.tile)) Warn(text, name + " has a mask of its own: shown with the first");
+    text += "; " + name + " from two layers";
+}
+
+// The Color input of the normal map node on the way from a Normal input.
+Parameter NormalColorOf(const CRef& source, int depth) {
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid() || depth > 8) return Parameter();
+    if (ProgramOf(shader).find("normalmap") != std::string::npos) return shader.GetParameter(L"Color");
+    CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const CRef from = Parameter(params[i]).GetSource();
+        if (!from.IsValid()) continue;
+        const Parameter found = NormalColorOf(from, depth + 1);
+        if (found.IsValid()) return found;
+    }
+    return Parameter();
+}
+
+// A Cycles Displacement node on the material's Normal (bump map) port, which is where Sycles reads displacement from.
+void DisplacementOf(const Material& material, MaterialInfo& info, std::string& text) {
+    CRef source;
+    CParameterRefArray& params = material.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (std::string(p.GetScriptName().GetAsciiString()) == "normal") { source = p.GetSource(); break; }
+    }
+    Shader shader = ShaderBehind(source);
+    for (int pass = 0; pass < 3 && shader.IsValid() && ProgramOf(shader).find("cyclesdisplacement") == std::string::npos; ++pass) {   // past a type converter
+        CRef next;
+        CParameterRefArray& own = shader.GetParameters();
+        for (LONG i = 0; i < own.GetCount() && !next.IsValid(); ++i) next = Parameter(own[i]).GetSource();
+        shader = ProgramOf(shader).find("converter") != std::string::npos || ProgramOf(shader).find("_to_") != std::string::npos ? ShaderBehind(next) : Shader();
+    }
+    if (!shader.IsValid() || ProgramOf(shader).find("cyclesdisplacement") == std::string::npos) return;
+    Displacement d;
+    d.scale = 1.0f;
+    CParameterRefArray& inputs = shader.GetParameters();
+    for (LONG i = 0; i < inputs.GetCount(); ++i) {
+        const Parameter p(inputs[i]);
+        const std::string name = p.GetScriptName().GetAsciiString();
+        if (name == "Midlevel") d.midlevel = float(double(p.GetValue()));
+        else if (name == "Scale") d.scale = float(double(p.GetValue()));
+        else if (name == "Space") info.displaceWorld = CString(p.GetValue()) == L"world";
+        else if (name == "Height") {
+            if (!p.GetSource().IsValid()) { d.height = float(double(p.GetValue())); continue; }
+            CRef clipRef;
+            Layering m;
+            if (LayeringOf(p, m)) {
+                d.map = LayerHeight(m.a, false, d.tile, text);
+                d.mapB = LayerHeight(m.b, false, d.tileB, text);
+                d.mask = LayerHeight(m.factor, true, d.tileMask, text);
+                if (!d.Blended()) d.map.reset();
+            } else if (NeedsNodes(p) && FindNormalClip(p.GetSource(), true, 0, clipRef)) {
+                d.map = LayerHeight(p, true, d.tile, text);   // colour nodes: all worked out into one picture
+            } else if (FindNormalClip(p.GetSource(), true, 0, clipRef)) {
+                d.map = LayerHeight(p, false, d.tile, text);
+            }
+            if (!d.map) { Warn(text, "displacement height is wired to something without a readable image"); return; }
+        }
+    }
+    d.on = true;
+    info.displacement = d;
+    info.displaceCycles = true;
+    text += "; displacement " + std::to_string(d.scale) + (d.Blended() ? " by two layers" : d.map ? " by an image" : " by a number");
+}
+
 // The inputs of a Vulkan PBR node: an image wired to an input replaces its value.
 void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, std::string& text) {
     info.pbr = true;
@@ -894,6 +1117,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
     float base[3] = {0.8f, 0.8f, 0.8f}, radius[3] = {principled ? 1.0f : 0.1f, principled ? 0.2f : 0.1f, 0.1f}, emitted[3] = {0, 0, 0}, tint[3] = {1, 1, 1};
     float strength = 1.0f, scale = 1.0f, level = 0.5f;
     CParameterRefArray& inputs = shader.GetParameters();
+    LayersRead layers;
     for (LONG i = 0; i < inputs.GetCount(); ++i) {
         const Parameter p(inputs[i]);
         const std::string name = p.GetScriptName().GetAsciiString();
@@ -902,14 +1126,21 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         const bool tinted = name == "BaseColor" || (!principled && name == "Color");
         uint32_t map = 0;
         float mixed[3] = {0, 0, 0};
-        const bool mix = wired && (tinted || name == "Roughness" || name == "Metallic") && NeedsNodes(p);
-        if (mix) MixOf(shader, p, tinted, map, mixed, text);
+        // two layers blended by a mask are drawn as such; other colour nodes are worked out into one picture
+        Layering m;
+        const Parameter blend = normal && wired ? NormalColorOf(p.GetSource(), 0) : p;
+        const bool layered = wired && (tinted || normal || (name == "Roughness" && kind != CyclesSubsurface)) && LayeringOf(blend, m);
+        const bool mix = !layered && wired && (tinted || name == "Roughness" || name == "Metallic") && NeedsNodes(p);
+        if (layered) LayerOf(m, tinted ? LayerKind::Colour : normal ? LayerKind::Normal : LayerKind::Number, name, info, layers, map,
+                             tinted ? info.textureB : normal ? info.normalB : info.roughnessB, text);
+        else if (mix) MixOf(shader, p, tinted, map, mixed, text);
         else if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal || name == "EmissionColor")) {
             CRef clipRef;
             std::string loaded;
             // for the normal input only an image behind a normal map node counts (a bump node's height map does not)
             if (FindNormalClip(p.GetSource(), !normal, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, normal, loaded); }
-            text += "; " + name + (map ? " " + loaded : " is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")"));
+            if (map) text += "; " + name + " " + loaded;
+            if (!map) Warn(text, name + " is wired to something without a readable image");
         } else if (wired && name == "Alpha") {   // a picture: its alpha channel (the Alpha output) or its grey (the Color output) makes the surface transparent
             CRef clipRef;
             std::string loaded;
@@ -922,6 +1153,15 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
                 text += "; Alpha " + loaded + (info.alphaGrey ? " (grey of " + output + ")" : " (alpha channel)");
             } else text += "; Alpha is wired to something without a readable image" + (loaded.empty() ? std::string() : " (" + loaded + ")");
         } else if (wired) text += "; the shader wired to " + name + " is not read";
+        if (!layered && map) {   // the picture lies on the UVs as its Mapping says
+            Shader node;
+            CRef clipRef;
+            if (ImageNodeOf(p.GetSource(), 0, node, clipRef)) {
+                float tile[4];
+                TilingOf(node, tile, text);
+                TakeTiling(info.tile, layers.tiled, tile, name, text);
+            }
+        }
         auto colour = [&](float out[3]) {
             const wchar_t* parts[3] = {L"red", L"green", L"blue"};
             for (int k = 0; k < 3; ++k) { const Parameter c = p.GetParameter(parts[k]); if (c.IsValid()) out[k] = float(double(c.GetValue())); }
@@ -983,12 +1223,22 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
     }
 }
 
+// Short lines of their own, so that they reach the script editor (the long summary of a material only goes to the file).
+void SayWarnings(const Material& material) {
+    for (const std::string& what : g_warnings) {
+        const std::string line = std::string("material ") + material.GetName().GetAsciiString() + ": " + what;
+        if (g_warned.size() < 200 && g_warned.insert(line).second) Report(line + "\n", true);
+    }
+    g_warnings.clear();
+}
+
 const MaterialInfo& MaterialOf(const Material& material) {
     const uint32_t id = uint32_t(material.GetObjectID());
     const auto known = g_materials.find(id);
     if (known != g_materials.end()) return known->second;
     MaterialInfo info;
     std::string image;
+    g_warnings.clear();
     DisplacementOf(material, info, image);
     const Shader surface = SurfaceShader(material);
     const std::string program = surface.IsValid() ? surface.GetProgID().GetAsciiString() : "";
@@ -1004,6 +1254,7 @@ const MaterialInfo& MaterialOf(const Material& material) {
                      info.emission[0], info.emission[1], info.emission[2]);
             Report(std::string("material ") + material.GetName().GetAsciiString() + values + image + "\n", true);
         }
+        SayWarnings(material);
         return g_materials[id] = info;
     }
     if (surface.IsValid() && std::string(surface.GetProgID().GetAsciiString()).find("XsiVkPBR") != std::string::npos) {
@@ -1016,6 +1267,7 @@ const MaterialInfo& MaterialOf(const Material& material) {
                      info.emission[0], info.emission[1], info.emission[2], info.ior, info.specularBias, info.transmission);
             Report(std::string("material ") + material.GetName().GetAsciiString() + values + image + "\n", true);
         }
+        SayWarnings(material);
         return g_materials[id] = info;
     }
     const OGLMaterial ogl = material.GetOGLMaterial();
@@ -1385,7 +1637,9 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
     }
     std::string key = std::to_string(view.on) + " " + std::to_string(g_displace.budget) + " " + std::to_string(in.most) + " " + std::to_string(in.data.size());
     for (const DisplaceRange& r : in.ranges)
-        key += " " + std::to_string(r.first) + "," + std::to_string(r.count) + "," + std::to_string(r.how.on && r.how.scale != 0.0f) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.map.get()));
+        key += " " + std::to_string(r.first) + "," + std::to_string(r.count) + "," + std::to_string(r.how.on && r.how.scale != 0.0f) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.map.get()))
+               + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.mapB.get())) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.mask.get()))
+               + "," + std::to_string(r.how.tile[0]) + "," + std::to_string(r.how.tile[1]) + "," + std::to_string(r.how.tileB[0]) + "," + std::to_string(r.how.tileB[1]);
     bool newTriangles = topology;
     const bool splitting = !e.split || e.splitKey != key || (view.on && e.splitCamera != g_camera.version);
     if (splitting) {
@@ -1800,7 +2054,7 @@ bool MirrorReleased() { return g_released; }
 // scene is not followed until a view draws again (which reads everything, as after MirrorReset).
 void MirrorRelease() {
     InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
-    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
+    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
     g_environmentFile.clear();
     g_changedNames.clear();
     MirrorReset();
@@ -1851,7 +2105,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_released = false;
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
-        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
+        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
         g_cardFailed = false;
@@ -1935,6 +2189,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.coat = info.coat; d.coatRoughness = info.coatRoughness; d.coatIor = info.coatIor; d.sheen = info.sheen; d.sheenRoughness = info.sheenRoughness;
             d.anisotropy = info.anisotropy; d.anisotropyRotation = info.anisotropyRotation;
             std::memcpy(d.coatTint, info.coatTint, sizeof d.coatTint); std::memcpy(d.sheenTint, info.sheenTint, sizeof d.sheenTint);
+            std::memcpy(d.tile, info.tile, sizeof d.tile); std::memcpy(d.tileB, info.tileB, sizeof d.tileB); std::memcpy(d.tileMask, info.tileMask, sizeof d.tileMask);
+            d.mask = info.mask; d.textureB = info.textureB; d.normalB = info.normalB; d.roughnessB = info.roughnessB;
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);

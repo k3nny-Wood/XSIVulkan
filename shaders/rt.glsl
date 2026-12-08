@@ -5,12 +5,22 @@ layout(buffer_reference, scalar) readonly buffer Indices { uint i[]; };
 struct Surface {          // one drawn item, in the order of the instances (interop.cpp: GpuSurface)
     uvec2 vertices, indices;
     vec4 color;           // rgb; w: 0 constant, 1 Phong, 2 PBR
-    uvec4 range;          // first index, texture slot
+    uvec4 range;          // first index, texture slot; of the upper layer and of the mask (0: one layer)
     vec4 values;          // roughness, metallic, index of refraction, 1 for glass
+    vec4 tile, tileB, tileMask;   // uv * xy + zw
 };
 layout(set = 2, binding = 0) uniform accelerationStructureEXT world;
 layout(set = 2, binding = 1, std430) readonly buffer Surfaces { Surface surfaces[]; };
 layout(set = 2, binding = 2) uniform sampler2D maps[256];
+
+// a surface's picture (screen colours) where a ray met it
+vec3 pictured(Surface s, vec2 uv, float level) {
+    const vec3 below = textureLod(maps[nonuniformEXT(s.range.y)], uv * s.tile.xy + s.tile.zw, level).rgb;
+    if (s.range.w == 0u) return below;
+    const vec3 above = textureLod(maps[nonuniformEXT(s.range.z)], uv * s.tileB.xy + s.tileB.zw, level).rgb;
+    const float where = textureLod(maps[nonuniformEXT(s.range.w)], uv * s.tileMask.xy + s.tileMask.zw, level).r;
+    return toScreen(mix(toLinear(below), toLinear(above), where));
+}
 
 bool blocked(vec3 from, vec3 direction, float farthest) {
     rayQueryEXT query;
@@ -62,7 +72,7 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     }
     vec3 n = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
     if (dot(n, direction) > 0.0) n = -n;
-    const vec3 colour = clamp(textureLod(maps[nonuniformEXT(s.range.y)], uv, 2.0).rgb * s.color.rgb, 0.0, 1.0);
+    const vec3 colour = clamp(pictured(s, uv, 2.0) * s.color.rgb, 0.0, 1.0);
     if (s.color.w < 0.5) return lamps_ + kept * (toLinear(colour) / scene.exposure.x);   // constant materials give off their colour
     if (s.color.w > 1.5 && s.values.y > 0.5 && s.values.x < 0.15 && bounce < 3) {   // a mirror
         kept *= toLinear(colour);
@@ -143,6 +153,6 @@ Nearest nearestAlong(vec3 from, vec3 direction) {
     }
     found.normal = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
     if (dot(found.normal, direction) > 0.0) found.normal = -found.normal;
-    found.colour = toLinear(clamp(textureLod(maps[nonuniformEXT(s.range.y)], uv, 0.0).rgb * s.color.rgb, 0.0, 1.0));
+    found.colour = toLinear(clamp(pictured(s, uv, 0.0) * s.color.rgb, 0.0, 1.0));
     return found;
 }

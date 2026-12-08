@@ -118,14 +118,19 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 - **Colour nodes** (cycMixColor, cycMixRGB, cycMixFloat, cycBrightContrast, cycInvert, cycColorCurves, cycRGBCurves) feeding base
   colour, roughness or metallic (also on the Vulkan PBR node) are worked out with Cycles' formulas into one texture,
   chains of them included; their inputs may be values or images, and a factor an image (by its brightness, or its
-  alpha). The pictures use the same texture coordinates, and changing a setting makes the texture again.
+  alpha). The pictures inside one such chain share their texture coordinates, and changing a setting makes the texture
+  again. (A Mix that blends two layers is treated differently: see below.)
   Softimage's Color to Scalar converter between a colour node and roughness or metallic is passed through; the colour
   counts by its brightness, as in Cycles.
 - Also read: the Principled BSDF's **Coat**, **Sheen** and **Anisotropic** inputs (the same clearcoat, sheen and anisotropy as the Vulkan PBR
   node above), **Alpha** (below 1, or an image wired to it, blends), a picture on the **emission colour**, and the green or blue of a
   picture split by a **Separate Color** node for roughness or metallic (glTF's packed picture).
-- Not read: other Cycles shaders and shader mixes, procedural textures, mapping nodes, bump, thin film, pictures on the coat, sheen
-  and anisotropy inputs, images on other settings.
+- **Tiling:** a **cycMapping** on an image's Vector, fed by the UVs (cycTextureCoordinate's UV output or cycUVMap),
+  tiles and shifts the picture (Scale and Location; types Point and Texture).
+- **Blending two textures with a mask:** see [below](#blending-two-tiling-textures-with-a-mask).
+- Not read: other Cycles shaders and shader mixes, procedural textures, a Mapping's rotation, other texture
+  coordinates than UVs, bump, thin film, pictures on the coat, sheen and anisotropy inputs, images on other settings.
+  What cannot be followed in a tiled or blended setup is said in a line of its own in the script editor.
 - Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
   some of the light from the front leaves at the far side (so thin red parts look darker and bluer), and light falling
   on the far side comes through, red farthest. Both follow curves fitted to Cycles random walk renders of slabs, using
@@ -137,6 +142,23 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   it, the picture behind is read at a bent position. Rough glass is blurred (rays: several per pixel, with noise).
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
+
+### Blending two tiling textures with a mask
+
+Standard Sycles nodes, so Cycles renders the same material:
+
+- Each stone picture gets its tiling from a **cycMapping** (Scale), one for the lower and one for the upper texture.
+- A black and white **mask picture** says where which shows: **black = input A, white = input B**. It can have a
+  Mapping of its own.
+- One Mix node per input, each with the mask on its Factor: **cycMixColor** for base colour, **cycMixFloat** for
+  roughness, **cycMixColor** into a **cycNormalMap**'s Color for the normals, and **cycMixFloat** into the Height of
+  the **cycDisplacement**. The Mix's Type must be Mix.
+- The viewport blends them while drawing and while splitting the surface, so neither tiling nor mask resolution is
+  limited by a baked texture. Bounce light and reflections see the blended colour.
+
+Limits: one mask and one tiling per layer for a material's colour, normals and roughness (displacement keeps its own);
+two layers (a Mix feeding a Mix is worked out into one picture, tiled as its first picture); a normal layer must be a picture
+or a plain value; metallic, alpha, emission and occlusion are not layered and follow the lower layer's tiling.
 
 ## True displacement
 

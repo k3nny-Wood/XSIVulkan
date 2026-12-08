@@ -6,6 +6,7 @@ struct GpuSurface {   // as in rt.glsl
     float color[4];
     uint32_t range[4];
     float values[4];
+    float tile[4], tileB[4], tileMask[4];
 };
 
 // A buffer on the GPU only, with an address.
@@ -119,6 +120,8 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         std::memcpy(s.color, d.color, 3 * sizeof(float));
         s.color[3] = d.pbr ? 2.0f : d.color[3] > 0.5f ? 1.0f : 0.0f;
         s.range[0] = d.firstIndex; s.range[1] = slot.count(d.texture) ? slot[d.texture] : 0;
+        if (slot.count(d.textureB) && slot.count(d.mask) && d.textureB && d.mask) { s.range[2] = slot[d.textureB]; s.range[3] = slot[d.mask]; }
+        std::memcpy(s.tile, d.tile, sizeof s.tile); std::memcpy(s.tileB, d.tileB, sizeof s.tileB); std::memcpy(s.tileMask, d.tileMask, sizeof s.tileMask);
         s.values[0] = d.roughness; s.values[1] = d.pbr ? d.metallic : 0.0f;
         s.values[2] = d.ior < 1.0f ? 1.45f : d.ior; s.values[3] = glass ? 1.0f : 0.0f;
         surfaces.push_back(s);

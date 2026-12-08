@@ -16,11 +16,25 @@ struct HeightMap {
     float Sample(float u, float v, int level) const;         // blends the four nearest; the picture repeats
 };
 
-// How the triangles of one material move: by (height - midlevel) * scale along the normal.
+// How the triangles of one material move: by (height - midlevel) * scale along the normal. The height comes from a
+// picture, or from two layers of them blended by a mask; each lies on the mesh's UVs by its own tiling
+// (u * tile[0] + tile[2], v * tile[1] + tile[3]).
 struct Displacement {
     bool on = false;
     std::shared_ptr<const HeightMap> map;   // none: the height is `height` everywhere
     float height = 0.0f, midlevel = 0.5f, scale = 0.0f;
+    float tile[4] = {1, 1, 0, 0};
+    std::shared_ptr<const HeightMap> mapB, mask;   // both, or neither: map where the mask is black, mapB where it is white
+    float tileB[4] = {1, 1, 0, 0}, tileMask[4] = {1, 1, 0, 0};
+
+    bool Blended() const { return map && mapB && mask && !mapB->levels.empty() && !mask->levels.empty(); }
+    // texels that one unit of the mesh's UVs spans, by the finer of the layers
+    void Texels(float size[2]) const;
+    // the height at the mesh's UVs; `lod`: how many times halved from those texels
+    float Sample(float u, float v, float lod) const;
+    // how much a picture's own levels are off from `lod`
+    float Bias(const HeightMap& picture, const float tiling[4]) const;
+    bool Same(const Displacement& other) const;
 };
 
 struct DisplaceRange { uint32_t first = 0, count = 0; Displacement how; };   // indices of the mesh before it is split

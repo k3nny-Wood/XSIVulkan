@@ -110,7 +110,52 @@ static void DisplaceChecks(unsigned fbo, BindFn bindF) {
     printf("displaced      picture: %d of %zu samples differ by more than 6 levels (worst %d)\n", apart, processor.size(), worst);
     Check(apart < int(processor.size()) / 20, "the two look alike");
 
-    ok = InteropDisplaceMesh(41, base.data(), 4, indices.data(), 6, weld.data(), 4, ranges, view, 2000, 8, card, err);
+    // two tiled pictures blended by a third: ridges along u below, along v above, the mask going from one to the other
+    {
+        std::vector<uint8_t> across(128 * 128 * 4), mask(64 * 64 * 4);
+        for (int y = 0; y < 128; ++y)
+            for (int x = 0; x < 128; ++x)
+                for (int k = 0; k < 4; ++k) across[(size_t(y) * 128 + x) * 4 + k] = uint8_t(y < 64 ? y * 4 : (127 - y) * 4);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+                for (int k = 0; k < 4; ++k) mask[(size_t(y) * 64 + x) * 4 + k] = uint8_t(x < 16 ? 0 : (x >= 48 ? 255 : (x - 16) * 8));
+        auto above = std::make_shared<HeightMap>(), between = std::make_shared<HeightMap>();
+        above->Make(across.data(), 128, 128);
+        between->Make(mask.data(), 64, 64);
+        std::vector<DisplaceRange> blend = ranges;
+        Displacement& how = blend[0].how;
+        how.tile[0] = how.tile[1] = 2.0f;
+        how.mapB = above; how.tileB[0] = how.tileB[1] = 3.0f;
+        how.mask = between;
+        float texels[2];
+        how.Texels(texels);
+        Check(texels[0] == 512.0f && texels[1] == 512.0f, "the finer layer sets the texel size");
+        const float u = 0.1f, v = 0.2f;
+        Check(std::fabs(how.Sample(u, v, 0) - map->Sample(u * 2, v * 2, 0)) < 0.01f, "where the mask is black, the layer below");
+        Check(std::fabs(how.Sample(0.9f, v, 0) - above->Sample(2.7f, v * 3, 0)) < 0.01f, "where it is white, the layer above");
+        Subdivision mixed;
+        std::vector<float> raised;
+        Subdivide(base, indices, weld, 4, blend, view, 1000000, 8, mixed);
+        Displace(mixed, base, blend, raised);
+        GpuDisplaced made;
+        const bool done = InteropDisplaceMesh(41, base.data(), 4, indices.data(), 6, weld.data(), 4, blend, view, 1000000, 8, made, err);
+        if (!done) printf("FAIL: %s\n", err.c_str());
+        Check(done && made.triangles == uint32_t(mixed.indices.size() / 3), "blended layers split alike on card and processor");
+        Check(InteropSetMesh(40, raised.data(), uint32_t(raised.size() / 8), mixed.indices.data(), uint32_t(mixed.indices.size()), err), "the blended mesh uploads");
+        std::vector<Px> byProcessor, byCard;
+        draw(40, byProcessor);
+        draw(41, byCard);
+        int differ = 0, changed = 0;
+        for (size_t i = 0; i < byProcessor.size(); ++i) {
+            if (abs(int(byProcessor[i].c[0]) - byCard[i].c[0]) > 6) ++differ;
+            if (abs(int(byProcessor[i].c[0]) - processor[i].c[0]) > 6) ++changed;
+        }
+        printf("displaced      blended layers: %u triangles, %d samples differ between card and processor, %d from the unblended square\n", made.triangles, differ, changed);
+        Check(differ < int(byProcessor.size()) / 20, "blended layers look alike on card and processor");
+        Check(changed > int(byProcessor.size()) / 10, "and not like one layer alone");
+    }
+
+    ok =InteropDisplaceMesh(41, base.data(), 4, indices.data(), 6, weld.data(), 4, ranges, view, 2000, 8, card, err);
     Check(ok && card.triangles > 100 && card.triangles <= 2000 + 2000 / 8, "the budget holds it back");
     // two squares sharing a side, with other UVs, another strength and normals that lean apart there: no gap may open
     {
@@ -147,6 +192,57 @@ static void DisplaceChecks(unsigned fbo, BindFn bindF) {
     Check(InteropSetMesh(41, base.data(), 4, indices.data(), 6, err), "the same mesh uploads again");
     InteropRemoveMesh(40);
     InteropRemoveMesh(41);
+}
+
+// Two layers of pictures blended by a mask, and their tiling.
+static void LayerChecks(unsigned fbo, BindFn bindF) {
+    const int w = 640, h = 360;
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    std::string err;
+    const float quad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    auto solid = [&](uint32_t id, int r, int g, int b) {
+        std::vector<uint8_t> p(8 * 8 * 4);
+        for (size_t i = 0; i < p.size(); i += 4) { p[i] = uint8_t(r); p[i + 1] = uint8_t(g); p[i + 2] = uint8_t(b); p[i + 3] = 255; }
+        return InteropSetTexture(id, p.data(), 8, 8, err);
+    };
+    std::vector<uint8_t> halves(64 * 64 * 4, 255), stripes(64 * 64 * 4, 255);
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x)
+            for (int k = 0; k < 3; ++k) {
+                halves[(size_t(y) * 64 + x) * 4 + k] = x < 32 ? 0 : 255;
+                stripes[(size_t(y) * 64 + x) * 4 + k] = x < 32 ? 220 : 0;
+            }
+    Check(InteropSetMesh(50, quad, 4, two, 6, err) && solid(60, 220, 0, 0) && solid(61, 0, 220, 0) &&
+          InteropSetTexture(62, halves.data(), 64, 64, err) && InteropSetTexture(63, stripes.data(), 64, 64, err), "layer pictures upload");
+    DrawItem d = Item(50, 255, 255, 255);
+    d.pbr = 1; d.roughness = 1.0f; d.ior = 1.45f; d.texture = 60;
+    auto draw = [&]() {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {d}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "a layered frame renders");
+    };
+    auto at = [&](float x) { return Read(int((x * 0.5f + 0.5f) * w), h / 2); };
+    d.textureB = 61; d.mask = 62;
+    draw();
+    Px left = at(-0.5f), right = at(0.5f);
+    printf("layers         left %d %d %d, right %d %d %d\n", left.c[0], left.c[1], left.c[2], right.c[0], right.c[1], right.c[2]);
+    Check(left.c[0] > left.c[1] + 60 && right.c[1] > right.c[0] + 60, "the lower layer where the mask is black, the upper where white");
+    d.tileMask[0] = 2.0f;   // the mask twice across: black, white, black, white
+    draw();
+    Check(at(-0.75f).c[0] > at(-0.75f).c[1] && at(-0.25f).c[1] > at(-0.25f).c[0] && at(0.25f).c[0] > at(0.25f).c[1] && at(0.75f).c[1] > at(0.75f).c[0], "a tiled mask repeats");
+    d.tileMask[0] = 1.0f; d.textureB = 0; d.mask = 0; d.texture = 63;
+    draw();
+    const int once = at(0.25f).c[0];
+    d.tile[0] = 2.0f;
+    draw();
+    Check(once < at(0.25f).c[0] - 60, "a tiled picture repeats");
+    InteropRemoveMesh(50);
+    InteropClearTextures();
 }
 
 // Depth test between meshes, lighting from the normal, the model matrix, vertex updates and removal.
@@ -1698,6 +1794,7 @@ int main(int argc, char** argv) {
     MatchChecks(fbo[0], bindF);
     StressChecks(fbo[0], bindF);
     DisplaceChecks(fbo[0], bindF);
+    LayerChecks(fbo[0], bindF);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");

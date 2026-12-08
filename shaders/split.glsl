@@ -30,12 +30,21 @@ layout(buffer_reference, scalar) buffer Counts { Groups list[3]; uint nearest; u
 layout(buffer_reference, scalar) writeonly buffer Vertices { float f[]; };
 layout(buffer_reference, scalar) writeonly buffer Indices { uint i[]; };
 
+// a picture of heights as it lies on the mesh
+struct Picture {
+    Heights heights;
+    uint levels;
+    float bias;           // added to a level asked for in the finer layer's texels
+    vec4 tile;            // uv * tile.xy + tile.zw
+    uvec4 level[16];      // width, height, first value
+};
 // how the triangles of one material move
 struct Material {
-    Heights heights;
     float scale, midlevel;
-    uint levels, picture;
-    uvec4 level[16];      // width, height, first value
+    uint picture, blended;
+    vec2 texels;          // across one unit of UV, in the finer layer
+    uvec2 spare;
+    Picture layer[3];     // below, above, and the mask between them
 };
 layout(buffer_reference, scalar) readonly buffer Settings {
     mat4 clip;            // from the mesh's own space to clip space

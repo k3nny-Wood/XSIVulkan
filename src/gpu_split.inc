@@ -7,10 +7,12 @@ struct GpuSeam { float a[3], b[3], ownA[2], ownB[2], otherA[2], otherB[2]; uint3
 struct GpuBase { float u[3], v[3]; uint32_t seam[3]; float corner[3][3]; uint32_t point[3]; };
 struct GpuGroups { uint32_t x, y, z, count; };
 struct GpuCounts { GpuGroups list[3]; uint32_t nearest, overflow; };
-struct GpuMaterial { uint64_t heights; float scale, midlevel; uint32_t levels, picture; uint32_t level[16][4]; };
+// a picture of heights as it lies on the mesh
+struct GpuPicture { uint64_t heights; uint32_t levels; float bias; float tile[4]; uint32_t level[16][4]; };
+struct GpuMaterial { float scale, midlevel; uint32_t picture, blended; float texels[2]; uint32_t spare[2]; GpuPicture layer[3]; };   // layers: below, above, mask
 struct GpuSettings { float clip[16]; float across, upward, height, pixels; uint32_t viewOn, capacity; float coarse; uint32_t spare; };   // then a GpuMaterial a range
 struct GpuPush { uint64_t settings, from, to, done, counts, bases, seams, vertices, indices, moves; uint32_t list, last, first, count, material; };
-static_assert(sizeof(GpuTriangle) == 100 && sizeof(GpuSeam) == 64 && sizeof(GpuBase) == 84 && sizeof(GpuMaterial) == 280 && sizeof(GpuSettings) == 96 && sizeof(GpuPush) == 104, "as in split.glsl");
+static_assert(sizeof(GpuTriangle) == 100 && sizeof(GpuSeam) == 64 && sizeof(GpuBase) == 84 && sizeof(GpuPicture) == 288 && sizeof(GpuMaterial) == 896 && sizeof(GpuSettings) == 96 && sizeof(GpuPush) == 104, "as in split.glsl");
 constexpr uint32_t kGpuGroup = 256;
 
 // as Pack in split.glsl
@@ -149,7 +151,9 @@ bool PrepareGpuInput(GpuInputCache& in, const float* base, uint32_t nodes, const
             if (!pictured(how)) continue;
             const float* a = base + size_t(i) * 8;
             const float* b = base + size_t(j) * 8;
-            const float du = (b[6] - a[6]) * how.map->levels[0].width, dv = (b[7] - a[7]) * how.map->levels[0].height;
+            float size[2];
+            how.Texels(size);
+            const float du = (b[6] - a[6]) * size[0], dv = (b[7] - a[7]) * size[1];
             const float length = std::sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]) + (b[2] - a[2]) * (b[2] - a[2]));
             for (uint32_t end : {weld[i], weld[j]}) { texels[end] += std::sqrt(du * du + dv * dv); lengths[end] += length; }
         }
@@ -207,7 +211,7 @@ bool PrepareGpuInput(GpuInputCache& in, const float* base, uint32_t nodes, const
         if (a == b) return true;
         const Displacement& x = ranges[a].how;
         const Displacement& y = ranges[b].how;
-        return x.on == y.on && x.map == y.map && x.scale == y.scale && x.midlevel == y.midlevel && x.height == y.height;
+        return x.Same(y);
     };
     for (size_t first = 0, next = 0; first < sides.size(); first = next) {
         for (next = first + 1; next < sides.size() && sides[next].edge == sides[first].edge;) ++next;
@@ -291,11 +295,7 @@ bool DisplaceOnCard(GpuInputCache& in, Mesh& m, const float* base, uint32_t node
                     const float ex = across > 0.0f ? cx / across : 0.0f, ey = upward > 0.0f ? cy / upward : 0.0f;
                     apart = (std::max)(apart, 0.5f * pixels * std::sqrt(ex * ex + ey * ey + cw * cw) / (std::max)(upward * view.height * 0.5f, 1e-6f) * density[w] * (seen ? 1.0f : 8.0f));
                 }
-                const float lod = (std::min)((std::max)(std::log2(apart), 0.0f), float(how.map->levels.size() - 1));
-                const int level = int(lod);
-                float h = how.map->Sample(v[6], v[7], level);
-                h += (how.map->Sample(v[6], v[7], level + 1) - h) * (lod - float(level));
-                move = (h - how.midlevel) * how.scale;
+                move = (how.Sample(v[6], v[7], std::log2(apart)) - how.midlevel) * how.scale;
             } else if (how.on) move = (how.height - how.midlevel) * how.scale;
             asking[at] = move;
     });
@@ -333,16 +333,28 @@ bool DisplaceOnCard(GpuInputCache& in, Mesh& m, const float* base, uint32_t node
         const Displacement& how = ranges[r].how;
         GpuMaterial g{};
         g.picture = pictured(how) ? 1 : 0;
+        g.blended = g.picture && how.Blended() ? 1 : 0;
         g.scale = how.on ? how.scale : 0.0f;
         g.midlevel = g.picture ? how.midlevel : how.height - how.midlevel;   // without a picture the shader moves by midlevel * scale
-        const Buffer* heights = g.picture ? heightsOf(how.map) : &G.none;
-        if (!heights) return false;
-        g.heights = AddressOf(*heights);
-        uint32_t first = 0;
-        for (size_t l = 0; g.picture && l < how.map->levels.size() && l < 16; ++l) {
-            g.level[l][0] = uint32_t(how.map->levels[l].width); g.level[l][1] = uint32_t(how.map->levels[l].height); g.level[l][2] = first;
-            first += uint32_t(how.map->levels[l].value.size());
-            g.levels = uint32_t(l + 1);
+        how.Texels(g.texels);
+        const std::shared_ptr<const HeightMap>* pictures[3] = {&how.map, &how.mapB, &how.mask};
+        const float* tiles[3] = {how.tile, how.tileB, how.tileMask};
+        for (int k = 0; k < 3; ++k) {
+            GpuPicture& p = g.layer[k];
+            const bool used = g.picture && (k == 0 || g.blended);
+            const Buffer* heights = used ? heightsOf(*pictures[k]) : &G.none;
+            if (!heights) return false;
+            p.heights = AddressOf(*heights);
+            std::memcpy(p.tile, tiles[k], sizeof p.tile);
+            if (!used) continue;
+            const HeightMap& map = **pictures[k];
+            p.bias = how.Bias(map, tiles[k]);
+            uint32_t first = 0;
+            for (size_t l = 0; l < map.levels.size() && l < 16; ++l) {
+                p.level[l][0] = uint32_t(map.levels[l].width); p.level[l][1] = uint32_t(map.levels[l].height); p.level[l][2] = first;
+                first += uint32_t(map.levels[l].value.size());
+                p.levels = uint32_t(l + 1);
+            }
         }
         std::memcpy(settings.data() + sizeof(GpuSettings) + r * sizeof(GpuMaterial), &g, sizeof g);
     }
