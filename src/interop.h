@@ -3,7 +3,9 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
+#include "displace.h"
 
 constexpr int kMaxLights = 16;
 
@@ -122,6 +124,17 @@ struct DrawItem {
 };
 
 // vertices: 8 floats each (position, normal, u, v). indices == nullptr keeps the mesh's current triangles.
+// True displacement on the graphics card: the mesh is split and moved there (arguments as for Subdivide and Displace,
+// `base` having 8 floats a node). Needs what ray tracing needs; InteropCanDisplace says whether that is there.
+struct GpuDisplaced {
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;   // first index and count of each given range's triangles
+    float nearest = 0.0f, pixels = 0.0f;
+    uint32_t triangles = 0;
+};
+bool InteropCanDisplace(std::string& err);
+bool InteropDisplaceMesh(uint32_t id, const float* base, uint32_t nodes, const uint32_t* indices, uint32_t indexCount, const uint32_t* weld, uint32_t welds,
+                         const std::vector<DisplaceRange>& ranges, const DisplaceView& view, uint32_t budget, int most, GpuDisplaced& out, std::string& err,
+                         uint64_t stamp = 0);   // not 0: the same number as before means the same mesh, whose preparation is reused
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err);
 void InteropRemoveMesh(uint32_t id);
 void InteropClearMeshes();

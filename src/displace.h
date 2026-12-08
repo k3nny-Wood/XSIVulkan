@@ -38,6 +38,7 @@ struct Subdivision {
     int level = 0;           // how often the finest triangles were split
     uint32_t baseNodes = 0, welds = 0, groups = 0;
     std::vector<uint32_t> parents;   // two per added node: it lies halfway between them
+    std::vector<uint32_t> levels;    // how many nodes there were after each pass
     std::vector<uint32_t> weld;      // per node: the point it belongs to (nodes of one point stay together)
     std::vector<uint32_t> group;     // per node: nodes of one group share the new normal (a hard edge keeps two)
     std::vector<uint32_t> indices;
@@ -52,6 +53,10 @@ struct Subdivision {
 // only along the edges they share. `weld` gives each node its point, numbered below `welds`.
 void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indices, const std::vector<uint32_t>& weld, uint32_t welds,
                const std::vector<DisplaceRange>& ranges, const DisplaceView& view, size_t budget, int most, Subdivision& out);
+
+// About how many pixels long the edges can be for the split mesh to fit the budget (view.pixels, or more).
+float DisplacePixels(const float* base, uint32_t nodes, const uint32_t* indices, uint32_t indexCount, const std::vector<DisplaceRange>& ranges,
+                     const DisplaceView& view, size_t budget);
 
 // The split mesh's vertices. A point gets the average of what its corners ask for, along the average of their normals,
 // so that nothing tears at a UV seam, a hard edge or between two materials.

@@ -1,0 +1,87 @@
+#version 460
+// One pass of splitting: each triangle goes to the finished list, or is cut where its edges want it, into the next
+// pass's list. Whether an edge is split follows from its two points alone (where they are and how dense the picture is
+// around them), so the triangles on both sides agree, whatever their UVs and materials.
+#include "split.glsl"
+
+// above 1 the edge is split
+float Wish(Corner a, Corner b) {
+    float across = length(b.p - a.p);
+    float coarse = push.settings.coarse;
+    float want = across * 0.5 * (a.density + b.density) / (3.0 * max(coarse, 1.0));   // never finer than the picture needs
+    if (push.settings.viewOn == 0u || !(want > 1.0)) return want;
+    bool seen;
+    float away = Distance(0.5 * (a.p + b.p), across, seen);
+    float pixels = across * push.settings.upward * push.settings.height * 0.5 / max(away, max(across * 0.25, 1e-4));
+    if (!seen) pixels /= 8.0;
+    else atomicMin(push.counts.nearest, floatBitsToUint(away));
+    return min(want, pixels / (push.settings.pixels * coarse));
+}
+
+// the point halfway: the same numbers whichever way round the two are given
+Corner Half(Corner a, Corner b) {
+    Corner m;
+    m.p = 0.5 * (a.p + b.p);
+    m.uv = 0.5 * (a.uv + b.uv);
+    m.density = 0.5 * (a.density + b.density);
+    m.n = a.n == b.n ? a.n : Pack(Unpack(min(a.n, b.n)) + Unpack(max(a.n, b.n)));
+    m.d = a.d == b.d ? a.d : Pack(Unpack(min(a.d, b.d)) + Unpack(max(a.d, b.d)));
+    return m;
+}
+
+// room for `n` more triangles in a list; ~0 when there is none
+uint Take(uint list, uint n) {
+    uint at = atomicAdd(push.counts.list[list].count, n);
+    if (at + n > push.settings.capacity) { atomicOr(push.counts.overflow, 1u); return ~0u; }
+    atomicMax(push.counts.list[list].x, (at + n + 255u) / 256u);
+    return at;
+}
+
+void Put(Triangles into, uint at, Corner a, Corner b, Corner c, uint base) {
+    into.t[at].v[0] = a;
+    into.t[at].v[1] = b;
+    into.t[at].v[2] = c;
+    into.t[at].base = base;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= min(push.counts.list[push.list].count, push.settings.capacity)) return;
+    Triangle t = push.from.t[i];
+    uint other = 1u - push.list;
+    uint marked = 0u, sides = 0u;
+    for (uint k = 0u; k < 3u && push.last == 0u; ++k)
+        if (Wish(t.v[k], t.v[(k + 1u) % 3u]) > 1.0) { marked |= 1u << k; ++sides; }
+    if (sides == 0u) {
+        uint at = Take(2u, 1u);
+        if (at != ~0u) push.done.t[at] = t;
+        return;
+    }
+    uint at = Take(other, sides + 1u);
+    if (at == ~0u) return;
+    if (sides == 3u) {
+        Corner ab = Half(t.v[0], t.v[1]), bc = Half(t.v[1], t.v[2]), ca = Half(t.v[2], t.v[0]);
+        Put(push.to, at, t.v[0], ab, ca, t.base);
+        Put(push.to, at + 1u, ab, t.v[1], bc, t.base);
+        Put(push.to, at + 2u, ca, bc, t.v[2], t.base);
+        Put(push.to, at + 3u, ab, bc, ca, t.base);
+    } else if (sides == 1u) {
+        uint k = marked == 1u ? 0u : marked == 2u ? 1u : 2u;
+        Corner a = t.v[k], b = t.v[(k + 1u) % 3u], c = t.v[(k + 2u) % 3u], ab = Half(a, b);
+        Put(push.to, at, a, ab, c, t.base);
+        Put(push.to, at + 1u, ab, b, c, t.base);
+    } else {   // two: turn it so that the edge left whole is c to a
+        uint k = (marked & 4u) == 0u ? 0u : (marked & 1u) == 0u ? 1u : 2u;
+        Corner a = t.v[k], b = t.v[(k + 1u) % 3u], c = t.v[(k + 2u) % 3u], ab = Half(a, b), bc = Half(b, c);
+        Put(push.to, at, ab, b, bc, t.base);
+        // the four-sided rest, along its shorter diagonal
+        vec3 first = bc.p - a.p, second = c.p - ab.p;
+        if (dot(first, first) <= dot(second, second)) {
+            Put(push.to, at + 1u, a, ab, bc, t.base);
+            Put(push.to, at + 2u, a, bc, c, t.base);
+        } else {
+            Put(push.to, at + 1u, a, ab, c, t.base);
+            Put(push.to, at + 2u, ab, bc, c, t.base);
+        }
+    }
+}

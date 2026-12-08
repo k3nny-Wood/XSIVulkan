@@ -152,9 +152,11 @@ outline, shadows, occlusion and reflections follow the relief.
   **Height that does not move** is the midlevel.
 - **How fine:** in a perspective view, finely near the camera (edges of about three pixels), coarsely far away and out
   of sight, and never finer than about three texels of the height picture. Once a moved camera comes to rest the meshes
-  are split anew, which on a large ground takes a second or so; moving the view itself is not slowed. The most triangles
-  a mesh is set in the effect settings (1,000,000 by default; 2,000,000 suits a large landscape). The settings also
-  switch displacement off.
+  are split anew; moving the view itself is not slowed. The most triangles a mesh is set in the effect settings
+  (1,000,000 by default; 2,000,000 suits a large landscape). The settings also switch displacement off.
+- **Where it is done:** on the graphics card, where it can ray trace; a large ground is split anew in about a tenth of a
+  second on an RTX 4070. Elsewhere, or if the card runs out of memory, the processor does it, which takes several times
+  as long. While in use the card holds working lists of about 340 MB per 1,000,000 triangles of the setting.
 - With several perspective views, meshes are split for the one last navigated. Meshes shown by model instances, and
   everything when only parallel views draw, are split evenly instead.
 - Splitting is linear (the shape is not rounded). Height pictures are used with 8 bits, at 2048 texels or less. NURBS
@@ -364,7 +366,8 @@ After editing a shader: `python tools/mkshaders.py`.
 | `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
 | `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
 | `src/instance_place.*` | Where model instances put their meshes |
-| `src/displace.*`, `src/displace_test.cpp` | True displacement: splitting and moving a mesh, and its tests |
+| `src/displace.*`, `src/displace_test.cpp` | True displacement on the processor: splitting and moving a mesh, and its tests |
+| `src/gpu_split.inc`, `shaders/split.*`, `shaders/displace.comp` | The same on the graphics card (tested in `src/interop_test.cpp`) |
 | `src/megascans.*` | The Quixel Bridge importer |
 | `src/render_stall.*` | The render core freeze workaround |
 | `src/match_cycles.*`, `src/color_lut.*` | Match Cycles: the render's light units and view transform |

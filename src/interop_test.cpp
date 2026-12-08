@@ -11,7 +11,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 typedef void(APIENTRY* GenFn)(GLsizei, GLuint*);
@@ -46,6 +48,105 @@ static DrawItem Item(uint32_t mesh, int r, int g, int b) {
     DrawItem d{}; d.mesh = mesh; Identity(d.model);
     d.color[0] = r / 255.0f; d.color[1] = g / 255.0f; d.color[2] = b / 255.0f; d.color[3] = 1.0f;
     return d;
+}
+
+// True displacement on the graphics card, beside the same on the processor.
+static void DisplaceChecks(unsigned fbo, BindFn bindF) {
+    const int w = 640, h = 360;
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    std::string err;
+    std::string why;
+    if (!InteropCanDisplace(why)) { printf("no displacement on this graphics card: not checked\n"); return; }
+    // a square whose picture rises like a roof along u
+    std::vector<uint8_t> picture(256 * 256 * 4);
+    for (int y = 0; y < 256; ++y)
+        for (int x = 0; x < 256; ++x) {
+            const uint8_t v = uint8_t(x < 128 ? x * 2 : (255 - x) * 2);
+            for (int k = 0; k < 4; ++k) picture[(size_t(y) * 256 + x) * 4 + k] = v;
+        }
+    auto map = std::make_shared<HeightMap>();
+    map->Make(picture.data(), 256, 256);
+    const std::vector<float> base = {-0.9f, -0.9f, 0, 0, 0, 1, 0, 0,  0.9f, -0.9f, 0, 0, 0, 1, 1, 0,  0.9f, 0.9f, 0, 0, 0, 1, 1, 1,  -0.9f, 0.9f, 0, 0, 0, 1, 0, 1};
+    const std::vector<uint32_t> indices = {0, 1, 2, 0, 2, 3}, weld = {0, 1, 2, 3};
+    std::vector<DisplaceRange> ranges(1);
+    ranges[0].count = 6; ranges[0].how.on = true; ranges[0].how.map = map; ranges[0].how.scale = 0.3f; ranges[0].how.midlevel = 0.5f;
+
+    auto draw = [&](uint32_t mesh, std::vector<Px>& out) {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {Item(mesh, 200, 200, 200)}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "a displaced frame renders");
+        out.clear();
+        for (int y = 40; y < h - 40; y += 8)
+            for (int x = 40; x < w - 40; x += 8) out.push_back(Read(x, y));
+    };
+
+    DisplaceView view;   // off: split by the picture alone, so that both must make the very same triangles
+    Subdivision split;
+    std::vector<float> moved;
+    Subdivide(base, indices, weld, 4, ranges, view, 1000000, 8, split);
+    Displace(split, base, ranges, moved);
+    GpuDisplaced card;
+    bool ok = InteropDisplaceMesh(41, base.data(), 4, indices.data(), 6, weld.data(), 4, ranges, view, 1000000, 8, card, err);
+    if (!ok) printf("FAIL: %s\n", err.c_str());
+    Check(ok, "the card displaces a mesh");
+    if (!ok) return;
+    printf("displaced      %u triangles on the card, %zu on the processor\n", card.triangles, split.indices.size() / 3);
+    Check(card.triangles == uint32_t(split.indices.size() / 3), "the card makes as many triangles as the processor");
+    Check(card.ranges.size() == 1 && card.ranges[0].first == 0 && card.ranges[0].second == card.triangles * 3, "and says where they are");
+    Check(InteropSetMesh(40, moved.data(), uint32_t(moved.size() / 8), split.indices.data(), uint32_t(split.indices.size()), err), "the processor's mesh uploads");
+    std::vector<Px> processor, graphics;
+    draw(40, processor);
+    draw(41, graphics);
+    int worst = 0, apart = 0;
+    for (size_t i = 0; i < processor.size(); ++i) {
+        const int d = (std::max)(abs(int(processor[i].c[0]) - graphics[i].c[0]), abs(int(processor[i].c[1]) - graphics[i].c[1]));
+        worst = (std::max)(worst, d);
+        if (d > 6) ++apart;
+    }
+    printf("displaced      picture: %d of %zu samples differ by more than 6 levels (worst %d)\n", apart, processor.size(), worst);
+    Check(apart < int(processor.size()) / 20, "the two look alike");
+
+    ok = InteropDisplaceMesh(41, base.data(), 4, indices.data(), 6, weld.data(), 4, ranges, view, 2000, 8, card, err);
+    Check(ok && card.triangles > 100 && card.triangles <= 2000 + 2000 / 8, "the budget holds it back");
+    // two squares sharing a side, with other UVs, another strength and normals that lean apart there: no gap may open
+    {
+        const float lean = 0.5f, up = 0.8660254f;
+        const std::vector<float> two = {
+            -0.9f, -0.9f, 0, -lean, 0, up, 0.00f, 0,   0.0f, -0.9f, 0, -lean, 0, up, 0.45f, 0,   0.0f, 0.9f, 0, -lean, 0, up, 0.45f, 1,   -0.9f, 0.9f, 0, -lean, 0, up, 0.00f, 1,
+             0.0f, -0.9f, 0,  lean, 0, up, 0.17f, 0.3f,  0.9f, -0.9f, 0,  lean, 0, up, 0.62f, 0.3f,  0.9f, 0.9f, 0,  lean, 0, up, 0.62f, 1.3f,  0.0f, 0.9f, 0,  lean, 0, up, 0.17f, 1.3f};
+        const std::vector<uint32_t> quads = {0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7};
+        const std::vector<uint32_t> welded = {0, 1, 2, 3, 1, 4, 5, 2}, apart = {0, 1, 2, 3, 4, 5, 6, 7};
+        std::vector<DisplaceRange> both(2);
+        both[0] = ranges[0];
+        both[1] = ranges[0];
+        both[1].first = 6; both[1].how.scale = 0.5f;
+        auto holes = [&](const std::vector<uint32_t>& points, uint32_t count) {
+            GpuDisplaced made;
+            const bool done = InteropDisplaceMesh(42, two.data(), 8, quads.data(), 12, points.data(), count, both, view, 1000000, 8, made, err);
+            if (!done) printf("FAIL: %s\n", err.c_str());
+            Check(done, "two materials displace");
+            std::vector<Px> unused;
+            draw(42, unused);
+            int open = 0;
+            for (int y = 60; y < h - 60; ++y)
+                for (int x = w / 2 - 70; x < w / 2 + 70; ++x)
+                    if (Near(Read(x, y), 51, 77, 102)) ++open;
+            return open;
+        };
+        const int torn = holes(apart, 8), closed = holes(welded, 6);
+        printf("displaced      along a seam: %d pixels show through unwelded, %d welded\n", torn, closed);
+        Check(torn > 200, "unwelded squares come apart (so the check can see it)");
+        Check(closed == 0, "welded ones stay closed across UVs, materials and a hard edge");
+        InteropRemoveMesh(42);
+    }
+    // and the mesh can be given by the processor again afterwards
+    Check(InteropSetMesh(41, base.data(), 4, indices.data(), 6, err), "the same mesh uploads again");
+    InteropRemoveMesh(40);
+    InteropRemoveMesh(41);
 }
 
 // Depth test between meshes, lighting from the normal, the model matrix, vertex updates and removal.
@@ -1596,6 +1697,7 @@ int main(int argc, char** argv) {
     EffectChecks(fbo[0], bindF);
     MatchChecks(fbo[0], bindF);
     StressChecks(fbo[0], bindF);
+    DisplaceChecks(fbo[0], bindF);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");

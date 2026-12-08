@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <execution>
+#include <intrin.h>
+#include <memory>
+#include <numeric>
 
 void HeightMap::Make(const uint8_t* rgba, int width, int height) {
     levels.clear();
@@ -90,8 +94,64 @@ private:
     size_t mask_ = 0, count_ = 0;
 };
 
-// an edge to be split: how much it is wanted, how many triangles are on it, and the point made in its middle
+// an edge to be split: how much it is wanted (below nothing: the budget does not reach it), how many triangles are on it,
+// and the point made in its middle
 struct Edge { float want = 0.0f; uint32_t sharing = 0, point = ~0u; };
+
+// The work is shared between the processor's cores: items are taken in pieces of a fixed size, so that what comes out
+// does not depend on how many cores there are.
+constexpr size_t kPiece = 4096;
+size_t Pieces(size_t count) { return (count + kPiece - 1) / kPiece; }
+
+// f(which) for each of `count` jobs, side by side
+template <class F> void Together(size_t count, F f) {
+    if (count < 2) { if (count) f(size_t(0)); return; }
+    std::vector<uint32_t> jobs(count);
+    std::iota(jobs.begin(), jobs.end(), 0u);
+    std::for_each(std::execution::par, jobs.begin(), jobs.end(), [&](uint32_t job) { f(size_t(job)); });
+}
+// f(piece, begin, end) for the pieces of `count` items
+template <class F> void InPieces(size_t count, F f) {
+    Together(Pieces(count), [&](size_t piece) { f(piece, piece * kPiece, (std::min)(count, (piece + 1) * kPiece)); });
+}
+
+// The edge tables are in many parts, by bits of the key's hash that a part's own table does not use: each part can be
+// filled by a core of its own.
+constexpr size_t kShards = 64;
+size_t Shard(uint64_t key) { return size_t((key * 0x9E3779B97F4A7C15ull) >> 58); }
+
+// What a range's triangles have for the parts of a table, up to one item for each corner: found by many cores at once,
+// kept in one piece of memory, and taken part by part in the triangles' order.
+template <class Item> class Binned {
+public:
+    // f(triangle, give) calls give(item) for what the triangle has; Item has a `key`
+    template <class F> Binned(size_t triangles, F f) : pieces_(Pieces(triangles)), items_(new Item[triangles * 3]), start_(pieces_ * (kShards + 1), 0) {
+        InPieces(triangles, [&](size_t piece, size_t begin, size_t stop) {
+            thread_local std::vector<Item> found;
+            found.clear();
+            uint32_t* start = &start_[piece * (kShards + 1)];
+            for (size_t t = begin; t < stop; ++t) f(t, [&](const Item& item) { found.push_back(item); ++start[Shard(item.key) + 1]; });
+            for (size_t shard = 0; shard < kShards; ++shard) start[shard + 1] += start[shard];
+            uint32_t next[kShards];
+            for (size_t shard = 0; shard < kShards; ++shard) next[shard] = start[shard];
+            for (const Item& item : found) items_[begin * 3 + next[Shard(item.key)]++] = item;
+        });
+    }
+    size_t count(size_t shard) const {
+        size_t n = 0;
+        for (size_t piece = 0; piece < pieces_; ++piece) n += start_[piece * (kShards + 1) + shard + 1] - start_[piece * (kShards + 1) + shard];
+        return n;
+    }
+    template <class F> void each(size_t shard, F f) const {
+        for (size_t piece = 0; piece < pieces_; ++piece)
+            for (uint32_t i = start_[piece * (kShards + 1) + shard]; i < start_[piece * (kShards + 1) + shard + 1]; ++i) f(items_[piece * kPiece * 3 + i]);
+    }
+
+private:
+    size_t pieces_;
+    std::unique_ptr<Item[]> items_;
+    std::vector<uint32_t> start_;
+};
 
 }  // namespace
 
@@ -126,7 +186,7 @@ void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indi
     auto key = [](uint32_t a, uint32_t b) { if (a > b) std::swap(a, b); return uint64_t(a) << 32 | b; };
     float pixels = (std::max)(view.pixels, 0.5f);
     // how much an edge wants to be split: above 1 it does
-    auto wish = [&](uint32_t a, uint32_t b, const HeightMap& map) {
+    auto wish = [&](uint32_t a, uint32_t b, const HeightMap& map, float& nearest) {
         const float* p = &at[size_t(a) * 5];
         const float* q = &at[size_t(b) * 5];
         const float du = (q[3] - p[3]) * map.levels[0].width, dv = (q[4] - p[4]) * map.levels[0].height;
@@ -141,121 +201,203 @@ void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indi
         const float distance = std::sqrt(ex * ex + ey * ey + w * w);
         float size = length * upward * view.height * 0.5f / (std::max)(distance, (std::max)(length * 0.25f, 1e-4f));
         if (!seen) size /= 8.0f;   // out of sight: coarse, but there for shadows and reflections
-        else out.nearest = (std::min)(out.nearest, distance);
+        else nearest = (std::min)(nearest, distance);
         return (std::min)(want, size / pixels);
     };
 
     // more asked for than the budget holds: coarser everywhere alike, so that the far ground does not take what the near
     // ground needs. A triangle wanting `w` on its longest edge ends up as about w squared of them.
+    auto pictured = [&](size_t r) {
+        const Displacement& how = ranges[r].how;
+        return how.on && how.scale != 0.0f && how.map && !how.map->levels.empty();
+    };
     for (int attempt = 0; view.on && attempt < 4; ++attempt) {
         double estimate = 0.0;
         for (size_t r = 0; r < ranges.size(); ++r) {
-            const Displacement& how = ranges[r].how;
-            const bool picture = how.on && how.scale != 0.0f && how.map && !how.map->levels.empty();
-            for (size_t t = 0; t + 2 < active[r].size(); t += 3) {
-                float want = 1.0f;
-                if (picture) for (int k = 0; k < 3; ++k) want = (std::max)(want, wish(active[r][t + k], active[r][t + (k + 1) % 3], *how.map));
-                if (std::isfinite(want)) estimate += double((std::min)(want, 256.0f)) * (std::min)(want, 256.0f);
-            }
+            const std::vector<uint32_t>& list = active[r];
+            const bool picture = pictured(r);
+            std::vector<double> sum(Pieces(list.size() / 3), 0.0);
+            std::vector<float> nearest(sum.size(), 1e30f);
+            InPieces(list.size() / 3, [&](size_t piece, size_t begin, size_t stop) {
+                for (size_t t = begin * 3; t < stop * 3; t += 3) {
+                    float want = 1.0f;
+                    if (picture) for (int k = 0; k < 3; ++k) want = (std::max)(want, wish(list[t + k], list[t + (k + 1) % 3], *ranges[r].how.map, nearest[piece]));
+                    if (std::isfinite(want)) sum[piece] += double((std::min)(want, 256.0f)) * (std::min)(want, 256.0f);
+                }
+            });
+            for (size_t piece = 0; piece < sum.size(); ++piece) { estimate += sum[piece]; out.nearest = (std::min)(out.nearest, nearest[piece]); }
         }
         if (estimate <= double(budget) * 1.1) break;
         pixels *= float((std::min)(std::sqrt(estimate / double((std::max)(budget, size_t(1)))), 4.0));
     }
 
+    struct Wanted { uint64_t key; float want; };
+    struct Middle { uint64_t key; Edge* edge; };
     bool full = false;
-    size_t expected = 1024;   // edges to split in a pass: about twice as many each time at most
     for (int pass = 0; pass < most && !full; ++pass) {
-        PairTable<Edge> edges(expected);   // by the two points
+        // the edges that want splitting, by their two points
+        std::vector<PairTable<Edge>> edges(kShards, PairTable<Edge>(8));
         for (size_t r = 0; r < ranges.size(); ++r) {
-            const Displacement& how = ranges[r].how;
-            if (!how.on || how.scale == 0.0f || !how.map || how.map->levels.empty()) continue;
+            if (!pictured(r)) continue;
+            const HeightMap& map = *ranges[r].how.map;
             const std::vector<uint32_t>& list = active[r];
-            for (size_t t = 0; t + 2 < list.size(); t += 3)
+            std::vector<float> nearest(Pieces(list.size() / 3), 1e30f);
+            const Binned<Wanted> found(list.size() / 3, [&](size_t triangle, auto give) {
                 for (int k = 0; k < 3; ++k) {
-                    const uint32_t a = list[t + k], b = list[t + (k + 1) % 3];
-                    const float want = wish(a, b, *how.map);
-                    if (!(want > 1.0f)) continue;
-                    Edge& edge = edges.at(key(out.weld[a], out.weld[b]));
-                    edge.want = (std::max)(edge.want, want);
+                    const uint32_t a = list[triangle * 3 + k], b = list[triangle * 3 + (k + 1) % 3];
+                    const float want = wish(a, b, map, nearest[triangle / kPiece]);
+                    if (want > 1.0f) give(Wanted{key(out.weld[a], out.weld[b]), want});
                 }
+            });
+            for (float n : nearest) out.nearest = (std::min)(out.nearest, n);
+            Together(kShards, [&](size_t shard) {
+                if (edges[shard].empty()) edges[shard] = PairTable<Edge>(found.count(shard) / 2 + 8);
+                found.each(shard, [&](const Wanted& w) {
+                    Edge& edge = edges[shard].at(w.key);
+                    edge.want = (std::max)(edge.want, w.want);
+                });
+            });
         }
-        if (edges.empty()) break;
-        // the triangles on each wanted edge: one more for each when it is split
-        size_t added = 0;
-        for (size_t r = 0; r < ranges.size(); ++r)
-            for (size_t t = 0; t + 2 < active[r].size(); t += 3)
-                for (int k = 0; k < 3; ++k)
-                    if (Edge* edge = edges.find(key(out.weld[active[r][t + k]], out.weld[active[r][t + (k + 1) % 3]]))) { ++edge->sharing; ++added; }
-        if (triangles + added > budget) {   // the most wanted edges, as far as the budget goes; and that is the end of it
-            std::vector<std::pair<float, uint64_t>> order;
-            edges.each([&](uint64_t k, const Edge& e) { order.push_back({e.want, k}); });
-            std::sort(order.begin(), order.end(), [](const std::pair<float, uint64_t>& a, const std::pair<float, uint64_t>& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-            PairTable<Edge> kept(order.size());
-            size_t count = triangles;
-            for (const auto& e : order) {
-                const Edge edge = *edges.find(e.second);
-                if (count + edge.sharing > budget) break;
-                count += edge.sharing;
-                kept.at(e.second) = edge;
-            }
-            edges = std::move(kept);
-            full = true;
-            if (edges.empty()) break;
-        }
+        bool none = true;
+        for (const PairTable<Edge>& table : edges) none = none && table.empty();
+        if (none) break;
 
-        PairTable<uint32_t> nodes(added);
-        auto halfway = [&](uint32_t a, uint32_t b) {
-            bool made = false;
-            uint32_t& node = nodes.at(key(a, b), &made);
-            if (made) {
-                node = uint32_t(out.weld.size());
-                Edge& edge = *edges.find(key(out.weld[a], out.weld[b]));
-                if (edge.point == ~0u) edge.point = out.welds++;
-                out.parents.push_back((std::min)(a, b));
-                out.parents.push_back((std::max)(a, b));
-                out.weld.push_back(edge.point);
-                float middle[8];
-                for (int k = 0; k < 5; ++k) middle[k] = 0.5f * (at[size_t(a) * 5 + k] + at[size_t(b) * 5 + k]);
-                at.insert(at.end(), middle, middle + 5);
-                for (int k = 0; k < 3; ++k) middle[k] = 0.5f * (normals[size_t(a) * 3 + k] + normals[size_t(b) * 3 + k]);
-                normals.insert(normals.end(), middle, middle + 3);
-            }
-            return node;
-        };
-        expected = added;
-        bool any = false;
+        // each triangle's edges among them, and the triangles on each: one more for each when it is split
+        std::vector<std::vector<Edge*>> on(ranges.size());
+        size_t added = 0;
         for (size_t r = 0; r < ranges.size(); ++r) {
-            std::vector<uint32_t> next;
-            next.reserve(active[r].size() * 2);
-            auto add = [&](uint32_t a, uint32_t b, uint32_t c) { next.push_back(a); next.push_back(b); next.push_back(c); };
-            for (size_t t = 0; t + 2 < active[r].size(); t += 3) {
-                const uint32_t v[3] = {active[r][t], active[r][t + 1], active[r][t + 2]};
-                int marked = 0, count = 0;
-                for (int k = 0; k < 3; ++k)
-                    if (edges.find(key(out.weld[v[k]], out.weld[v[(k + 1) % 3]]))) { marked |= 1 << k; ++count; }
-                if (!count) { done[r].insert(done[r].end(), v, v + 3); continue; }   // its edges will not be asked for again
-                any = true;
-                triangles += count;
-                if (count == 3) {
-                    const uint32_t ab = halfway(v[0], v[1]), bc = halfway(v[1], v[2]), ca = halfway(v[2], v[0]);
-                    add(v[0], ab, ca); add(ab, v[1], bc); add(ca, bc, v[2]); add(ab, bc, ca);
-                } else if (count == 1) {
-                    const int k = marked == 1 ? 0 : marked == 2 ? 1 : 2;
-                    const uint32_t a = v[k], b = v[(k + 1) % 3], c = v[(k + 2) % 3], ab = halfway(a, b);
-                    add(a, ab, c); add(ab, b, c);
-                } else {   // two: turn it so that the edge left whole is c to a
-                    const int k = !(marked & 4) ? 0 : !(marked & 1) ? 1 : 2;
-                    const uint32_t a = v[k], b = v[(k + 1) % 3], c = v[(k + 2) % 3], ab = halfway(a, b), bc = halfway(b, c);
-                    add(ab, b, bc);
-                    // the four-sided rest, along its shorter diagonal
-                    auto apart = [&](uint32_t i, uint32_t j) { float s = 0.0f; for (int n = 0; n < 3; ++n) { const float d = at[size_t(i) * 5 + n] - at[size_t(j) * 5 + n]; s += d * d; } return s; };
-                    if (apart(a, bc) <= apart(ab, c)) { add(a, ab, bc); add(a, bc, c); }
-                    else { add(a, ab, c); add(ab, bc, c); }
+            const std::vector<uint32_t>& list = active[r];
+            on[r].assign(list.size(), nullptr);
+            std::vector<size_t> found(Pieces(list.size() / 3), 0);
+            InPieces(list.size() / 3, [&](size_t piece, size_t begin, size_t stop) {
+                for (size_t t = begin * 3; t < stop * 3; t += 3)
+                    for (int k = 0; k < 3; ++k) {
+                        const uint64_t at_ = key(out.weld[list[t + k]], out.weld[list[t + (k + 1) % 3]]);
+                        if (Edge* edge = edges[Shard(at_)].find(at_)) {
+                            _InterlockedIncrement(reinterpret_cast<volatile long*>(&edge->sharing));
+                            on[r][t + k] = edge;
+                            ++found[piece];
+                        }
+                    }
+            });
+            for (size_t n : found) added += n;
+        }
+        if (triangles + added > budget) {   // the most wanted edges, as far as the budget goes; and that is the end of it
+            struct Ask { float want; uint64_t key; Edge* edge; };
+            std::vector<Ask> order;
+            for (PairTable<Edge>& table : edges) table.each([&](uint64_t k, const Edge& e) { order.push_back({e.want, k, table.find(k)}); });
+            std::sort(std::execution::par, order.begin(), order.end(), [](const Ask& a, const Ask& b) { return a.want > b.want || (a.want == b.want && a.key < b.key); });
+            size_t count = triangles, taken = 0;
+            for (; taken < order.size() && count + order[taken].edge->sharing <= budget; ++taken) count += order[taken].edge->sharing;
+            for (size_t i = taken; i < order.size(); ++i) order[i].edge->want = -1.0f;
+            full = true;
+            if (!taken) break;
+        }
+        auto split = [](const Edge* edge) { return edge && edge->want > 0.0f; };
+
+        // the middle point of each edge
+        uint32_t points[kShards] = {};
+        Together(kShards, [&](size_t shard) {
+            edges[shard].each([&](uint64_t k, const Edge& e) { if (e.want > 0.0f) edges[shard].find(k)->point = points[shard]++; });
+        });
+        uint32_t firstPoint[kShards];
+        for (size_t shard = 0; shard < kShards; ++shard) { firstPoint[shard] = out.welds; out.welds += points[shard]; }
+        Together(kShards, [&](size_t shard) {
+            edges[shard].each([&](uint64_t k, const Edge& e) { if (e.want > 0.0f) edges[shard].find(k)->point += firstPoint[shard]; });
+        });
+
+        // the new nodes: one for each pair of nodes with a split edge between them (two sides of a seam have their own)
+        std::vector<PairTable<uint32_t>> nodes(kShards, PairTable<uint32_t>(8));
+        std::vector<std::vector<Middle>> made(kShards);
+        for (size_t r = 0; r < ranges.size(); ++r) {
+            const std::vector<uint32_t>& list = active[r];
+            const Binned<Middle> found(list.size() / 3, [&](size_t triangle, auto give) {
+                for (int k = 0; k < 3; ++k) {
+                    Edge* edge = on[r][triangle * 3 + k];
+                    if (split(edge)) give(Middle{key(list[triangle * 3 + k], list[triangle * 3 + (k + 1) % 3]), edge});
                 }
+            });
+            Together(kShards, [&](size_t shard) {
+                if (nodes[shard].empty()) nodes[shard] = PairTable<uint32_t>(found.count(shard) / 2 + 8);
+                found.each(shard, [&](const Middle& m) {
+                    bool fresh = false;
+                    uint32_t& number = nodes[shard].at(m.key, &fresh);
+                    if (fresh) { number = uint32_t(made[shard].size()); made[shard].push_back(m); }
+                });
+            });
+        }
+        uint32_t firstNode[kShards];
+        uint32_t count = uint32_t(out.weld.size());
+        for (size_t shard = 0; shard < kShards; ++shard) { firstNode[shard] = count; count += uint32_t(made[shard].size()); }
+        if (count == out.weld.size()) break;
+        out.parents.resize(size_t(count - out.baseNodes) * 2);
+        out.weld.resize(count);
+        at.resize(size_t(count) * 5);
+        normals.resize(size_t(count) * 3);
+        Together(kShards, [&](size_t shard) {
+            for (size_t i = 0; i < made[shard].size(); ++i) {
+                const size_t node = firstNode[shard] + i;
+                const uint32_t a = uint32_t(made[shard][i].key >> 32), b = uint32_t(made[shard][i].key);   // the lower first
+                out.parents[(node - out.baseNodes) * 2] = a;
+                out.parents[(node - out.baseNodes) * 2 + 1] = b;
+                out.weld[node] = made[shard][i].edge->point;
+                for (int k = 0; k < 5; ++k) at[node * 5 + k] = 0.5f * (at[size_t(a) * 5 + k] + at[size_t(b) * 5 + k]);
+                for (int k = 0; k < 3; ++k) normals[node * 3 + k] = 0.5f * (normals[size_t(a) * 3 + k] + normals[size_t(b) * 3 + k]);
             }
+        });
+        out.levels.push_back(count);
+        auto halfway = [&](uint32_t a, uint32_t b) {
+            const uint64_t pair = key(a, b);
+            const size_t shard = Shard(pair);
+            return firstNode[shard] + *nodes[shard].find(pair);
+        };
+
+        // the triangles: first how many each piece makes, then writing them into their places
+        for (size_t r = 0; r < ranges.size(); ++r) {
+            const std::vector<uint32_t>& list = active[r];
+            const size_t pieces = Pieces(list.size() / 3);
+            std::vector<size_t> more(pieces + 1, 0), rest(pieces + 1, 0);   // indices to split on, and done with
+            InPieces(list.size() / 3, [&](size_t piece, size_t begin, size_t stop) {
+                for (size_t t = begin * 3; t < stop * 3; t += 3) {
+                    const int marked = int(split(on[r][t])) + int(split(on[r][t + 1])) + int(split(on[r][t + 2]));
+                    if (marked) more[piece + 1] += size_t(marked + 1) * 3; else rest[piece + 1] += 3;
+                }
+            });
+            for (size_t piece = 0; piece < pieces; ++piece) { more[piece + 1] += more[piece]; rest[piece + 1] += rest[piece]; }
+            std::vector<uint32_t> next(more[pieces]);
+            const size_t before = done[r].size();
+            done[r].resize(before + rest[pieces]);
+            InPieces(list.size() / 3, [&](size_t piece, size_t begin, size_t stop) {
+                uint32_t* to = next.data() + more[piece];
+                uint32_t* kept = done[r].data() + before + rest[piece];
+                auto add = [&](uint32_t a, uint32_t b, uint32_t c) { *to++ = a; *to++ = b; *to++ = c; };
+                for (size_t t = begin * 3; t < stop * 3; t += 3) {
+                    const uint32_t v[3] = {list[t], list[t + 1], list[t + 2]};
+                    int marked = 0, sides = 0;
+                    for (int k = 0; k < 3; ++k)
+                        if (split(on[r][t + k])) { marked |= 1 << k; ++sides; }
+                    if (!sides) { for (int k = 0; k < 3; ++k) *kept++ = v[k]; continue; }   // its edges will not be asked for again
+                    if (sides == 3) {
+                        const uint32_t ab = halfway(v[0], v[1]), bc = halfway(v[1], v[2]), ca = halfway(v[2], v[0]);
+                        add(v[0], ab, ca); add(ab, v[1], bc); add(ca, bc, v[2]); add(ab, bc, ca);
+                    } else if (sides == 1) {
+                        const int k = marked == 1 ? 0 : marked == 2 ? 1 : 2;
+                        const uint32_t a = v[k], b = v[(k + 1) % 3], c = v[(k + 2) % 3], ab = halfway(a, b);
+                        add(a, ab, c); add(ab, b, c);
+                    } else {   // two: turn it so that the edge left whole is c to a
+                        const int k = !(marked & 4) ? 0 : !(marked & 1) ? 1 : 2;
+                        const uint32_t a = v[k], b = v[(k + 1) % 3], c = v[(k + 2) % 3], ab = halfway(a, b), bc = halfway(b, c);
+                        add(ab, b, bc);
+                        // the four-sided rest, along its shorter diagonal
+                        auto apart = [&](uint32_t i, uint32_t j) { float s = 0.0f; for (int n = 0; n < 3; ++n) { const float d = at[size_t(i) * 5 + n] - at[size_t(j) * 5 + n]; s += d * d; } return s; };
+                        if (apart(a, bc) <= apart(ab, c)) { add(a, ab, bc); add(a, bc, c); }
+                        else { add(a, ab, c); add(ab, bc, c); }
+                    }
+                }
+            });
+            triangles += (next.size() + rest[pieces] - list.size()) / 3;
             active[r].swap(next);
         }
-        if (!any) break;
         out.level = pass + 1;
     }
 
@@ -289,20 +431,63 @@ void Subdivide(const std::vector<float>& base, const std::vector<uint32_t>& indi
     }
 }
 
+float DisplacePixels(const float* base, uint32_t nodes, const uint32_t* indices, uint32_t indexCount, const std::vector<DisplaceRange>& ranges,
+                     const DisplaceView& view, size_t budget) {
+    const float* m = view.clip;
+    const float across = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]), upward = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+    float pixels = (std::max)(view.pixels, 0.5f);
+    for (int attempt = 0; view.on && attempt < 4; ++attempt) {
+        double estimate = 0.0;
+        for (const DisplaceRange& r : ranges) {
+            const Displacement& how = r.how;
+            const bool picture = how.on && how.scale != 0.0f && how.map && !how.map->levels.empty();
+            for (size_t t = r.first; t + 2 < size_t(r.first) + r.count && t + 2 < indexCount; t += 3) {
+                float most = 1.0f;
+                for (int k = 0; picture && k < 3; ++k) {
+                    if (indices[t + k] >= nodes || indices[t + (k + 1) % 3] >= nodes) continue;
+                    const float* p = base + size_t(indices[t + k]) * 8;
+                    const float* q = base + size_t(indices[t + (k + 1) % 3]) * 8;
+                    const float du = (q[6] - p[6]) * how.map->levels[0].width, dv = (q[7] - p[7]) * how.map->levels[0].height;
+                    float want = std::sqrt(du * du + dv * dv) / 3.0f;
+                    const float x = 0.5f * (p[0] + q[0]), y = 0.5f * (p[1] + q[1]), z = 0.5f * (p[2] + q[2]);
+                    const float dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2], length = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float cx = m[0] * x + m[4] * y + m[8] * z + m[12], cy = m[1] * x + m[5] * y + m[9] * z + m[13], w = m[3] * x + m[7] * y + m[11] * z + m[15];
+                    const bool seen = w > -length && std::fabs(cx) < 1.2f * w + length * across && std::fabs(cy) < 1.2f * w + length * upward;
+                    const float ex = across > 0.0f ? cx / across : 0.0f, ey = upward > 0.0f ? cy / upward : 0.0f;
+                    float size = length * upward * view.height * 0.5f / (std::max)(std::sqrt(ex * ex + ey * ey + w * w), (std::max)(length * 0.25f, 1e-4f));
+                    if (!seen) size /= 8.0f;
+                    most = (std::max)(most, (std::min)(want, size / pixels));
+                }
+                if (std::isfinite(most)) estimate += double((std::min)(most, 256.0f)) * (std::min)(most, 256.0f);
+            }
+        }
+        if (estimate <= double(budget) * 1.1) break;
+        pixels *= float((std::min)(std::sqrt(estimate / double((std::max)(budget, size_t(1)))), 4.0));
+    }
+    return pixels;
+}
+
 void Displace(const Subdivision& split, const std::vector<float>& base, const std::vector<DisplaceRange>& ranges, std::vector<float>& out) {
     const size_t nodes = split.weld.size();
     out.assign(nodes * 8, 0.0f);
     std::copy(base.begin(), base.begin() + (std::min)(base.size(), size_t(split.baseNodes) * 8), out.begin());
-    for (size_t n = split.baseNodes; n < nodes; ++n) {
-        const size_t a = split.parents[(n - split.baseNodes) * 2], b = split.parents[(n - split.baseNodes) * 2 + 1];
-        for (int k = 0; k < 8; ++k) out[n * 8 + k] = 0.5f * (out[a * 8 + k] + out[b * 8 + k]);
+    size_t from = split.baseNodes;
+    for (uint32_t upto : split.levels) {   // a pass's nodes lie between nodes of the passes before
+        InPieces(upto - from, [&](size_t, size_t begin, size_t stop) {
+            for (size_t n = from + begin; n < from + stop; ++n) {
+                const size_t a = split.parents[(n - split.baseNodes) * 2], b = split.parents[(n - split.baseNodes) * 2 + 1];
+                for (int k = 0; k < 8; ++k) out[n * 8 + k] = 0.5f * (out[a * 8 + k] + out[b * 8 + k]);
+            }
+        });
+        from = upto;
     }
 
     std::vector<float> amount(split.welds, 0.0f), direction(size_t(split.welds) * 3, 0.0f);
     std::vector<uint32_t> asked(split.welds, 0);
     std::vector<uint8_t> seen(nodes, 0), displaced(split.welds, 0);
     std::vector<float> spacing(nodes, 0.0f);   // the mean length of the edges at a node, in texels
-    std::vector<uint32_t> edgesAt(nodes, 0);
+    std::vector<uint32_t> edgesAt(nodes, 0), mine;
+    std::vector<float> moves;
     for (size_t r = 0; r < ranges.size() && r < split.ranges.size(); ++r) {
         const Displacement& how = ranges[r].how;
         const size_t first = split.ranges[r].first, end = (std::min)(first + split.ranges[r].count, split.indices.size());
@@ -316,58 +501,74 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
                     const float length = std::sqrt(du * du + dv * dv);
                     spacing[a] += length; spacing[b] += length; ++edgesAt[a]; ++edgesAt[b];
                 }
+        // each node once, by the first range it is in
+        mine.clear();
         for (size_t i = first; i < end; ++i) {
             const uint32_t n = split.indices[i];
-            if (seen[n]) continue;
-            seen[n] = 1;
-            const uint32_t w = split.weld[n];
-            float move = 0.0f;
-            if (how.on) {
-                float h = how.height;
-                if (picture) {   // a copy of the picture whose texels are about as far apart as the points: no stray spikes
-                    int mip = 0;
-                    for (float e = edgesAt[n] ? spacing[n] / float(edgesAt[n]) : 0.0f; e >= 2.0f && std::isfinite(e); e *= 0.5f) ++mip;
-                    h = how.map->Sample(out[size_t(n) * 8 + 6], out[size_t(n) * 8 + 7], mip);
+            if (!seen[n]) { seen[n] = 1; mine.push_back(n); }
+        }
+        moves.assign(mine.size(), 0.0f);
+        if (how.on)
+            InPieces(mine.size(), [&](size_t, size_t begin, size_t stop) {
+                for (size_t i = begin; i < stop; ++i) {
+                    const uint32_t n = mine[i];
+                    float h = how.height;
+                    if (picture) {   // a copy of the picture whose texels are about as far apart as the points: no stray spikes
+                        int mip = 0;
+                        for (float e = edgesAt[n] ? spacing[n] / float(edgesAt[n]) : 0.0f; e >= 2.0f && std::isfinite(e); e *= 0.5f) ++mip;
+                        h = how.map->Sample(out[size_t(n) * 8 + 6], out[size_t(n) * 8 + 7], mip);
+                    }
+                    moves[i] = (h - how.midlevel) * how.scale;
                 }
-                move = (h - how.midlevel) * how.scale;
-                displaced[w] = 1;
-            }
-            amount[w] += move;
+            });
+        for (size_t i = 0; i < mine.size(); ++i) {
+            const uint32_t n = mine[i], w = split.weld[n];
+            if (how.on) displaced[w] = 1;
+            amount[w] += moves[i];
             ++asked[w];
             const float* d = &out[size_t(n) * 8 + 3];
             for (int k = 0; k < 3; ++k) direction[size_t(w) * 3 + k] += d[k];
         }
     }
-    for (size_t n = 0; n < nodes; ++n) {
-        const uint32_t w = split.weld[n];
-        if (!displaced[w] || !asked[w]) continue;
-        const float* d = &direction[size_t(w) * 3];
-        const float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-        if (length < 1e-12f) continue;
-        const float move = amount[w] / float(asked[w]) / length;
-        for (int k = 0; k < 3; ++k) out[n * 8 + k] += d[k] * move;
-    }
+    InPieces(nodes, [&](size_t, size_t begin, size_t stop) {
+        for (size_t n = begin; n < stop; ++n) {
+            const uint32_t w = split.weld[n];
+            if (!displaced[w] || !asked[w]) continue;
+            const float* d = &direction[size_t(w) * 3];
+            const float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (length < 1e-12f) continue;
+            const float move = amount[w] / float(asked[w]) / length;
+            for (int k = 0; k < 3; ++k) out[n * 8 + k] += d[k] * move;
+        }
+    });
 
     // new normals from the moved triangles, for the points that were displaced
-    std::vector<float> faces(size_t(split.groups) * 3, 0.0f);
-    for (size_t t = 0; t + 2 < split.indices.size(); t += 3) {
-        const float* a = &out[size_t(split.indices[t]) * 8];
-        const float* b = &out[size_t(split.indices[t + 1]) * 8];
-        const float* c = &out[size_t(split.indices[t + 2]) * 8];
-        const float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, v[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-        const float face[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
-        for (int corner = 0; corner < 3; ++corner) {
-            float* sum = &faces[size_t(split.group[split.indices[t + corner]]) * 3];
-            for (int k = 0; k < 3; ++k) sum[k] += face[k];
+    const size_t drawn = split.indices.size() / 3;
+    std::vector<float> across(drawn * 3);
+    InPieces(drawn, [&](size_t, size_t begin, size_t stop) {
+        for (size_t t = begin; t < stop; ++t) {
+            const float* a = &out[size_t(split.indices[t * 3]) * 8];
+            const float* b = &out[size_t(split.indices[t * 3 + 1]) * 8];
+            const float* c = &out[size_t(split.indices[t * 3 + 2]) * 8];
+            const float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, v[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            across[t * 3] = u[1] * v[2] - u[2] * v[1]; across[t * 3 + 1] = u[2] * v[0] - u[0] * v[2]; across[t * 3 + 2] = u[0] * v[1] - u[1] * v[0];
         }
-    }
-    for (size_t n = 0; n < nodes; ++n) {
-        if (!displaced[split.weld[n]]) continue;
-        const float* f = &faces[size_t(split.group[n]) * 3];
-        const float length = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
-        if (length < 1e-20f) continue;
-        float* d = &out[n * 8 + 3];
-        const float by = (f[0] * d[0] + f[1] * d[1] + f[2] * d[2] < 0.0f ? -1.0f : 1.0f) / length;   // on the side the old one was
-        for (int k = 0; k < 3; ++k) d[k] = f[k] * by;
-    }
+    });
+    std::vector<float> faces(size_t(split.groups) * 3, 0.0f);
+    for (size_t t = 0; t < drawn; ++t)
+        for (int corner = 0; corner < 3; ++corner) {
+            float* sum = &faces[size_t(split.group[split.indices[t * 3 + corner]]) * 3];
+            for (int k = 0; k < 3; ++k) sum[k] += across[t * 3 + k];
+        }
+    InPieces(nodes, [&](size_t, size_t begin, size_t stop) {
+        for (size_t n = begin; n < stop; ++n) {
+            if (!displaced[split.weld[n]]) continue;
+            const float* f = &faces[size_t(split.group[n]) * 3];
+            const float length = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+            if (length < 1e-20f) continue;
+            float* d = &out[n * 8 + 3];
+            const float by = (f[0] * d[0] + f[1] * d[1] + f[2] * d[2] < 0.0f ? -1.0f : 1.0f) / length;   // on the side the old one was
+            for (int k = 0; k < 3; ++k) d[k] = f[k] * by;
+        }
+    });
 }

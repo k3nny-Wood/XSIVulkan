@@ -71,6 +71,15 @@ namespace {
 
 struct Part { uint32_t first = 0, count = 0, material = 0; CRef source; std::wstring uvName; std::string shift; };   // the triangles of one material
 
+// what a displaced mesh is made from, kept so that a new camera needs nothing from Softimage but where the mesh is
+struct DisplaceInput {
+    std::vector<float> data;             // 8 floats a node, before splitting
+    std::vector<DisplaceRange> ranges;   // how each material's triangles move
+    int most = 0;                        // splits of a triangle's side at most
+    uint32_t vertices = 0;               // points the nodes belong to
+    uint64_t stamp = 0;                  // another for every mesh read
+};
+
 struct Entry {
     X3DObject object;
     Parameter visibility;   // cached: looking the property up again is slow
@@ -90,8 +99,9 @@ struct Entry {
     bool viewVisible = true;   // its view visibility, which instances inherit
     // true displacement: the triangles as XSI has them, and the split mesh the renderer is given in their place
     std::vector<uint32_t> baseIndices;
-    std::shared_ptr<Subdivision> split;
-    std::string splitKey;       // what the split was made for
+    std::shared_ptr<DisplaceInput> input;
+    std::shared_ptr<Subdivision> split;   // (split on the graphics card: only where each material's triangles are)
+    std::string splitKey;       // what the processor's split was made for
     uint32_t splitCamera = 0;   // ... and with which of the cameras
 };
 
@@ -107,6 +117,7 @@ struct SplitCamera {
     uint32_t version = 1;
 };
 SplitCamera g_camera;
+bool g_cardFailed = false;   // the graphics card could not displace a mesh: the processor does from then on
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
 // A NURBS surface is drawn as the triangles XSI tessellates it into.
@@ -1317,6 +1328,7 @@ bool UploadSurface(uint32_t id, Entry& e, bool topology, std::string& err, bool 
     }
     e.parts.push_back(part);
     e.split.reset();
+    e.input.reset();
     e.nodeVertex.assign(size_t(corners), 0);
     e.nodeUvSet.assign(size_t(corners), 0);
     if (!InteropSetMesh(id, data.data(), uint32_t(corners), indices.data(), uint32_t(indices.size()), err)) { e.uploaded = false; return false; }
@@ -1331,6 +1343,66 @@ void Multiply(const float a[16], const float b[16], float out[16]) {
 }
 
 void Columns(const MATH::CMatrix4& x, float m[16]);
+
+// Splits and moves a displaced mesh (e.input) and gives it to the renderer: on the graphics card where that can be
+// done, else on the processor. `topology`: the mesh's triangles may be other ones than last time.
+bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
+    const DisplaceInput& in = *e.input;
+    // instances show the mesh in other places than its own: those are split evenly
+    DisplaceView view;
+    if (g_camera.valid && !e.instanced) {
+        float model[16], eye[16];
+        Columns(e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), model);
+        Multiply(g_camera.view, model, eye);
+        Multiply(g_camera.projection, eye, view.clip);
+        view.height = float(g_camera.height);
+        view.on = true;
+    }
+    const auto began = std::chrono::steady_clock::now();
+    auto told = [&](size_t triangles, const char* where) {
+        static int lines = 0;
+        if (lines >= 40) return;
+        ++lines;
+        Report(std::string("displaced ") + e.object.GetName().GetAsciiString() + ": " + std::to_string(triangles) + " triangles" + (view.on ? " around the camera" : "") + " on " + where + " in "
+               + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()) + " ms\n", true);
+    };
+    std::string why;
+    if (!g_cardFailed && InteropCanDisplace(why)) {
+        GpuDisplaced done;
+        if (InteropDisplaceMesh(id, in.data.data(), uint32_t(in.data.size() / 8), e.baseIndices.data(), uint32_t(e.baseIndices.size()), e.nodeVertex.data(), in.vertices,
+                                in.ranges, view, uint32_t(g_displace.budget), in.most, done, why, in.stamp)) {
+            e.split = std::make_shared<Subdivision>();
+            for (const auto& r : done.ranges) e.split->ranges.push_back({r.first, r.second});
+            e.split->nearest = done.nearest;
+            e.splitKey.clear();
+            e.splitCamera = g_camera.version;
+            told(done.triangles, "the graphics card");
+            return true;
+        }
+        g_cardFailed = true;
+        e.split.reset();
+        Report("displacement on the graphics card failed (" + why + "): the processor does it from now on\n", true);
+    }
+    std::string key = std::to_string(view.on) + " " + std::to_string(g_displace.budget) + " " + std::to_string(in.most) + " " + std::to_string(in.data.size());
+    for (const DisplaceRange& r : in.ranges)
+        key += " " + std::to_string(r.first) + "," + std::to_string(r.count) + "," + std::to_string(r.how.on && r.how.scale != 0.0f) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.map.get()));
+    bool newTriangles = topology;
+    const bool splitting = !e.split || e.splitKey != key || (view.on && e.splitCamera != g_camera.version);
+    if (splitting) {
+        e.split = std::make_shared<Subdivision>();
+        Subdivide(in.data, e.baseIndices, e.nodeVertex, in.vertices, in.ranges, view, g_displace.budget, in.most, *e.split);
+        e.splitKey = key;
+        newTriangles = true;
+    } else if (topology) newTriangles = false;   // the same triangles as are there already
+    e.splitCamera = g_camera.version;
+    std::vector<float> moved;
+    Displace(*e.split, in.data, in.ranges, moved);
+    static const uint32_t none = 0;
+    const uint32_t* tri = newTriangles || !e.uploaded ? (e.split->indices.empty() ? &none : e.split->indices.data()) : nullptr;
+    if (!InteropSetMesh(id, moved.data(), uint32_t(moved.size() / 8), tri, uint32_t(e.split->indices.size()), err)) { e.uploaded = false; e.split.reset(); return false; }
+    if (splitting) told(e.split->indices.size() / 3, "the processor");
+    return true;
+}
 
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
@@ -1479,46 +1551,18 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         }
         ranges.push_back(range);
     }
-    bool newTriangles = topology;
-    std::vector<float> moved;
     if (displaced) {
-        // instances show the mesh in other places than its own: those are split evenly
-        DisplaceView view;
-        if (g_camera.valid && !e.instanced) {
-            float model[16], eye[16];
-            Columns(e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), model);
-            Multiply(g_camera.view, model, eye);
-            Multiply(g_camera.projection, eye, view.clip);
-            view.height = float(g_camera.height);
-            view.on = true;
-        }
-        std::string key = std::to_string(view.on) + " " + std::to_string(g_displace.budget) + " " + std::to_string(most) + " " + std::to_string(nodes);
-        for (const DisplaceRange& r : ranges)
-            key += " " + std::to_string(r.first) + "," + std::to_string(r.count) + "," + std::to_string(r.how.on && r.how.scale != 0.0f) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.map.get()));
-        if (!e.split || e.splitKey != key || (view.on && e.splitCamera != g_camera.version)) {
-            e.split = std::make_shared<Subdivision>();
-            const auto began = std::chrono::steady_clock::now();
-            Subdivide(data, e.baseIndices, e.nodeVertex, uint32_t(vertices), ranges, view, g_displace.budget, most, *e.split);
-            e.splitKey = key;
-            newTriangles = true;
-            static int told = 0;
-            if (told < 20) {
-                ++told;
-                Report(std::string("displaced ") + e.object.GetName().GetAsciiString() + ": " + std::to_string(e.split->indices.size() / 3) + " triangles"
-                       + (view.on ? " around the camera" : "") + ", split in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()) + " ms\n", true);
-            }
-        } else if (topology) newTriangles = false;   // the same triangles as are there already
-        e.splitCamera = g_camera.version;
-        Displace(*e.split, data, ranges, moved);
-    } else if (e.split) {
+        static uint64_t stamps = 0;
+        e.input = std::make_shared<DisplaceInput>(DisplaceInput{std::move(data), std::move(ranges), most, uint32_t(vertices), ++stamps});
+        if (!SplitMesh(id, e, topology, err)) return false;
+    } else {
+        const bool newTriangles = topology || e.split || !e.uploaded;
+        e.input.reset();
         e.split.reset();
-        newTriangles = true;
+        static const uint32_t none = 0;
+        const uint32_t* tri = newTriangles ? (e.baseIndices.empty() ? &none : e.baseIndices.data()) : nullptr;
+        if (!InteropSetMesh(id, data.data(), uint32_t(data.size() / 8), tri, uint32_t(e.baseIndices.size()), err)) { e.uploaded = false; return false; }
     }
-    static const uint32_t none = 0;
-    const std::vector<uint32_t>& drawn = e.split ? e.split->indices : e.baseIndices;
-    const uint32_t* tri = newTriangles || !e.uploaded ? (drawn.empty() ? &none : drawn.data()) : nullptr;
-    const std::vector<float>& sent = e.split ? moved : data;
-    if (!InteropSetMesh(id, sent.data(), uint32_t(sent.size() / 8), tri, uint32_t(drawn.size()), err)) { e.uploaded = false; e.split.reset(); return false; }
     static int levels = 0;
     if (topology && e.subdivision && levels < 10) {
         ++levels;
@@ -1810,6 +1854,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
+        g_cardFailed = false;
     }
     if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
     {
@@ -1848,9 +1893,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     if (g_camera.valid)
         for (auto& m : g_meshes) {
             Entry& e = m.second;
-            if (!e.split || e.instanced || !e.visible || e.splitCamera == g_camera.version || !e.object.IsValid()) continue;
+            if (!e.split || !e.input || e.instanced || !e.visible || e.splitCamera == g_camera.version || !e.object.IsValid()) continue;
             *work = "displace";
-            if (!Upload(m.first, e, false, err)) return false;
+            if (!SplitMesh(m.first, e, false, err)) return false;
         }
     FinishPictures();
     if (g_trace) Trace(what != 0);

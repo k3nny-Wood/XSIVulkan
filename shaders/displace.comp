@@ -1,0 +1,100 @@
+#version 460
+// The finished triangles' corners, moved by the height picture, written as the vertices the renderer draws. A point
+// that several triangles share must be moved alike by all of them, or the surface tears: inside a triangle of the mesh
+// that follows by itself; on its corners the amount was worked out beforehand; and along a side where the neighbour has
+// other UVs or another material both work out the average of the two.
+#include "split.glsl"
+
+float Value(uint m, uint level, ivec2 at) {
+    uvec4 l = push.settings.material[m].level[level];
+    ivec2 size = ivec2(l.xy);
+    at = ((at % size) + size) % size;
+    return push.settings.material[m].heights.h[l.z + uint(at.y) * l.x + uint(at.x)];
+}
+
+// as HeightMap::Sample
+float Sample(uint m, vec2 uv, uint level) {
+    vec2 p = fract(uv) * vec2(push.settings.material[m].level[level].xy) - 0.5;
+    ivec2 low = ivec2(floor(p));
+    vec2 f = p - floor(p);
+    float below = mix(Value(m, level, low), Value(m, level, low + ivec2(1, 0)), f.x);
+    float above = mix(Value(m, level, low + ivec2(0, 1)), Value(m, level, low + ivec2(1, 1)), f.x);
+    return mix(below, above, f.y);
+}
+
+// how far the point moves by material m at these UVs, when the points around it are `apart` texels apart
+float Moved(uint m, vec2 uv, float apart) {
+    float scale = push.settings.material[m].scale, midlevel = push.settings.material[m].midlevel;
+    if (push.settings.material[m].picture == 0u || scale == 0.0) return midlevel * scale;   // (a number: see gpu_split.inc)
+    uint levels = push.settings.material[m].levels;
+    float lod = clamp(log2(apart), 0.0, float(levels - 1u));
+    uint level = uint(lod);
+    float h = Sample(m, uv, level);
+    if (level + 1u < levels) h = mix(h, Sample(m, uv, level + 1u), lod - float(level));
+    return (h - midlevel) * scale;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= push.count) return;
+    i += push.first;
+    uint m = push.material;
+    Triangle t = push.done.t[i];
+    Base base = push.bases.b[t.base];
+    float scale = push.settings.material[m].scale;
+    for (uint k = 0u; k < 3u; ++k) {
+        Corner c = t.v[k];
+        vec3 n = Unpack(c.n);
+        // how far apart the points are around here, in texels: a copy of the picture to match, so no stray spikes
+        float apart = 2.5;
+        if (push.settings.viewOn != 0u) {
+            bool seen;
+            float away = Distance(c.p, 0.0, seen);
+            float edge = push.settings.pixels * away / max(push.settings.upward * push.settings.height * 0.5, 1e-6);
+            // (halving leaves the points about half as far apart as the longest edges allowed)
+            apart = max(apart, 0.5 * edge * c.density * (seen ? 1.0 : 8.0));
+        }
+        float move = 0.0;
+        bool found = false;
+        for (uint j = 0u; j < 3u && !found; ++j)
+            if (c.p == base.corner[j]) { move = push.moves.m[base.point[j]]; found = true; }
+        for (uint j = 0u; j < 3u && !found; ++j) {
+            if (base.seam[j] == ~0u) continue;
+            Seam s = push.seams.s[base.seam[j]];
+            vec3 along = s.b - s.a, to = c.p - s.a, off = cross(to, along);
+            float square = dot(along, along);
+            if (dot(off, off) > square * square * 1e-10) continue;   // not on this side of the triangle
+            float f = clamp(dot(to, along) / max(square, 1e-30), 0.0, 1.0);
+            uint first = min(s.own, s.other), second = max(s.own, s.other);
+            // in the same order from both sides, so that the sum comes out the same to the last bit
+            bool ownFirst = s.own < s.other || (s.own == s.other && (s.ownA.x < s.otherA.x || (s.ownA.x == s.otherA.x && s.ownA.y < s.otherA.y)));
+            vec2 one = ownFirst ? mix(s.ownA, s.ownB, f) : mix(s.otherA, s.otherB, f);
+            vec2 two = ownFirst ? mix(s.otherA, s.otherB, f) : mix(s.ownA, s.ownB, f);
+            move = 0.5 * (Moved(first, one, apart) + Moved(second, two, apart));
+            found = true;
+        }
+        if (!found) move = Moved(m, c.uv, apart);
+        vec3 p = c.p + Unpack(c.d) * move;
+        if (push.settings.material[m].picture != 0u && scale != 0.0) {
+            // the new normal, from the picture's slope
+            uint levels = push.settings.material[m].levels;
+            uint level = uint(clamp(log2(apart), 0.0, float(levels - 1u)));
+            vec2 step = 1.0 / vec2(push.settings.material[m].level[level].xy);
+            float du = (Sample(m, c.uv + vec2(step.x, 0.0), level) - Sample(m, c.uv - vec2(step.x, 0.0), level)) / (2.0 * step.x);
+            float dv = (Sample(m, c.uv + vec2(0.0, step.y), level) - Sample(m, c.uv - vec2(0.0, step.y), level)) / (2.0 * step.y);
+            vec3 slope = du * base.u + dv * base.v;
+            slope -= n * dot(slope, n);
+            n = normalize(n - scale * slope);
+        }
+        uint v = i * 3u + k;
+        push.vertices.f[v * 8u] = p.x;
+        push.vertices.f[v * 8u + 1u] = p.y;
+        push.vertices.f[v * 8u + 2u] = p.z;
+        push.vertices.f[v * 8u + 3u] = n.x;
+        push.vertices.f[v * 8u + 4u] = n.y;
+        push.vertices.f[v * 8u + 5u] = n.z;
+        push.vertices.f[v * 8u + 6u] = c.uv.x;
+        push.vertices.f[v * 8u + 7u] = c.uv.y;
+        push.indices.i[v] = v;
+    }
+}

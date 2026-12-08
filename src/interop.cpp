@@ -11,6 +11,8 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <execution>
+#include <numeric>
 #include <map>
 #include <memory>
 #include <tuple>
@@ -34,7 +36,7 @@ namespace {
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkCmdPipelineBarrier) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
     X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR)
 #define VK_RAY(X) \
     X(vkGetBufferDeviceAddress) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
@@ -691,7 +693,7 @@ void Idle() {
 // it goes into the graphics card's own memory where the processor can write there (with Resizable BAR that is all of
 // it, without it a small window); otherwise, or when that is full, into system memory.
 bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
-    if (size > b.capacity) {
+    if (size > b.capacity || !b.mapped) {   // (one the card made for itself cannot be written)
         DestroyBuffer(b);
         VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         if (S.rays && (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)))
@@ -1266,6 +1268,7 @@ bool Inverse(const float m[16], float out[16]) {
 }
 
 #include "raytrace.inc"
+#include "gpu_split.inc"
 
 // ---- shadow cameras (after ISX's): a box around the scene for an infinite light, the cone of a spot, a cube for a point light
 void LookAt(const float eye[3], const float forward[3], const float up[3], float m[16]) {
@@ -2172,6 +2175,34 @@ bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, co
     return true;
 }
 
+bool InteropCanDisplace(std::string& err) { return InitVulkan(err) && S.rays; }
+
+bool InteropDisplaceMesh(uint32_t id, const float* base, uint32_t nodes, const uint32_t* indices, uint32_t indexCount, const uint32_t* weld, uint32_t welds,
+                         const std::vector<DisplaceRange>& ranges, const DisplaceView& view, uint32_t budget, int most, GpuDisplaced& out, std::string& err,
+                         uint64_t stamp) {
+    if (!InteropCanDisplace(err)) { if (err.empty()) err = "the graphics card cannot do it"; return false; }
+    for (uint32_t i = 0; i < indexCount; ++i) if (indices[i] >= nodes || weld[indices[i]] >= welds) { err = "a triangle index is out of range"; return false; }
+    ++S.content;
+    Idle();
+    Mesh& m = S.meshes[id];
+    float reach = 0.0f;
+    for (const DisplaceRange& r : ranges) if (r.how.on) reach = (std::max)(reach, std::fabs(r.how.scale) * (1.0f + std::fabs(r.how.midlevel) + std::fabs(r.how.height)));
+    for (uint32_t i = 0; i < nodes; ++i)
+        for (int k = 0; k < 3; ++k) {
+            const float v = base[size_t(i) * 8 + k];
+            m.low[k] = i ? (std::min)(m.low[k], v - reach) : v - reach;
+            m.high[k] = i ? (std::max)(m.high[k], v + reach) : v + reach;
+        }
+    m.version = ++S.meshVersion;
+    if (!EnsureGpuSplit(err)) return false;
+    GpuInputCache& in = G.inputs[id];
+    bool ready = stamp != 0 && in.stamp == stamp;
+    if (!ready) ready = PrepareGpuInput(in, base, nodes, indices, indexCount, weld, welds, ranges, err);
+    in.stamp = ready ? stamp : 0;
+    if (!ready || !DisplaceOnCard(in, m, base, nodes, indices, indexCount, welds, ranges, view, budget, most, out, err)) { ForgetGpuInput(id); m.vertexCount = m.indexCount = 0; return false; }
+    return true;
+}
+
 void InteropRemoveMesh(uint32_t id) {
     const auto found = S.meshes.find(id);
     if (found == S.meshes.end()) return;
@@ -2184,6 +2215,7 @@ void InteropRemoveMesh(uint32_t id) {
         it = S.parts.erase(it);
     }
     S.meshes.erase(found);
+    ForgetGpuInput(id);
     ++S.content;
 }
 
@@ -2192,6 +2224,7 @@ bool InteropWantsMore() { return S.wantsMore; }
 
 void InteropClearMeshes() {
     while (!S.meshes.empty()) InteropRemoveMesh(S.meshes.begin()->first);
+    if (S.device) FreeGpuWork();
 }
 
 bool InteropSetTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err) {
@@ -2300,6 +2333,7 @@ void InteropShutdown() {
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
         InteropClearMeshes();
+        DestroyGpuSplit();
         ForgetMaterials();
         for (auto& t : S.textures) DestroyTexture(t.second);
         S.textures.clear();
