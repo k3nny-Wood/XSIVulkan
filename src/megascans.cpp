@@ -210,6 +210,23 @@ Sub VkWire(vkFrom, vkTo)
     Application.SIConnectShaderToCnxPoint vkFrom, vkTo, False
 End Sub
 
+' Cycles displaces the points a mesh has: its CyclesMesh property has it split the mesh finely while rendering
+Sub VkSplitForDisplacement(vkObject)
+    Set vkOwn = Nothing
+    On Error Resume Next
+    Set vkOwn = vkObject.Properties("CyclesMesh")
+    Err.Clear
+    If vkOwn Is Nothing Then
+        Set vkOwn = vkObject.AddProperty("CyclesMesh")
+        If Err.Number = 0 Then
+            Application.SetValue vkOwn.FullName & ".subdiv_type", 1   ' linear: the shape stays
+            Application.SetValue vkOwn.FullName & ".subdiv_max_level", 8
+        End If
+        If Err.Number <> 0 Then VkLog "no render subdivision for " & vkObject.Name & ": " & Err.Description : Err.Clear
+    End If
+    On Error GoTo 0
+End Sub
+
 ' an image texture node reading one of the maps; surfaces tile through the mapping node
 Function VkPicture(vkType, vkColour)
     Set vkImage = VkNode("ImageTexture", "img_" & vkType)
@@ -247,6 +264,7 @@ End Sub
 // (in two pieces: the compiler limits the length of one)
 LR"vbs(
 Sub VkBuild()
+    Set vkGrid = Nothing
     Set vkTargets = CreateObject("Scripting.Dictionary")
     If vkToSelection And Not vkModel Then
         Set vkTargets = VkSelectedMeshes()
@@ -368,12 +386,18 @@ Sub VkBuild()
         If vkModel Then vkSize = 1
         Application.SetValue vkHeight.FullName & ".Scale", vkSize
         VkWire VkPicture("displacement", False).FullName & ".outColor", vkHeight.FullName & ".Height"
-        VkWire vkHeight.FullName & ".outDisplacement", vkPath & ".displacement"
+        ' Sycles takes displacement from the material's Normal (bump map) port, not from its Displacement port
+        VkWire vkHeight.FullName & ".outDisplacement", vkPath & ".normal"
+        For Each vkObject In vkObjects
+            VkSplitForDisplacement vkObject
+        Next
     End If
 
     For vkIndex = 1 To vkTargets.Count - 1
         Application.AssignMaterial vkMaterial.FullName & "," & vkObjects(vkIndex).FullName
     Next
+    ' a new grid has no UVs: without them every map is read at one point
+    If Not vkGrid Is Nothing Then Application.CreateProjection vkGrid.FullName, siTxtPlanarXZ, , "Texture_Support", "Texture_Projection"
     VkLog vkName & ": material with " & vkMaps.Count & " maps on " & vkTargets.Count & " object(s)"
 End Sub
 

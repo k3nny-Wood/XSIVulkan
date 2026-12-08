@@ -85,7 +85,8 @@ XsiVulkan mode.
   the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).
   Not yet: volume attenuation, texture transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
   as white.
-- **Displacement** is faked by shifting texture coordinates (parallax occlusion): the outline does not change.
+- **Displacement** has two modes (the node's **Displacement** setting). **0, parallax** (the default) shifts texture
+  coordinates: the outline does not change. **1, true** moves the surface: see [True displacement](#true-displacement).
 - **HDR:** `Application.XsiVkEnvironmentSettings()` adds and opens the settings on the scene root: a `.hdr` file,
   intensity, rotation and exposure. It lights PBR materials (diffuse and reflections) and replaces the ambient level of
   the others. Perspective views show it as the background (switch and blur in the same panel); the grid stays on top.
@@ -112,7 +113,8 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 
 - Read: base colour, metallic, roughness, IOR, specular level and tint, emission and its strength, subsurface weight,
   radius and scale (X, Y, Z, in scene units, times the weight), transmission weight, images wired to base colour,
-  roughness, metallic and normal (through cycNormalMap).
+  roughness, metallic and normal (through cycNormalMap, with its **Strength**), and displacement (see
+  [True displacement](#true-displacement)).
 - **Colour nodes** (cycMixColor, cycMixRGB, cycMixFloat, cycBrightContrast, cycInvert, cycColorCurves, cycRGBCurves) feeding base
   colour, roughness or metallic (also on the Vulkan PBR node) are worked out with Cycles' formulas into one texture,
   chains of them included; their inputs may be values or images, and a factor an image (by its brightness, or its
@@ -123,7 +125,7 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   node above), **Alpha** (below 1, or an image wired to it, blends), a picture on the **emission colour**, and the green or blue of a
   picture split by a **Separate Color** node for roughness or metallic (glTF's packed picture).
 - Not read: other Cycles shaders and shader mixes, procedural textures, mapping nodes, bump, thin film, pictures on the coat, sheen
-  and anisotropy inputs, images on other settings, normal map strength.
+  and anisotropy inputs, images on other settings.
 - Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
   some of the light from the front leaves at the far side (so thin red parts look darker and bluer), and light falling
   on the far side comes through, red farthest. Both follow curves fitted to Cycles random walk renders of slabs, using
@@ -135,6 +137,22 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   it, the picture behind is read at a bent position. Rough glass is blurred (rays: several per pixel, with noise).
   Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
+
+## True displacement
+
+The mesh is split into smaller triangles and its points are moved along their normals by the height picture, so the
+outline, shadows, occlusion and reflections follow the relief.
+
+- **Cycles materials:** a **cycDisplacement** node wired to the material's **Normal (bump map) port** (not its
+  Displacement port, which Sycles does not read). Height, Midlevel, Scale and Space are used. As in Cycles, a mesh is
+  only split when its **CyclesMesh** property (Subdivision Type) or its render subdivision level asks for it; without
+  either, its own points are moved. Bump only as the displacement method in the Cycles options shows no displacement.
+- **Vulkan PBR node:** set **Displacement** to 1. **Displacement depth** is then a distance in the object's units and
+  **Height that does not move** is the midlevel.
+- **How fine:** until a triangle's edge is about two texels of the height picture, up to the most triangles a mesh set
+  in the effect settings (1,000,000 by default). The settings also switch displacement off.
+- Splitting is linear (the shape is not rounded) and the same all over a mesh. Height pictures are used with 8 bits, at
+  2048 texels or less. NURBS surfaces are not displaced, nor is a height from procedural nodes.
 
 ## Shadows, occlusion, reflections and bounce light
 
@@ -262,7 +280,10 @@ Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; ne
 - The meshes are imported and get a **cycPrincipledBSDF** made from the maps: albedo (times ambient occlusion),
   roughness or inverted gloss, metalness, specular, emission, opacity, translucency / transmission, normal, bump and
   displacement (1 cm of relief). Surfaces without a mesh go on the selected meshes or a
-  20 unit (2 m) grid, tiled through a cycMapping node.
+  20 unit (2 m) grid with a planar UV projection, tiled through a cycMapping node.
+- Displacement is wired to the material's Normal (bump map) port, and the meshes get a **CyclesMesh** property with
+  linear render subdivision so that Cycles has points to move. Materials imported by earlier versions have it on the
+  Displacement port, where it does nothing: drag it to the bump map port and add the property, or import again.
 
 ## Softimage freeze during imports
 
@@ -296,8 +317,8 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
 - Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). NURBS surfaces are drawn as XSI's own tessellation with smooth normals (no subdivision level, UVs only when XSI gives them); no ICE instances, hair or
   particles.
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
-  compound), as tangent-space maps with per-triangle tangents taken from the UVs; the shader's own settings are not
-  read. `Application.XsiVkFlipNormals()` turns the green channel over.
+  compound), as tangent-space maps with per-triangle tangents taken from the UVs; those shaders' own settings are not
+  read (a cycNormalMap's Strength and the Vulkan PBR node's Normal scale are). `Application.XsiVkFlipNormals()` turns the green channel over.
 - Phong highlights for Phong and Blinn materials: XSI's specular colour and decay, or an image wired to the surface
   shader's `specular` input; the shader's "Enable Specular" switch is honoured.
 - Up to 16 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
@@ -333,6 +354,7 @@ After editing a shader: `python tools/mkshaders.py`.
 | `src/plugin.cpp` | Softimage add-on: context audit, the `XsiVulkan` view mode, events and commands |
 | `src/scene_mirror.*` | Copies the scene's polygon meshes into the renderer and keeps them current |
 | `src/instance_place.*` | Where model instances put their meshes |
+| `src/displace.*`, `src/displace_test.cpp` | True displacement: splitting and moving a mesh, and its tests |
 | `src/megascans.*` | The Quixel Bridge importer |
 | `src/render_stall.*` | The render core freeze workaround |
 | `src/match_cycles.*`, `src/color_lut.*` | Match Cycles: the render's light units and view transform |

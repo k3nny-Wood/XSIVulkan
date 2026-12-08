@@ -57,6 +57,7 @@
 #include <cstring>
 #include <cwctype>
 #include <algorithm>
+#include "displace.h"
 #include <deque>
 #include <future>
 #include <map>
@@ -68,7 +69,7 @@ using namespace XSI;
 
 namespace {
 
-struct Part { uint32_t first = 0, count = 0, material = 0; CRef source; std::wstring uvName; };   // the triangles of one material
+struct Part { uint32_t first = 0, count = 0, material = 0; CRef source; std::wstring uvName; std::string shift; };   // the triangles of one material
 
 struct Entry {
     X3DObject object;
@@ -87,7 +88,15 @@ struct Entry {
     Parameter hideMaster;   // "instance master hidden"
     bool instanced = false;   // some instance in view shows it
     bool viewVisible = true;   // its view visibility, which instances inherit
+    // true displacement: the triangles as XSI has them, and the split mesh the renderer is given in their place
+    std::vector<uint32_t> baseIndices;
+    std::shared_ptr<Subdivision> split;
+    uint32_t factor() const { return split ? 1u << (2 * split->level) : 1u; }
 };
+
+// what true displacement is allowed: the viewport's settings, and Cycles' own displacement method
+struct DisplaceSettings { bool on = true, cycles = true; size_t budget = 1000000; };
+DisplaceSettings g_displace;
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
 // A NURBS surface is drawn as the triangles XSI tessellates it into.
@@ -137,11 +146,15 @@ struct MaterialInfo {
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
     float subsurfaceColor[3] = {-1, 0, 0}, subsurfaceRadius[3] = {0, 0, 0}, emission[3] = {0, 0, 0};
     std::wstring uvName;
+    // true displacement: from a Cycles Displacement node, or the PBR node set to it
+    Displacement displacement;
+    bool displaceCycles = false, displaceWorld = false;
 };
 std::map<uint32_t, MaterialInfo> g_materials;       // by object id; emptied whenever a parameter may have changed
 std::map<std::wstring, uint32_t> g_textures;        // by clip and file: loaded once (0 = could not be read)
 uint32_t g_nextTexture = 1;
 std::set<uint32_t> g_reportedMaterials;
+std::map<std::wstring, std::shared_ptr<const HeightMap>> g_heights;   // by clip and file: read once (empty = could not be)
 std::set<uint32_t> g_leftOut;   // what the view of the latest redraw has not isolated
 
 // The clip's picture as RGBA bytes, bottom row first.
@@ -292,6 +305,103 @@ uint32_t LoadClip(ImageClip2& clip, bool normals, std::string& text) {
     g_textures[key] = id;
     text = "image " + file + (id ? " " + std::to_string(w) + "x" + std::to_string(h) + " (" + note + ")" : " NOT loaded: " + note);
     return id;
+}
+
+// The clip's picture as heights, kept on the processor (no larger than 2048: the split mesh has no use for more).
+std::shared_ptr<const HeightMap> LoadHeight(ImageClip2& clip, std::string& text) {
+    const std::wstring path = clip.GetFileName().GetWideString();
+    const bool plainFile = ShowsItsFile(clip);
+    const std::wstring key = plainFile ? L"file|" + path : std::wstring(clip.GetFullName().GetWideString()) + L"|" + path;
+    const auto known = g_heights.find(key);
+    if (known != g_heights.end()) return known->second;
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    std::string note;
+    std::shared_ptr<HeightMap> map;
+    if ((plainFile && ImageFileRead(path, rgba, w, h)) || ReadImage(clip, rgba, w, h, note)) {
+        map = std::make_shared<HeightMap>();
+        map->Make(rgba.data(), w, h);
+        while (map->levels.size() > 1 && (std::max)(map->levels[0].width, map->levels[0].height) > 2048) map->levels.erase(map->levels.begin());
+    } else text += "; height picture " + std::string(clip.GetFileName().GetAsciiString()) + " NOT loaded: " + note;
+    g_heights[key] = map;
+    return map;
+}
+
+std::string ProgramOf(const Shader& shader) {
+    std::string program = shader.GetProgID().GetAsciiString();
+    std::transform(program.begin(), program.end(), program.begin(), [](char c) { return char(tolower(static_cast<unsigned char>(c))); });
+    return program;
+}
+
+// The shader a connection comes from.
+Shader ShaderBehind(const CRef& source) {
+    Shader shader(source);
+    if (!shader.IsValid() && source.IsValid()) shader = Shader(SIObject(source).GetParent());
+    return shader;
+}
+
+bool FindNormalClip(const CRef& source, bool inside, int depth, CRef& found);
+
+// A Cycles Displacement node on the material's Normal (bump map) port, which is where Sycles reads displacement from.
+void DisplacementOf(const Material& material, MaterialInfo& info, std::string& text) {
+    CRef source;
+    CParameterRefArray& params = material.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (std::string(p.GetScriptName().GetAsciiString()) == "normal") { source = p.GetSource(); break; }
+    }
+    Shader shader = ShaderBehind(source);
+    for (int pass = 0; pass < 3 && shader.IsValid() && ProgramOf(shader).find("cyclesdisplacement") == std::string::npos; ++pass) {   // past a type converter
+        CRef next;
+        CParameterRefArray& own = shader.GetParameters();
+        for (LONG i = 0; i < own.GetCount() && !next.IsValid(); ++i) next = Parameter(own[i]).GetSource();
+        shader = ProgramOf(shader).find("converter") != std::string::npos || ProgramOf(shader).find("_to_") != std::string::npos ? ShaderBehind(next) : Shader();
+    }
+    if (!shader.IsValid() || ProgramOf(shader).find("cyclesdisplacement") == std::string::npos) return;
+    Displacement d;
+    d.scale = 1.0f;
+    CParameterRefArray& inputs = shader.GetParameters();
+    for (LONG i = 0; i < inputs.GetCount(); ++i) {
+        const Parameter p(inputs[i]);
+        const std::string name = p.GetScriptName().GetAsciiString();
+        if (name == "Midlevel") d.midlevel = float(double(p.GetValue()));
+        else if (name == "Scale") d.scale = float(double(p.GetValue()));
+        else if (name == "Space") info.displaceWorld = CString(p.GetValue()) == L"world";
+        else if (name == "Height") {
+            if (!p.GetSource().IsValid()) { d.height = float(double(p.GetValue())); continue; }
+            CRef clipRef;
+            if (FindNormalClip(p.GetSource(), true, 0, clipRef)) { ImageClip2 clip(clipRef); d.map = LoadHeight(clip, text); }
+            if (!d.map) { text += "; displacement height is wired to something without a readable image"; return; }
+        }
+    }
+    d.on = true;
+    info.displacement = d;
+    info.displaceCycles = true;
+    text += "; displacement " + std::to_string(d.scale) + (d.map ? " by an image" : " by a number");
+}
+
+// The Strength of the normal map node found on the way from a Normal input (1 when it has none).
+bool NormalStrength(const CRef& source, int depth, float& strength) {
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid() || depth > 8) return false;
+    const bool here = ProgramOf(shader).find("normalmap") != std::string::npos;
+    CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (here) {
+            const std::string name = p.GetScriptName().GetAsciiString();
+            if (name == "Strength" && !p.GetSource().IsValid()) { strength = (std::max)(float(double(p.GetValue())), 0.0f); return true; }
+        } else if (p.GetSource().IsValid() && NormalStrength(p.GetSource(), depth + 1, strength)) return true;
+    }
+    return here;
+}
+
+// What tells that a material's displacement changed, and the meshes using it must be made again.
+std::string ShiftOf(const MaterialInfo& info) {
+    const Displacement& d = info.displacement;
+    if (!d.on) return std::string();
+    return std::to_string(d.height) + " " + std::to_string(d.midlevel) + " " + std::to_string(d.scale) + " " + std::to_string(reinterpret_cast<uintptr_t>(d.map.get()))
+        + (info.displaceWorld ? " world" : "") + (info.displaceCycles ? " cycles" : "");
 }
 
 uint32_t TextureOf(const Material& material, std::string& text) {
@@ -608,7 +718,9 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
     info.pbr = true;
     info.color[0] = info.color[1] = info.color[2] = 0.8f;
     CParameterRefArray& inputs = shader.GetParameters();
-    float depth = 0.03f;
+    float depth = 0.03f, midlevel = 0.5f;
+    bool displaced = false;
+    CRef heightSource;
     // glTF 2.0 and its KHR_materials_ior / specular / transmission / emissive_strength
     float ior = 1.5f, specular = 1.0f, specularTint[3] = {1, 1, 1}, strength = 1.0f, emitted[3] = {0, 0, 0};
     uint32_t packedMap = 0;
@@ -637,6 +749,8 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
         if (name == "emissive_strength") { strength = number(); continue; }
         if (name == "ao_strength") { info.aoStrength = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
         if (name == "normal_scale") { info.normalScale = number(); continue; }
+        if (name == "displacement_mode") { displaced = number() >= 0.5f; continue; }
+        if (name == "height_midlevel") { midlevel = number(); continue; }
         if (name == "albedo_tint") { colour(albedoTint); hasTint = albedoTint[0] + albedoTint[1] + albedoTint[2] > 0.0f; continue; }
         if (name == "coat") { info.coat = (std::min)((std::max)(number(), 0.0f), 1.0f); continue; }
         if (name == "coat_roughness") { info.coatRoughness = number(); continue; }
@@ -681,7 +795,7 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
         else if (name == "normal_map") info.normalMap = map;
         else if (name == "flip_green") info.flipGreen = bool(p.GetValue());
         else if (name == "ao_map") info.aoMap = map;
-        else if (name == "height_map") info.heightMap = map;
+        else if (name == "height_map") { info.heightMap = map; heightSource = p.GetSource(); }
         else if (name == "height_depth") depth = float(double(p.GetValue()));
         else if (name == "orm_map") packedMap = map;
         else if (name == "emissive") {
@@ -708,6 +822,20 @@ void PbrOf(const Material& material, const Shader& shader, MaterialInfo& info, s
         info.specularBias = at * at * (std::min)((std::max)(specular, 0.0f), 1.0f) / 0.04f - 1.0f;
     }
     info.heightScale = info.heightMap ? (std::max)(depth, 0.0f) : 0.0f;
+    if (displaced && heightSource.IsValid()) {   // true displacement takes the place of the parallax
+        CRef clipRef;
+        if (FindNormalClip(heightSource, true, 0, clipRef)) {
+            ImageClip2 clip(clipRef);
+            info.displacement.map = LoadHeight(clip, text);
+        }
+        if (info.displacement.map) {
+            info.displacement.on = true;
+            info.displacement.midlevel = midlevel;
+            info.displacement.scale = (std::max)(depth, 0.0f);
+            info.displaceCycles = info.displaceWorld = false;
+            info.heightScale = 0.0f;
+        }
+    }
     if (!info.normalMap) info.normalMap = NormalMapOf(material, text);   // a normal map node on the material's own port
 }
 
@@ -789,7 +917,11 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             info.metallicMap = map; info.metallic = map ? 1.0f : mix ? mixed[0] : value();
             if (map && wired && SplitOutput(p.GetSource()) == 'C') info.packedMaps |= 4;   // its blue
         }
-        else if (normal) info.normalMap = map;
+        else if (normal) {
+            info.normalMap = map;
+            float amount = 1.0f;
+            if (map && NormalStrength(p.GetSource(), 0, amount)) info.normalScale = amount;
+        }
         else if (name == "IOR") info.ior = value();
         else if (name == "Specular" || name == "SpecularIORLevel") level = value();
         else if (name == "SpecularTint") { if (p.GetParameter(L"red").IsValid()) colour(tint); }   // a number in 2.1
@@ -836,6 +968,7 @@ const MaterialInfo& MaterialOf(const Material& material) {
     if (known != g_materials.end()) return known->second;
     MaterialInfo info;
     std::string image;
+    DisplacementOf(material, info, image);
     const Shader surface = SurfaceShader(material);
     const std::string program = surface.IsValid() ? surface.GetProgID().GetAsciiString() : "";
     const CyclesKind kind = CyclesKindOf(program);
@@ -1068,6 +1201,22 @@ long SubdivisionOf(const X3DObject& o) {
     return level.IsEmpty() ? 0 : (std::min)((std::max)(long(LONG(level)), 0l), 6l);
 }
 
+// How often Cycles splits a mesh it displaces: as its CyclesMesh property or its render subdivision says. Without
+// either it moves the mesh's own points only, and so does the viewport.
+int CyclesSplits(const X3DObject& o) {
+    const Property mesh(o.GetProperties().GetItem(L"CyclesMesh"));
+    if (mesh.IsValid()) {
+        const CValue type = mesh.GetParameterValue(L"subdiv_type"), level = mesh.GetParameterValue(L"subdiv_max_level");
+        if (!type.IsEmpty() && LONG(type) != 0) return level.IsEmpty() ? 8 : (std::min)((std::max)(int(LONG(level)), 0), 8);
+    }
+    CRef found;
+    found.Set(o.GetFullName() + L".geomapprox");
+    const Property approximation(found);
+    if (!approximation.IsValid()) return 0;
+    const CValue level = approximation.GetParameterValue(L"gapproxmordl");
+    return level.IsEmpty() ? 0 : (std::min)((std::max)(int(LONG(level)), 0), 8);
+}
+
 // A duplicated mesh with user normals (imported FBX files have them) gives wrong normals, many pointing straight up,
 // until something has asked for the stored values: XSI does not load them by itself. Asking puts it right.
 bool WakeUserNormals(const CGeometryAccessor& acc) {
@@ -1153,6 +1302,7 @@ bool UploadSurface(uint32_t id, Entry& e, bool topology, std::string& err, bool 
         part.uvName = MaterialOf(material).uvName;
     }
     e.parts.push_back(part);
+    e.split.reset();
     e.nodeVertex.assign(size_t(corners), 0);
     e.nodeUvSet.assign(size_t(corners), 0);
     if (!InteropSetMesh(id, data.data(), uint32_t(corners), indices.data(), uint32_t(indices.size()), err)) { e.uploaded = false; return false; }
@@ -1228,6 +1378,7 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
                         part.material = uint32_t(material.GetObjectID());
                         part.source = material.GetRef();
                         part.uvName = info.uvName;
+                        part.shift = ShiftOf(info);
                         for (LONG k = 0; k < uvSets.GetCount(); ++k)
                             if (info.uvName == ClusterProperty(uvSets[k]).GetName().GetWideString()) uvSet = int(k);
                     }
@@ -1276,9 +1427,57 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
             data[size_t(n) * 8 + 7] = values[LONG(n * width + 1)];
         }
     }
+    if (topology) {
+        if (indices != e.baseIndices || HashFloats(normals) != e.normalsHash) e.split.reset();
+        e.baseIndices = indices;
+    }
+    // true displacement
+    std::vector<DisplaceRange> ranges;
+    bool displaced = false;
+    int most = 0;
+    for (const Part& part : e.parts) {
+        DisplaceRange range;
+        range.first = part.first;
+        range.count = part.count;
+        if (g_displace.on && part.source.IsValid()) {
+            const Material material(part.source);
+            if (material.IsValid()) {
+                const MaterialInfo& info = MaterialOf(material);
+                if (info.displacement.on && (!info.displaceCycles || g_displace.cycles)) {
+                    range.how = info.displacement;
+                    if (info.displaceWorld) {   // in scene units: the mesh here is in its own
+                        const MATH::CVector3 size = e.object.GetKinematics().GetGlobal().GetTransform().GetScaling();
+                        const double mean = (std::fabs(size.GetX()) + std::fabs(size.GetY()) + std::fabs(size.GetZ())) / 3.0;
+                        if (mean > 1e-9) range.how.scale = float(range.how.scale / mean);
+                    }
+                    most = (std::max)(most, info.displaceCycles ? CyclesSplits(e.object) : 8);
+                    displaced = true;
+                }
+            }
+        }
+        ranges.push_back(range);
+    }
+    bool newTriangles = topology;
+    std::vector<float> moved;
+    if (displaced) {
+        const int level = DisplaceLevel(data, e.baseIndices, ranges, g_displace.budget, most);
+        if (!e.split || e.split->level != level || e.split->baseNodes != uint32_t(nodes)) {
+            e.split = std::make_shared<Subdivision>();
+            Subdivide(data, e.baseIndices, e.nodeVertex, uint32_t(vertices), level, *e.split);
+            newTriangles = true;
+            static int told = 0;
+            if (told < 20) { ++told; Report(std::string("displaced ") + e.object.GetName().GetAsciiString() + ": split " + std::to_string(level) + " times, " + std::to_string(e.split->indices.size() / 3) + " triangles\n", true); }
+        } else if (topology) newTriangles = false;   // the same triangles as are there already
+        Displace(*e.split, data, ranges, moved);
+    } else if (e.split) {
+        e.split.reset();
+        newTriangles = true;
+    }
     static const uint32_t none = 0;
-    const uint32_t* tri = topology ? (indices.empty() ? &none : indices.data()) : nullptr;
-    if (!InteropSetMesh(id, data.data(), uint32_t(nodes), tri, uint32_t(indices.size()), err)) { e.uploaded = false; return false; }
+    const std::vector<uint32_t>& drawn = e.split ? e.split->indices : e.baseIndices;
+    const uint32_t* tri = newTriangles || !e.uploaded ? (drawn.empty() ? &none : drawn.data()) : nullptr;
+    const std::vector<float>& sent = e.split ? moved : data;
+    if (!InteropSetMesh(id, sent.data(), uint32_t(sent.size() / 8), tri, uint32_t(drawn.size()), err)) { e.uploaded = false; e.split.reset(); return false; }
     static int levels = 0;
     if (topology && e.subdivision && levels < 10) {
         ++levels;
@@ -1396,7 +1595,9 @@ void RefreshMaterials() {
         for (const Part& part : m.second.parts) {
             if (!part.source.IsValid()) continue;
             const Material material(part.source);
-            if (material.IsValid() && MaterialOf(material).uvName != part.uvName) m.second.changed = true;
+            if (!material.IsValid()) continue;
+            const MaterialInfo& info = MaterialOf(material);
+            if (info.uvName != part.uvName || ShiftOf(info) != part.shift) m.second.changed = true;
         }
 }
 
@@ -1465,6 +1666,8 @@ void MirrorValueChanged(const std::string& name, bool shaderParameter) {
 
 namespace {
 
+DisplaceSettings ReadDisplace();
+
 // Marks the meshes the changed parameters belong to. A mesh that is only moved or hidden keeps its shape: its points
 // are still looked at, as for every mesh (a moved bone, curve or null may be deforming any of them).
 void MarkChanged() {
@@ -1512,7 +1715,7 @@ bool MirrorReleased() { return g_released; }
 // scene is not followed until a view draws again (which reads everything, as after MirrorReset).
 void MirrorRelease() {
     InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
-    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
+    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
     g_environmentFile.clear();
     g_changedNames.clear();
     MirrorReset();
@@ -1524,11 +1727,19 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_released = false;
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
-        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
+        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
     }
     if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
+    {
+        const DisplaceSettings now = ReadDisplace();
+        if (now.on != g_displace.on || now.cycles != g_displace.cycles || now.budget != g_displace.budget) {
+            g_displace = now;
+            for (auto& m : g_meshes) m.second.changed = true;
+            g_pending |= kTimeChanged;
+        }
+    }
     const int what = g_pending;
     g_pending = 0;
     // whatever way this ends, the pictures asked for here are in place before anything is drawn or cleared
@@ -1594,7 +1805,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);
             d.transmission = info.transmission; d.ior = info.ior; std::memcpy(d.specularShade, info.specularShade, sizeof d.specularShade);
-            d.firstIndex = part.first; d.indexCount = part.count;
+            d.firstIndex = part.first * e.factor(); d.indexCount = part.count * e.factor();
             items.push_back(d);
         }
         ++meshes;
@@ -1730,6 +1941,22 @@ MatchSettings ReadMatch() {
     m.exposure = number(L"cm_exposure", 0.0);
     m.gamma = number(L"cm_gamma", 1.0);
     return m;
+}
+
+DisplaceSettings ReadDisplace() {
+    DisplaceSettings s;
+    const Property effects(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
+    if (effects.IsValid()) {
+        const CValue wanted = effects.GetParameterValue(L"Displacement"), most = effects.GetParameterValue(L"DisplacementTriangles");
+        if (!wanted.IsEmpty()) s.on = bool(wanted);
+        if (!most.IsEmpty()) s.budget = size_t((std::max)(LONG(most), LONG(1))) * 1000;
+    }
+    const Property options = RenderProperty(L"Cycles Renderer Options");
+    if (options.IsValid()) {
+        const CValue method = options.GetParameterValue(L"options_displacement_method");
+        if (!method.IsEmpty()) s.cycles = LONG(method) != 0;   // 0: bump only
+    }
+    return s;
 }
 
 void ColourOf(const Parameter& colour, float out[3]) {

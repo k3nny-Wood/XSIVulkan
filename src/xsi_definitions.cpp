@@ -291,6 +291,9 @@ PLUGIN_EXPORT CStatus XsiVulkanViewport_XsiVkPBR_1_0_Define(const CRef& in_conte
     Plain(inputs, L"sheen_roughness", L"Sheen roughness", 0.5, 0.0, 1.0);
     Plain(inputs, L"anisotropy", L"Anisotropy (KHR_materials_anisotropy)", 0.0, 0.0, 1.0);
     Plain(inputs, L"anisotropy_rotation", L"Anisotropy rotation (turns)", 0.0, 0.0, 1.0);
+    // true displacement in the viewport: the mesh is split and its points moved, instead of the parallax effect
+    Plain(inputs, L"displacement_mode", L"Displacement (0 parallax, 1 true: depth in object units)", 0.0, 0.0, 1.0);
+    Plain(inputs, L"height_midlevel", L"Height that does not move (true displacement)", 0.5, 0.0, 1.0);
     ShaderParamDefContainer outputs = definition.GetOutputParamDefs();
     outputs.AddParamDef(L"out", siShaderDataTypeColor4, Options(L"Surface", false));
     return CStatus::OK;
@@ -360,6 +363,8 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"Refraction", L"Refraction", true);
     flag(L"RayRefraction", L"Ray traced refraction", true);
     whole(L"RefractionRays", L"Rays per rough pixel", 4, 1, 16);
+    flag(L"Displacement", L"True displacement", true);
+    whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     return CStatus::OK;
 }
 
@@ -380,11 +385,12 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
     group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
+    group(L"True displacement (Cycles Displacement node, or the PBR node set to it)", {L"Displacement", L"DisplacementTriangles"});
     return CStatus::OK;
 }
 
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"RefineSamples"); }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"DisplacementTriangles"); }
 
 // ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
 PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
