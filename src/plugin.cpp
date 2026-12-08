@@ -375,6 +375,8 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         cameras[wglGetCurrentDC()] = camera;
         // what the view has isolated; asked while XSI's matrices are those it will draw with
         const bool moved = navigating || shown == cameras.end();
+        if (MirrorCamera(mv, pr, whole->height(), reinterpret_cast<uintptr_t>(wglGetCurrentDC()), navigating))
+            AskRepaint(WindowFromDC(wglGetCurrentDC()), 250);
         bool ok = MirrorSync(items, err, &work, navigating, [&](const IsolationCandidates& candidates) { return IsolationHidden(seq, candidates, moved); });
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }

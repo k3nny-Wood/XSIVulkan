@@ -91,12 +91,22 @@ struct Entry {
     // true displacement: the triangles as XSI has them, and the split mesh the renderer is given in their place
     std::vector<uint32_t> baseIndices;
     std::shared_ptr<Subdivision> split;
-    uint32_t factor() const { return split ? 1u << (2 * split->level) : 1u; }
+    std::string splitKey;       // what the split was made for
+    uint32_t splitCamera = 0;   // ... and with which of the cameras
 };
 
 // what true displacement is allowed: the viewport's settings, and Cycles' own displacement method
 struct DisplaceSettings { bool on = true, cycles = true; size_t budget = 1000000; };
 DisplaceSettings g_displace;
+// The camera meshes are split for: that of one perspective view, taken anew when it has come to rest somewhere else.
+struct SplitCamera {
+    bool valid = false;
+    uintptr_t owner = 0;
+    float view[16] = {}, projection[16] = {};
+    int height = 0;
+    uint32_t version = 1;
+};
+SplitCamera g_camera;
 
 std::map<uint32_t, Entry> g_meshes;   // by object id
 // A NURBS surface is drawn as the triangles XSI tessellates it into.
@@ -1314,6 +1324,14 @@ bool UploadSurface(uint32_t id, Entry& e, bool topology, std::string& err, bool 
     return true;
 }
 
+// column-major matrices: a times b
+void Multiply(const float a[16], const float b[16], float out[16]) {
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r) out[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+}
+
+void Columns(const MATH::CMatrix4& x, float m[16]);
+
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
 // nor, with `watchUvs`, any UV.
@@ -1464,14 +1482,33 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
     bool newTriangles = topology;
     std::vector<float> moved;
     if (displaced) {
-        const int level = DisplaceLevel(data, e.baseIndices, ranges, g_displace.budget, most);
-        if (!e.split || e.split->level != level || e.split->baseNodes != uint32_t(nodes)) {
+        // instances show the mesh in other places than its own: those are split evenly
+        DisplaceView view;
+        if (g_camera.valid && !e.instanced) {
+            float model[16], eye[16];
+            Columns(e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), model);
+            Multiply(g_camera.view, model, eye);
+            Multiply(g_camera.projection, eye, view.clip);
+            view.height = float(g_camera.height);
+            view.on = true;
+        }
+        std::string key = std::to_string(view.on) + " " + std::to_string(g_displace.budget) + " " + std::to_string(most) + " " + std::to_string(nodes);
+        for (const DisplaceRange& r : ranges)
+            key += " " + std::to_string(r.first) + "," + std::to_string(r.count) + "," + std::to_string(r.how.on && r.how.scale != 0.0f) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.map.get()));
+        if (!e.split || e.splitKey != key || (view.on && e.splitCamera != g_camera.version)) {
             e.split = std::make_shared<Subdivision>();
-            Subdivide(data, e.baseIndices, e.nodeVertex, uint32_t(vertices), level, *e.split);
+            const auto began = std::chrono::steady_clock::now();
+            Subdivide(data, e.baseIndices, e.nodeVertex, uint32_t(vertices), ranges, view, g_displace.budget, most, *e.split);
+            e.splitKey = key;
             newTriangles = true;
             static int told = 0;
-            if (told < 20) { ++told; Report(std::string("displaced ") + e.object.GetName().GetAsciiString() + ": split " + std::to_string(level) + " times, " + std::to_string(e.split->indices.size() / 3) + " triangles\n", true); }
+            if (told < 20) {
+                ++told;
+                Report(std::string("displaced ") + e.object.GetName().GetAsciiString() + ": " + std::to_string(e.split->indices.size() / 3) + " triangles"
+                       + (view.on ? " around the camera" : "") + ", split in " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()) + " ms\n", true);
+            }
         } else if (topology) newTriangles = false;   // the same triangles as are there already
+        e.splitCamera = g_camera.version;
         Displace(*e.split, data, ranges, moved);
     } else if (e.split) {
         e.split.reset();
@@ -1726,6 +1763,45 @@ void MirrorRelease() {
     g_released = true;
 }
 
+bool MirrorCamera(const float viewMatrix[16], const float projection[16], int height, uintptr_t view, bool navigating) {
+    if (projection[11] == 0.0f || height < 1) {   // a parallel view has no near and far
+        if (g_reset) g_camera.valid = false;
+        return false;
+    }
+    auto take = [&]() {
+        std::memcpy(g_camera.view, viewMatrix, sizeof g_camera.view);
+        std::memcpy(g_camera.projection, projection, sizeof g_camera.projection);
+        g_camera.height = height; g_camera.owner = view; g_camera.valid = true;
+        ++g_camera.version;
+    };
+    if (!g_camera.valid || g_reset) { take(); return false; }   // before a new scene is read, so that it is split once
+    if (view != g_camera.owner && !navigating) return false;
+    g_camera.owner = view;
+    float nearest = 1e30f;
+    bool split = false;
+    for (const auto& m : g_meshes)
+        if (m.second.split) { split = true; nearest = (std::min)(nearest, m.second.split->nearest); }
+    // has it moved, turned or zoomed enough to matter?
+    auto eye = [](const float v[16], float at[3], float ahead[3]) {
+        for (int k = 0; k < 3; ++k) {
+            at[k] = -(v[k * 4] * v[12] + v[k * 4 + 1] * v[13] + v[k * 4 + 2] * v[14]);
+            ahead[k] = -v[k * 4 + 2];
+        }
+    };
+    float a[3], b[3], c[3], d[3];
+    eye(g_camera.view, a, b);
+    eye(viewMatrix, c, d);
+    const float walked = std::sqrt((a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2]));
+    const float turned = b[0] * d[0] + b[1] * d[1] + b[2] * d[2];
+    const float zoom = g_camera.projection[5] != 0.0f ? projection[5] / g_camera.projection[5] : 1.0f;
+    const float size = float(height) / float((std::max)(g_camera.height, 1));
+    const bool far_ = walked > (nearest < 1e29f ? 0.25f * nearest + 1e-4f : 1e-4f) || turned < 0.978f || zoom > 1.25f || zoom < 0.8f || size > 1.25f || size < 0.8f;
+    if (!far_) return false;
+    if (navigating || ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) return split;
+    take();
+    return false;
+}
+
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
     const auto t0 = std::chrono::steady_clock::now();
     g_released = false;
@@ -1768,6 +1844,14 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     } else {
         *work = "idle";
     }
+    // meshes split for an earlier camera
+    if (g_camera.valid)
+        for (auto& m : g_meshes) {
+            Entry& e = m.second;
+            if (!e.split || e.instanced || !e.visible || e.splitCamera == g_camera.version || !e.object.IsValid()) continue;
+            *work = "displace";
+            if (!Upload(m.first, e, false, err)) return false;
+        }
     FinishPictures();
     if (g_trace) Trace(what != 0);
     g_leftOut.clear();
@@ -1789,7 +1873,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         DrawItem d{};
         d.mesh = id;
         Columns(matrix, d.model);
-        for (const Part& part : e.parts) {
+        for (size_t p = 0; p < e.parts.size(); ++p) {
+            const Part& part = e.parts[p];
             if (!part.count) continue;
             const auto found = g_materials.find(part.material);
             static const MaterialInfo plain;
@@ -1809,7 +1894,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);
             d.transmission = info.transmission; d.ior = info.ior; std::memcpy(d.specularShade, info.specularShade, sizeof d.specularShade);
-            d.firstIndex = part.first * e.factor(); d.indexCount = part.count * e.factor();
+            if (e.split && p < e.split->ranges.size()) { d.firstIndex = e.split->ranges[p].first; d.indexCount = e.split->ranges[p].count; }
+            else { d.firstIndex = part.first; d.indexCount = part.count; }
             items.push_back(d);
         }
         ++meshes;

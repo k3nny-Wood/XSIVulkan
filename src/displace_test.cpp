@@ -74,6 +74,31 @@ static bool Closed(const std::vector<float>& v, const std::vector<uint32_t>& ind
     return true;
 }
 
+// Whether, within the flat square, every edge that is not on its border has two triangles (no point halfway along
+// another triangle's edge).
+static bool Edges(const std::vector<float>& base, const Subdivision& split) {
+    std::vector<float> out;
+    std::vector<DisplaceRange> none(split.ranges.size());
+    Displace(split, base, none, out);
+    std::map<std::pair<uint32_t, uint32_t>, int> edges;
+    for (size_t t = 0; t < split.indices.size(); t += 3)
+        for (int k = 0; k < 3; ++k) {
+            uint32_t a = split.weld[split.indices[t + k]], b = split.weld[split.indices[t + (k + 1) % 3]];
+            if (a > b) std::swap(a, b);
+            ++edges[{a, b}];
+        }
+    std::vector<float> at(size_t(split.welds) * 3);
+    for (size_t n = 0; n < split.weld.size(); ++n) for (int k = 0; k < 3; ++k) at[size_t(split.weld[n]) * 3 + k] = out[n * 8 + k];
+    for (const auto& e : edges) {
+        if (e.second == 2) continue;
+        const float* a = &at[size_t(e.first.first) * 3];
+        const float* b = &at[size_t(e.first.second) * 3];
+        const bool border = (std::fabs(a[0]) > 0.999f && a[0] == b[0]) || (std::fabs(a[2]) > 0.999f && a[2] == b[2]);
+        if (e.second != 1 || !border) return false;
+    }
+    return true;
+}
+
 int main() {
     std::vector<float> base, out;
     std::vector<uint32_t> indices, weld;
@@ -91,12 +116,13 @@ int main() {
     ranges[0].how.map = ramp;
     ranges[0].how.midlevel = 0.0f;
     ranges[0].how.scale = 1.0f;
-    const int level = DisplaceLevel(base, indices, ranges, 1000000, 8);
-    Check(level == 7, "split until an edge is two texels (256 texels: 7 times)");
-    Check(DisplaceLevel(base, indices, ranges, 100, 8) == 2, "the triangle budget stops it");
-    Check(DisplaceLevel(base, indices, ranges, 1000000, 3) == 3, "the highest level stops it");
+    const DisplaceView unseen;
+    Subdivide(base, indices, weld, 4, ranges, unseen, 1000000, 8, split);
+    Check(split.level == 7 && split.indices.size() == 6u * (1u << 14), "split until the edges are a few texels (256 texels: 7 times)");
+    Subdivide(base, indices, weld, 4, ranges, unseen, 100, 8, split);
+    Check(split.indices.size() / 3 <= 100 && split.indices.size() / 3 > 60 && Edges(base, split), "the triangle budget stops it, without gaps");
 
-    Subdivide(base, indices, weld, 4, 4, split);
+    Subdivide(base, indices, weld, 4, ranges, unseen, 1000000, 4, split);
     Check(split.indices.size() == 6 * 256 && split.weld.size() == 17 * 17 && split.welds == 17 * 17, "a square split 4 times is a 17 x 17 grid");
     Displace(split, base, ranges, out);
     float worst = 0.0f;
@@ -111,17 +137,41 @@ int main() {
     Check(worst < 0.01f, "the points rise by the ramp");
     Check(tilted, "the normals lean back along the slope");
 
+    // seen from one end: fine there, coarse at the far end, and nothing torn between
+    {
+        DisplaceView view;
+        view.on = true;
+        view.height = 1000.0f;
+        // an eye one unit above the near edge (z = 1), looking along -z, 90 degrees wide
+        const float eyeY = 1.0f, eyeZ = 1.5f;
+        const float clip[16] = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, -1.001f, -1,  0, -eyeY, 1.001f * eyeZ - 0.02f, eyeZ};
+        for (int k = 0; k < 16; ++k) view.clip[k] = clip[k];
+        view.pixels = 16.0f;
+        Subdivide(base, indices, weld, 4, ranges, view, 1000000, 8, split);
+        Displace(split, base, ranges, out);
+        float nearEdge = 0.0f, farEdge = 0.0f;
+        for (size_t t = 0; t < split.indices.size(); t += 3) {
+            const float* a2 = &out[size_t(split.indices[t]) * 8];
+            const float* b2 = &out[size_t(split.indices[t + 1]) * 8];
+            const float length = std::sqrt((a2[0] - b2[0]) * (a2[0] - b2[0]) + (a2[2] - b2[2]) * (a2[2] - b2[2]));
+            if (a2[2] > 0.3f && a2[2] < 0.6f && std::fabs(a2[0]) < 0.3f) nearEdge = (std::max)(nearEdge, length);
+            if (a2[2] < -0.7f) farEdge = (std::max)(farEdge, length);
+        }
+        Check(nearEdge > 0.0f && farEdge > 1.5f * nearEdge, "triangles are smaller near the eye");
+        Check(Edges(base, split) && split.nearest > 0.1f && split.nearest < 1.5f, "no gaps, and the nearest distance is known");
+    }
+
     ranges[0].how.map.reset();
     ranges[0].how.height = 0.75f;
     ranges[0].how.midlevel = 0.5f;
     ranges[0].how.scale = 2.0f;
-    Check(DisplaceLevel(base, indices, ranges, 1000000, 8) == 0, "no picture: no splitting");
-    Subdivide(base, indices, weld, 4, 0, split);
+    Subdivide(base, indices, weld, 4, ranges, unseen, 1000000, 8, split);
+    Check(split.level == 0 && split.indices == indices, "no picture: no splitting");
     Displace(split, base, ranges, out);
     Check(std::fabs(out[1] - 0.5f) < 1e-5f && std::fabs(out[4] - 1.0f) < 1e-5f, "a number lifts by (height - midlevel) * scale");
 
     ranges[0].how.on = false;
-    Subdivide(base, indices, weld, 4, 2, split);
+    Subdivide(base, indices, weld, 4, ranges, unseen, 1000000, 2, split);
     Displace(split, base, ranges, out);
     bool flat = true;
     for (size_t n = 0; n < split.weld.size(); ++n) flat = flat && out[n * 8 + 1] == 0.0f && out[n * 8 + 4] == 1.0f;
@@ -137,10 +187,12 @@ int main() {
     two[0].how.scale = 0.4f;
     two[1].first = 18;
     two[1].count = 18;
-    Subdivide(base, indices, weld, 8, 4, split);
+    Subdivide(base, indices, weld, 8, two, unseen, 1000000, 4, split);
     Displace(split, base, two, out);
     Check(Closed(base, indices) && Closed(out, split.indices), "a displaced cube with two materials stays closed");
     Check(split.groups > split.welds, "hard edges keep a normal on each side");
+    Check(split.ranges.size() == 2 && split.ranges[0].count > split.ranges[1].count && split.ranges[0].count + split.ranges[1].count == split.indices.size(),
+          "each material keeps its triangles together");
     bool outward = true;
     for (size_t n = 0; n < split.weld.size(); ++n) outward = outward && out[n * 8] * out[n * 8 + 3] + out[n * 8 + 1] * out[n * 8 + 4] + out[n * 8 + 2] * out[n * 8 + 5] > 0.0f;
     Check(outward, "the normals still point outward");
@@ -151,7 +203,7 @@ int main() {
     ranges[0].how.map = Picture(2048, [](int x, int y, int) { return (x ^ y) & 255; });
     ranges[0].how.scale = 0.1f;
     const auto t0 = std::chrono::steady_clock::now();
-    Subdivide(base, indices, weld, 4, 9, split);
+    Subdivide(base, indices, weld, 4, ranges, unseen, 600000, 9, split);
     const auto t1 = std::chrono::steady_clock::now();
     Displace(split, base, ranges, out);
     const auto t2 = std::chrono::steady_clock::now();

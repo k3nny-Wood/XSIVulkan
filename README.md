@@ -150,10 +150,16 @@ outline, shadows, occlusion and reflections follow the relief.
   displacement (nor the bump Cycles makes of it).
 - **Vulkan PBR node:** set **Displacement** to 1. **Displacement depth** is then a distance in the object's units and
   **Height that does not move** is the midlevel.
-- **How fine:** until a triangle's edge is about two texels of the height picture, up to the most triangles a mesh set
-  in the effect settings (1,000,000 by default). The settings also switch displacement off.
-- Splitting is linear (the shape is not rounded) and the same all over a mesh. Height pictures are used with 8 bits, at
-  2048 texels or less. NURBS surfaces are not displaced, nor is a height from procedural nodes.
+- **How fine:** in a perspective view, finely near the camera (edges of about three pixels), coarsely far away and out
+  of sight, and never finer than about three texels of the height picture. Once a moved camera comes to rest the meshes
+  are split anew, which on a large ground takes a second or so; moving the view itself is not slowed. The most triangles
+  a mesh is set in the effect settings (1,000,000 by default; 2,000,000 suits a large landscape). The settings also
+  switch displacement off.
+- With several perspective views, meshes are split for the one last navigated. Meshes shown by model instances, and
+  everything when only parallel views draw, are split evenly instead.
+- Splitting is linear (the shape is not rounded). Height pictures are used with 8 bits, at 2048 texels or less. Small
+  bumps do not cast the sharp shadows on each other that they do in a Cycles render. NURBS surfaces are not displaced,
+  nor is a height from procedural nodes.
 
 ## Shadows, occlusion, reflections and bounce light
 

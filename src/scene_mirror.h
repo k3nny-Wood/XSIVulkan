@@ -1,6 +1,7 @@
 // Keeps the renderer's copy of the scene's polygon meshes current.
 #pragma once
 #include <xsi_ref.h>
+#include <cstdint>
 #include <functional>
 #include <set>
 #include <string>
@@ -30,6 +31,11 @@ bool MirrorReleased();       // until the next redraw
 // `leftOut` is asked, once the scene has been read, which of the objects that would show are not to (Isolate Selection).
 using MirrorFilter = std::function<std::set<uint32_t>(const IsolationCandidates&)>;
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating = false, const MirrorFilter& leftOut = {});
+
+// The camera of the view about to be drawn (OpenGL matrices, the picture's height in pixels): true displacement splits
+// meshes finely near it. `view` names the viewport; `navigating` as above. True when a redraw should be asked for
+// shortly, to split anew once the camera is at rest.
+bool MirrorCamera(const float viewMatrix[16], const float projection[16], int height, uintptr_t view, bool navigating);
 
 // Diagnostic: every mesh the view would draw, one line each: "mesh" or "shown" (by an instance), who draws it, the mesh,
 // and the 16 numbers of its place.

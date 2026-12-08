@@ -23,7 +23,10 @@ void main() {
     vec3 n = normalize(cross(abs(right.z) < abs(left.z) ? right : left, abs(up.z) < abs(down.z) ? up : down));
     const vec3 toEye = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-p);
     if (dot(n, toEye) < 0.0) n = -n;
-    const vec3 wn = toWorld(n), from = (scene.inverseView * vec4(p, 1.0)).xyz + wn * scene.sizes.x * 0.003;
+    // The rays start a little above the surface, as far as the position read from the depth may be off. That grows with the
+    // distance from the eye; going by the scene's size alone it lifted them over everything small in a large scene.
+    const float lift = scene.info.w > 0.5 ? scene.sizes.x * 0.003 : min(scene.sizes.x * 0.003, max(length(p) * 0.0015, scene.sizes.x * 2e-5));
+    const vec3 wn = toWorld(n), from = (scene.inverseView * vec4(p, 1.0)).xyz + wn * lift;
     const int rays = max(int(scene.trace.z), 1);
     const float turn = noise(gl_FragCoord.xy);
     // The share of the sky's bright parts that is in sight: a shadow ray towards each light made of them, aimed at a
