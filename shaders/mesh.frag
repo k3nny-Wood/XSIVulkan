@@ -13,7 +13,7 @@ layout(set = 0, binding = 7) uniform sampler2D emissiveMap;
 layout(set = 0, binding = 8) uniform sampler2D alphaMap;       // where the alpha comes from (the albedo picture unless another is wired)
 #include "scene.glsl"
 #include "shadow.glsl"
-layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space ambient occlusion
+layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
 struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; };   // interop.cpp: GpuExtra
@@ -115,13 +115,22 @@ vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec
     return f * distribution * shadowing * radiance * nl;
 }
 
+vec3 gContact = vec3(1.0);   // contact shadows at this pixel: the sky's sun, two scene lights
+// a scene light's shadow, with its contact shadow
+float shadowAt(int i, vec3 p, vec3 n) {
+    const float mapped = shadowOf(i, p, n);
+    const int which = i == int(floor(scene.contact.y + 0.5)) ? 1 : i == int(floor(scene.contact.z + 0.5)) ? 2 : 0;
+    return which == 0 ? mapped : min(mapped, mix(1.0, gContact[which], scene.shadowing.y));
+}
+
 // the light arriving from all around, already shaded by what is in the way
 vec3 bounced() { return textureLod(bounceMap, gl_FragCoord.xy / scene.info.xy, 0.0).rgb; }
 // What the surroundings send onto a surface (divided by pi): traced bounce light when that is on, and the sky's bright
 // parts with their shadows when those are. A surface seen through takes the plain environment.
 vec3 fromAround(vec3 n, float occlusion, bool through) {
     const bool shadows = scene.skyInfo.x > 0.5 && !through;
-    const vec3 lamps = shadows ? lampLight(n) * textureLod(bounceMap, gl_FragCoord.xy / scene.info.xy, 0.0).a : vec3(0.0);
+    // (the contact shadow takes the sun's share only; where the traced shadow is darker already it adds nothing)
+    const vec3 lamps = shadows ? lampLight(n) * min(textureLod(bounceMap, gl_FragCoord.xy / scene.info.xy, 0.0).a, 1.0 - scene.sun.w * (1.0 - gContact.x)) : vec3(0.0);
     if (scene.trace.x > 0.5 && !through) return bounced() + lamps;
     return shadows ? restIrradiance(n) * occlusion + lamps : irradiance(n) * occlusion;
 }
@@ -143,7 +152,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         float reach;
         const vec3 l = towardsLight(i, p, reach);
         if (dot(n, l) <= 0.0 || reach <= 0.0) continue;
-        const float open = shadowOf(i, p, n) * direct;
+        const float open = shadowAt(i, p, n) * direct;
         vec3 s = l;
         float wider = 0.0, shown = 1.0;   // how much of the highlight is worked out here
         if (int(scene.lights[i].positionType.w + 0.5) == 3) {
@@ -275,6 +284,7 @@ void main() {
     vec3 t, b;
     tangents(n, p, t, b);
     const float occlusion = scene.effects.x > 0.5 && !seeThrough ? texture(occlusionMap, gl_FragCoord.xy / scene.info.xy).r : 1.0;
+    if (scene.contact.x > 0.5 && !seeThrough) gContact = texture(occlusionMap, gl_FragCoord.xy / scene.info.xy).gba;
     if (physical) {
         const vec2 dx = dFdx(vUV), dy = dFdy(vUV);
         const bool hasNormal = mod(flags, 2.0) > 0.5, invert = mod(flags, 4.0) > 1.5, hasHeight = flags > 3.5;
@@ -349,7 +359,7 @@ void main() {
             float reach;
             const vec3 l = towardsLight(i, p, reach);
             if (reach <= 0.0) continue;
-            const float shadow = dot(n, l) > 0.0 ? shadowOf(i, p, n) : 1.0;
+            const float shadow = dot(n, l) > 0.0 ? shadowAt(i, p, n) : 1.0;
             const vec3 arriving = scene.lights[i].color.rgb * (max(dot(n, l), 0.0) * reach * shadow * direct);
             if (scene.lights[i].shape.x > 0.5) measured += arriving; else light += arriving;
             shine += scene.lights[i].color.rgb * (highlight(n, l, toEye, exponent) * min(reach, 1.0) * shadow);

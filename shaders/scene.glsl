@@ -23,6 +23,8 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     vec4 skyInfo;       // x: lights made of the sky's bright parts (0: no sky shadows), y: where "bright" begins,
                         // z: 1 when the reflections come smoothed, w: frame of a still view's average, 0 the first
     vec4 skyLamps[128]; // pairs: direction in the panorama and angular radius; irradiance / pi
+    vec4 contact;       // contact shadows on, the two scene lights that get them (-1: none)
+    vec4 sun;           // the sky's sun, if it has one: direction in the panorama, its share of the bright parts' light
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
 layout(set = 1, binding = 2) uniform sampler2D panorama;         // full resolution

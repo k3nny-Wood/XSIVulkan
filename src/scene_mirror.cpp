@@ -2476,6 +2476,7 @@ void MirrorEffects(ViewFrame& frame) {
     frame.shadowLights = on(L"Shadows", true) ? int(number(L"ShadowLights", 3)) : 0;
     frame.shadowSoftness = float(number(L"ShadowSoftness", 2.0));
     frame.shadowStrength = float(number(L"ShadowStrength", 1.0));
+    frame.contactShadows = on(L"ContactShadows", true) ? 1 : 0;
     frame.groundShadow = on(L"GroundShadow", false) ? 1 : 0;
     frame.groundHeight = float(number(L"GroundHeight", 0.0));
     frame.occlusion = on(L"AO", true) ? 1 : 0;

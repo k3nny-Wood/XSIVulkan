@@ -157,9 +157,8 @@ outline, shadows, occlusion and reflections follow the relief.
   switch displacement off.
 - With several perspective views, meshes are split for the one last navigated. Meshes shown by model instances, and
   everything when only parallel views draw, are split evenly instead.
-- Splitting is linear (the shape is not rounded). Height pictures are used with 8 bits, at 2048 texels or less. Small
-  bumps do not cast the sharp shadows on each other that they do in a Cycles render. NURBS surfaces are not displaced,
-  nor is a height from procedural nodes.
+- Splitting is linear (the shape is not rounded). Height pictures are used with 8 bits, at 2048 texels or less. NURBS
+  surfaces are not displaced, nor is a height from procedural nodes.
 
 ## Shadows, occlusion, reflections and bounce light
 
@@ -184,6 +183,10 @@ ground shadow.
   three times), so mirrors show in mirrors.
 - With Match Cycles, smooth surfaces (roughness below about 0.2) show the area lights themselves in their reflections,
   as sharp shapes; rougher ones get a highlight worked out from the light.
+- **Contact shadows** (on by default): short shadows found from what is on screen, at full resolution, for the HDR's sun
+  and for the first two lights that cast shadows: where stones, creases and objects meet a surface, which the shadow
+  maps and the half size traced shadows miss. They reach 48 pixels and only know what the view sees. How much they show
+  depends on the light: a low or side light shows them clearly, a high sun on rounded shapes hardly at all.
 
 ## Shadows from the HDR
 

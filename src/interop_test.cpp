@@ -489,6 +489,20 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     Check(Near(at(0.6f, 0.0f), 110, 110, 110), "and leaves the rest lit, without acne");
     f.shadowStrength = 0.5f; draw(scene);
     Check(Near(at(-0.5f, 0.0f), 70, 70, 70), "shadow strength fades it");
+    {   // contact shadows: a low step on the floor, lit low from the step's side, with the map's shadow washed away
+        const float low[4][3] = {{0.0f, -0.9f, 0.06f}, {0.9f, -0.9f, 0.06f}, {0.9f, 0.9f, 0.06f}, {0.0f, 0.9f, 0.06f}};
+        quad(58, low, 0, 0, 1);
+        const SceneLight was = f.lights[0];
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.8f, 0, -0.6f}, 0};
+        f.shadowStrength = 1.0f; f.shadowSoftness = 400.0f;
+        const std::vector<DrawItem> stepped{Item(50, 200, 200, 200), Item(58, 200, 200, 200)};
+        draw(stepped);
+        const Px without = at(-0.04f, 0.0f), openWithout = at(-0.6f, 0.0f), topWithout = at(0.5f, 0.0f);
+        f.contactShadows = 1; draw(stepped);
+        Check(at(-0.04f, 0.0f).c[0] + 25 < without.c[0], "contact shadows darken the foot of a low step");
+        Check(abs(int(at(-0.6f, 0.0f).c[0]) - int(openWithout.c[0])) <= 3 && abs(int(at(0.5f, 0.0f).c[0]) - int(topWithout.c[0])) <= 3, "and leave open surfaces alone");
+        f.contactShadows = 0; f.shadowSoftness = 1.0f; f.lights[0] = was;
+    }
     f.shadowStrength = 1.0f;
     auto shadowed = [&](const char* what) {
         draw(scene);

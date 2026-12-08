@@ -59,6 +59,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float shadowInfo[kShadowLayers][4];
     float view[16], trace[4], trace2[4];
     float skyInfo[4], skyLamps[128][4];
+    float contact[4], sun[4];
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4]; };   // as in mesh.frag
@@ -385,7 +386,7 @@ bool InitVulkan(std::string& err) {
     // the passes: shadow maps and a depth prepass; ambient occlusion and its blur; the meshes; the finishing pass
     const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     if (!MakePass({}, {kDepthFormat, VK_IMAGE_LAYOUT_UNDEFINED, depthRead, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, S.depthPass, err)) return false;
-    if (!MakePass({{VK_FORMAT_R8_UNORM, readable}}, {}, S.occlusionPass, err)) return false;
+    if (!MakePass({{VK_FORMAT_R8G8B8A8_UNORM, readable}}, {}, S.occlusionPass, err)) return false;
     if (!MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, readable}}, {}, S.bouncePass, err) || !MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, readable}}, {}, S.scatterPass, err)) return false;
     std::vector<ColourAttachment> shaded = {{VK_FORMAT_R16G16B16A16_SFLOAT, readable}, {VK_FORMAT_R16G16B16A16_SFLOAT, readable}, {VK_FORMAT_R16G16B16A16_SFLOAT, readable}, {VK_FORMAT_R32_SFLOAT, readable}};
     const DepthAttachment kept{kDepthFormat, depthRead, depthRead, depthRead};
@@ -1144,7 +1145,7 @@ Target* GetTarget(int w, int h, std::string& err) {
         for (int i = 0; i < 2; ++i) if (!BuildImage(*t, i, err)) return false;
         const uint32_t uw = uint32_t(w), uh = uint32_t(h);
         const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT;
-        if (!MakeImage(t->depth, uw, uh, 1, kDepthFormat, err) || !MakeImage(t->occlusion, uw, uh, 1, VK_FORMAT_R8_UNORM, err) || !MakeImage(t->blurred, uw, uh, 1, VK_FORMAT_R8_UNORM, err) ||
+        if (!MakeImage(t->depth, uw, uh, 1, kDepthFormat, err) || !MakeImage(t->occlusion, uw, uh, 1, VK_FORMAT_R8G8B8A8_UNORM, err) || !MakeImage(t->blurred, uw, uh, 1, VK_FORMAT_R8G8B8A8_UNORM, err) ||
             !MakeImage(t->lit, uw, uh, 1, half, err) || !MakeImage(t->reflect, uw, uh, 1, half, err) || !MakeImage(t->normals, uw, uh, 1, half, err) || !MakeImage(t->hostDepth, uw, uh, 1, VK_FORMAT_R32_SFLOAT, err)) return false;
         if (!MakeFramebuffer(S.depthPass, {t->depth.view}, uw, uh, t->fbDepth, err) || !MakeFramebuffer(S.occlusionPass, {t->occlusion.view}, uw, uh, t->fbOcclusion, err) ||
             !MakeFramebuffer(S.occlusionPass, {t->blurred.view}, uw, uh, t->fbBlur, err) ||
@@ -1882,6 +1883,34 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     lights.trace[0] = bounce ? 1.0f : 0.0f; lights.trace[1] = mirrors ? 1.0f : 0.0f;
     lights.trace[2] = float((std::min)((std::max)(f.bounceRays, 0), 64)); lights.trace[3] = float((std::min)((std::max)(f.reflectionRays, 0), 64));
     lights.trace2[0] = f.bounceStrength;
+    // contact shadows: for the sky's sun (the brightest of the lights made of it, with those right beside it) and the
+    // first two lights that cast shadows
+    lights.contact[1] = lights.contact[2] = -1.0f;
+    if (skyShadows) {
+        auto light = [](int i) { const float* c = &S.skyLamps[i * 8 + 4]; return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; };
+        int brightest = 0;
+        float all = 0.0f, sun = 0.0f, toward[3] = {};
+        for (int i = 0; i < S.skyLampCount; ++i) { all += light(i); if (light(i) > light(brightest)) brightest = i; }
+        for (int i = 0; i < S.skyLampCount; ++i) {
+            const float* d = &S.skyLamps[i * 8];
+            const float* b = &S.skyLamps[brightest * 8];
+            if (d[0] * b[0] + d[1] * b[1] + d[2] * b[2] < 0.995f) continue;
+            sun += light(i);
+            for (int k = 0; k < 3; ++k) toward[k] += d[k] * light(i);
+        }
+        const float length = std::sqrt(toward[0] * toward[0] + toward[1] * toward[1] + toward[2] * toward[2]);
+        if (all > 0.0f && length > 0.0f && sun > 0.15f * all) {   // an evenly bright sky has none
+            for (int k = 0; k < 3; ++k) lights.sun[k] = toward[k] / length;
+            lights.sun[3] = sun / all;
+        }
+    }
+    int contacts = 0;
+    for (int i = 0; i < int(lights.info[2]) && contacts < 2; ++i)
+        if (lights.lights[i].color[3] >= 0.0f) lights.contact[++contacts] = float(i);
+    const bool contact = f.contactShadows != 0 && !items.empty() && (contacts > 0 || lights.sun[3] > 0.0f);
+    lights.contact[0] = contact ? 1.0f : 0.0f;
+    if (!contact) lights.sun[3] = 0.0f;
+    const bool screen = f.occlusion || contact;   // the pass over the depth
     const bool post = PostOn(f.post) || refining;   // the average is made of the linear picture
     lights.shadowing[3] = post ? 1.0f : 0.0f;
     // see-through surfaces leave the opaque passes (and cast no shadow); they are drawn after them
@@ -1902,7 +1931,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     Sampled(t.lightSet, 1, S.environmentSampler, sky ? S.environment.view : S.black.view, readable);
     Sampled(t.lightSet, 2, S.environmentSampler, sky ? S.background.view : S.black.view, readable);
-    Sampled(t.lightSet, 3, S.pointSampler, f.occlusion ? t.blurred.view : S.textures[0].view, readable);
+    Sampled(t.lightSet, 3, S.pointSampler, screen ? t.blurred.view : S.textures[0].view, readable);
     Sampled(t.lightSet, 5, S.environmentSampler, around ? t.bounce.view : S.textures[0].view, readable);
     Sampled(t.lightSet, 8, S.pointSampler, smoothed ? t.mirrored[1].view : S.textures[0].view, readable);
     // the extra material values, one per item, found by the instance index
@@ -1955,6 +1984,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             Sampled(t.lightSet, 5, S.environmentSampler, S.textures[0].view, readable);
             LightBlock* mapped = static_cast<LightBlock*>(t.lightBuffer.mapped);
             mapped->skyInfo[0] = 0.0f;   // and the whole sky lights as one again
+            mapped->sun[3] = 0.0f;
             mapped->skyInfo[2] = 0.0f;
             for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) mapped->harmonics[i][k] = S.harmonics[i * 3 + k];
         }
@@ -2004,7 +2034,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         for (const DrawItem& d : opaque) if (d.pbr && d.subsurface > 0.0f) skins.push_back(d);
         prepass(t.fbBack, skins, true);
     }
-    if (f.occlusion) {
+    if (screen) {
         FullScreen(t.cmd, t, S.occlusionPass, t.fbOcclusion, S.occlusionPipeline);
         FullScreen(t.cmd, t, S.occlusionPass, t.fbBlur, S.blurPipeline);
     }

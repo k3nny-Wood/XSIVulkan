@@ -57,6 +57,7 @@ struct ViewFrame {
     // effects, all off when zero
     int shadowLights;      // how many lights cast shadows, in order (a point light takes six of the eight maps)
     float shadowSoftness, shadowStrength;   // filter radius in map texels; 0..1
+    int contactShadows;    // screen space: small shadows of the sky's sun and the shadow casting lights
     int occlusion;         // screen space ambient occlusion
     float occlusionRadius, occlusionStrength, occlusionOnDirect;   // radius as a share of the scene's size
     int reflections;       // screen space reflections on PBR surfaces
