@@ -13,6 +13,9 @@ softimage = os.environ.get('XSI_BIN', r'C:\Program Files\Autodesk\Softimage 2015
 
 source = open(os.path.join(root, 'src', 'plugin.cpp'), encoding='utf-8').read()
 version = '%s.%s' % re.search(r'PutVersion\((\d+), (\d+)\)', source).groups()
+label = re.search(r'kBuildLabel = "([0-9.]+)"', source)
+if label:
+    version = label.group(1)   # a release with a patch number (Softimage itself keeps only major.minor)
 
 # only the built add-on and its note go in: never the files a used add-on collects (settings, logs, old builds)
 addon = os.path.join(root, 'build', 'package', 'XsiVulkanViewport')

@@ -1,4 +1,4 @@
-// Softimage add-on: a Vulkan viewport.
+﻿// Softimage add-on: a Vulkan viewport.
 //   "XsiVkAudit"  display callback: once per session, writes the viewport's OpenGL report
 //   "XsiVulkan"   custom view mode (Realtime Shaders menu): the scene's polygon meshes drawn by Vulkan, composited with
 //                 depth into XSI's frame, then XSI's own wireframe for selected and non-mesh objects
@@ -39,6 +39,7 @@
 
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
+constexpr const char* const kBuildLabel = "1.2.1";   // the release; tools/package.py names the package after it
 void Report(const std::string& text, bool append);   // defined below; shared with scene_timing.cpp
 
 namespace {
@@ -161,7 +162,7 @@ void StopRepaints() {
 PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.PutAuthor(L"XsiVulkanViewport");
     reg.PutName(L"XsiVulkanViewport");
-    reg.PutVersion(1, 2);
+    reg.PutVersion(1, 2);   // (Softimage keeps only major.minor; kBuildLabel below names the release and goes into the report and the package name)
     InteropSetPictureLoader([](const std::wstring& path, std::vector<uint8_t>& rgba, int& w, int& h) {      // the picture files of FX Tree image clips
         const bool ok = ImageFileRead(path, rgba, w, h);
         Log(std::string(ok ? "FX Tree image clip read: " : "FX Tree image clip NOT read (only JPEG, PNG and BMP files are): ") + XSI::CString(path.c_str()).GetAsciiString());
@@ -381,6 +382,10 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
         f.viewKey = reinterpret_cast<uintptr_t>(wglGetCurrentDC()) * 1099511628211ull ^ (uint64_t(uint32_t(vp[0])) << 32 | uint32_t(vp[1]));
+        static bool traceSet = false;
+        if (!traceSet) { traceSet = true; InteropSetTrace([](const std::string& line) { Report(line + "\n", true); }); }   // (the risky first steps write themselves to the report before they run)
+        static bool syncReported = false;
+        if (ok && !syncReported) { syncReported = true; Report(std::string("--- first frame about to start ---\nbuild          ") + kBuildLabel + "\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
         ok = ok && InteropRender(f, items, err);
         // the first further frame waits a moment, so that a view in motion is left alone
         if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
@@ -390,6 +395,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
             g_reported = true;
             std::ostringstream o;
             o << "--- custom view mode ---\nVulkan device  " << InteropDeviceName() << "\nviewport       " << vp[0] << " " << vp[1] << " " << vp[2] << " " << vp[3] << "\n";
+            if (!InteropPinnedNote().empty()) o << InteropPinnedNote() << "\n";
             o << "ray tracing    " << (InteropHasRayTracing() ? "available" : "not available: bounce light and traced reflections are off") << "\n";
             Report(o.str(), true);
         }

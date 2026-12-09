@@ -1,4 +1,4 @@
-#define VK_NO_PROTOTYPES
+﻿#define VK_NO_PROTOTYPES
 #define VK_USE_PLATFORM_WIN32_KHR
 #include "gl_api.h"
 #include <vulkan/vulkan.h>
@@ -11,6 +11,8 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <cstdlib>
+#include <cctype>
 #include <execution>
 #include <numeric>
 #include <map>
@@ -36,7 +38,7 @@ namespace {
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
-    X(vkCmdPipelineBarrier) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
     X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR)
 #define VK_RAY(X) \
     X(vkGetBufferDeviceAddress) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
@@ -47,6 +49,12 @@ PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr_ = nullptr;
 VK_GLOBAL(VK_DECL) VK_INSTANCE(VK_DECL) VK_DEVICE(VK_DECL) VK_RAY(VK_DECL)
 PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2_ = nullptr;
 PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties_ = nullptr;
+PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT_ = nullptr;
+VkDeviceSize g_hostAlign = 0;       // VK_EXT_external_memory_host: the alignment of memory the card may take over (0: the extension is not there)
+void (*g_trace)(const std::string&) = nullptr;
+std::string g_pinnedNote;
+void Trace(const std::string& line) { if (g_trace) g_trace(line); }
+bool UseHostCopy();
 
 struct Push { float mvp[16]; float normal[3][4]; float color[4]; };   // 128 bytes: the size every device guarantees
 const VkFormat kFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT};   // colour, depth
@@ -98,6 +106,16 @@ struct Target {
     HGLRC context{};
     int w = 0, h = 0;
     Shared img[2];
+    Buffer readback[2][2];   // host copy mode: [set][image]; the shared images arrive here instead of through shared memory (a second set when a frame may lag behind)
+    int writeSet = 0, lastWritten = 0, prevWritten = 0;   // host copy: the set the next frame writes, the last one written, the one before
+    bool hasPrev = false;
+    // pinned memory (AMD): both buffer sets are ordinary system memory that Vulkan writes and OpenGL reads as a pixel buffer, no copy by the processor
+    bool pinned = false;
+    void* pinMemory[2][2] = {};
+    GLuint pinBuffer[2][2] = {};
+    GLsync pinFence[2] = {};   // OpenGL's reading of a set is over when this has passed; Vulkan writes the set again only then
+    unsigned long long shownSignature = 0, setSignature[2] = {};   // host copy: what the OpenGL textures were last made from; what each buffer set holds
+    bool shown = false, shownFinal = false, setFinal[2] = {};      // (final: the refinement of that picture was finished)
     Shared depth, occlusion, blurred, lit, reflect, normals, hostDepth;   // between the passes, not shared
     VkFramebuffer fbDepth{}, fbOcclusion{}, fbBlur{}, fbMesh{};
     VkDescriptorSet postSet{};
@@ -370,6 +388,22 @@ bool InitVulkan(std::string& err) {
             exts.insert(exts.end(), wanted, wanted + 3);
         }
     }
+    // host copy mode: the card can write into memory the processor side hands it (AMD's pinned memory then reads that very memory)
+    bool hostPointer = false;
+    if (UseHostCopy() && vkEnumerateDeviceExtensionProperties_) {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties_(S.physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> have(n);
+        vkEnumerateDeviceExtensionProperties_(S.physical, nullptr, &n, have.data());
+        for (const auto& e : have) if (!std::strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) hostPointer = true;
+        if (hostPointer) {
+            exts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+            VkPhysicalDeviceExternalMemoryHostPropertiesEXT hostProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &hostProps};
+            vkGetPhysicalDeviceProperties2(S.physical, &p2);
+            g_hostAlign = hostProps.minImportedHostPointerAlignment;
+        }
+    }
     // only what is used is switched on
     VkPhysicalDeviceRayQueryFeaturesKHR useQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     useQuery.rayQuery = VK_TRUE;
@@ -384,6 +418,8 @@ bool InitVulkan(std::string& err) {
     VK_DEVICE(VK_LOADD)
     if (S.rays) { VK_RAY(VK_LOADD) }
     vkGetDeviceQueue(S.device, S.family, 0, &S.queue);
+    if (hostPointer) vkGetMemoryHostPointerPropertiesEXT_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(S.device, "vkGetMemoryHostPointerPropertiesEXT"));
+    if (!vkGetMemoryHostPointerPropertiesEXT_) g_hostAlign = 0;
 
     // the passes: shadow maps and a depth prepass; ambient occlusion and its blur; the meshes; the finishing pass
     const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
@@ -558,6 +594,7 @@ void DestroyHistory(History& h) {
 
 void FxDestroy(Target& t);
 
+void ReleasePinned(Target& t);
 void DestroyTarget(Target& t) {
     vkDeviceWaitIdle(S.device);
     FxDestroy(t);
@@ -594,6 +631,8 @@ void DestroyTarget(Target& t) {
         DestroyImage(t.mirrored[i]);
     }
     if (S.rays) { DestroyStructure(t.scene); DestroyBuffer(t.instances); DestroyBuffer(t.surfaces); }
+    if (t.pinned || t.pinMemory[0][0]) ReleasePinned(t);
+    for (auto& set : t.readback) for (Buffer& b : set) DestroyBuffer(b);
     for (Shared& s : t.img) { if (s.view) vkDestroyImageView(S.device, s.view, nullptr); if (s.image) vkDestroyImage(S.device, s.image, nullptr); if (s.memory) vkFreeMemory(S.device, s.memory, nullptr); }
     if (t.lightSet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.lightSet);
     DestroyBuffer(t.lightBuffer);
@@ -908,14 +947,85 @@ VkDescriptorSet MaterialSet(std::array<uint32_t, kMaps> maps) {
     return set;
 }
 
+bool UseHostCopy();
+bool CopyLag();
+
+// Pinned memory: the two buffer sets that take Vulkan's pictures are plain system memory (VirtualAlloc), which Vulkan imports as a host pointer
+// and OpenGL (GL_AMD_pinned_memory) takes as a pixel buffer: the card copies it up, the processor copies nothing. Any step failing leaves the
+// target on the ordinary copy; `why` says which.
+void ReleasePinned(Target& t) {
+    const bool gl = wglGetCurrentContext() == t.context;
+    for (int set = 0; set < 2; ++set) {
+        if (t.pinFence[set] && gl && glDeleteSync) glDeleteSync(t.pinFence[set]);
+        t.pinFence[set] = nullptr;
+        for (int i = 0; i < 2; ++i) {
+            if (t.pinBuffer[set][i] && gl && glDeleteBuffers) glDeleteBuffers(1, &t.pinBuffer[set][i]);
+            const bool glDone = !t.pinBuffer[set][i] || gl;   // (memory the card side still holds is not freed)
+            t.pinBuffer[set][i] = 0;
+            DestroyBuffer(t.readback[set][i]);
+            if (t.pinMemory[set][i] && glDone) VirtualFree(t.pinMemory[set][i], 0, MEM_RELEASE);
+            t.pinMemory[set][i] = nullptr;
+        }
+    }
+    t.pinned = false;
+}
+
+bool BuildPinned(Target& t, std::string& why) {
+    if (!g_hostAlign || !vkGetMemoryHostPointerPropertiesEXT_) { why = "the graphics card does not offer VK_EXT_external_memory_host"; return false; }
+    const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    const bool glPinned = extensions && std::strstr(extensions, "GL_AMD_pinned_memory");   // (checked after Vulkan has taken the memory: the Vulkan half is then also exercised where OpenGL cannot do its half)
+    if (!glGenBuffers || !glBindBuffer || !glBufferData || !glDeleteBuffers || !glFenceSync || !glClientWaitSync || !glDeleteSync) { why = "OpenGL lacks buffer or sync entry points"; return false; }
+    const VkDeviceSize align = (std::max)(g_hostAlign, VkDeviceSize(4096));
+    const VkDeviceSize bytes = (VkDeviceSize(t.w) * t.h * 4 + align - 1) / align * align;
+    while (glGetError() != GL_NO_ERROR) {}
+    for (int set = 0; set < 2; ++set)
+        for (int i = 0; i < 2; ++i) {
+            Buffer& b = t.readback[set][i];
+            Trace("pinned memory: set " + std::to_string(set) + " image " + std::to_string(i) + ", allocating " + std::to_string(bytes >> 10) + " KB");
+            void* p = VirtualAlloc(nullptr, size_t(bytes), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (!p || (reinterpret_cast<uintptr_t>(p) % align)) { if (p) VirtualFree(p, 0, MEM_RELEASE); why = "no suitably aligned system memory"; ReleasePinned(t); return false; }
+            t.pinMemory[set][i] = p;
+            VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+            if (vkGetMemoryHostPointerPropertiesEXT_(S.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, p, &hp) != VK_SUCCESS) { why = "Vulkan does not take this memory"; ReleasePinned(t); return false; }
+            VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+            ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &ext};
+            bc.size = bytes; bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            if (vkCreateBuffer(S.device, &bc, nullptr, &b.buffer) != VK_SUCCESS) { why = "Vulkan could not make a buffer"; ReleasePinned(t); return false; }
+            VkMemoryRequirements req{};
+            vkGetBufferMemoryRequirements(S.device, b.buffer, &req);
+            const uint32_t type = MemoryType(req.memoryTypeBits & hp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+            if (type == UINT32_MAX) { why = "no memory type takes this memory"; ReleasePinned(t); return false; }
+            VkImportMemoryHostPointerInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+            import.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT; import.pHostPointer = p;
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &import};
+            ai.allocationSize = (std::max)(req.size, bytes); ai.memoryTypeIndex = type;
+            if (vkAllocateMemory(S.device, &ai, nullptr, &b.memory) != VK_SUCCESS || vkBindBufferMemory(S.device, b.buffer, b.memory, 0) != VK_SUCCESS) { why = "Vulkan could not take this memory"; ReleasePinned(t); return false; }
+            b.capacity = bytes;   // (not mapped: the processor never reads it)
+            if (!glPinned) { why = "OpenGL does not offer GL_AMD_pinned_memory"; ReleasePinned(t); return false; }
+            Trace("pinned memory: Vulkan has it; handing it to OpenGL");
+            GLuint name = 0;
+            glGenBuffers(1, &name);
+            glBindBuffer(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, name);
+            glBufferData(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, ptrdiff_t(bytes), p, GL_STREAM_DRAW);
+            glBindBuffer(GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD, 0);
+            t.pinBuffer[set][i] = name;
+            const GLenum e = glGetError();
+            if (e != GL_NO_ERROR) { why = "OpenGL refused the memory (error " + std::to_string(e) + ")"; ReleasePinned(t); return false; }
+        }
+    t.pinned = true;
+    return true;
+}
+
 bool BuildImage(Target& t, int i, std::string& err) {
     Shared& s = t.img[i];
+    const bool hostCopy = UseHostCopy();
     VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
     ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
+    VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, hostCopy ? nullptr : &ext};
     ic.imageType = VK_IMAGE_TYPE_2D; ic.format = kFormats[i]; ic.extent = {uint32_t(t.w), uint32_t(t.h), 1}; ic.mipLevels = 1; ic.arrayLayers = 1;
     ic.samples = VK_SAMPLE_COUNT_1_BIT; ic.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ic.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ic.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (hostCopy ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     VKCHECK(vkCreateImage(S.device, &ic, nullptr, &s.image));
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(S.device, s.image, &req);
@@ -928,13 +1038,54 @@ bool BuildImage(Target& t, int i, std::string& err) {
     ded.image = s.image;
     VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &ded};
     exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &exp};
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, hostCopy ? nullptr : &exp};
     ai.allocationSize = req.size; ai.memoryTypeIndex = type;
     VKCHECK(vkAllocateMemory(S.device, &ai, nullptr, &s.memory));
     VKCHECK(vkBindImageMemory(S.device, s.image, s.memory, 0));
     VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vc.image = s.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = kFormats[i]; vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &s.view));
+
+    if (hostCopy) {   // a plain OpenGL texture; each frame's pixels are copied into it from a host buffer (see InteropRender)
+        const VkDeviceSize bytes = VkDeviceSize(t.w) * t.h * 4;
+        const char* pinSwitch = std::getenv("XSIVK_COPY_PINNED");
+        if (i == 0) {   // both images' buffers at once
+            std::string why;
+            if (pinSwitch && pinSwitch[0] == '0') why = "switched off (XSIVK_COPY_PINNED=0)";
+            else BuildPinned(t, why);
+            g_pinnedNote = t.pinned ? "pinned memory: used (the card copies the picture up, the processor copies nothing)" : "pinned memory: not used, " + why;
+            Trace(g_pinnedNote);
+        }
+        for (int set = 0; !t.pinned && set < (CopyLag() ? 2 : 1); ++set) {
+        Buffer& b = t.readback[set][i];
+        VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bc.size = bytes; bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT; bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VKCHECK(vkCreateBuffer(S.device, &bc, nullptr, &b.buffer));
+        VkMemoryRequirements breq{};
+        vkGetBufferMemoryRequirements(S.device, b.buffer, &breq);
+        const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        uint32_t bt = MemoryType(breq.memoryTypeBits, visible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);   // cached: the processor reads it
+        if (bt == UINT32_MAX) bt = MemoryType(breq.memoryTypeBits, visible);
+        if (bt == UINT32_MAX) { err = "no host-visible memory type"; return false; }
+        VkMemoryAllocateInfo bai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        bai.allocationSize = breq.size; bai.memoryTypeIndex = bt;
+        VKCHECK(vkAllocateMemory(S.device, &bai, nullptr, &b.memory));
+        VKCHECK(vkBindBufferMemory(S.device, b.buffer, b.memory, 0));
+        VKCHECK(vkMapMemory(S.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+        b.capacity = bytes;
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+        glGenTextures(1, &s.glTexture);
+        glBindTexture(GL_TEXTURE_2D, s.glTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, kGlFormats[i], t.w, t.h, 0, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        const GLenum made = glGetError();
+        if (made != GL_NO_ERROR) { err = "OpenGL could not make a texture (error " + std::to_string(made) + ")"; return false; }
+        return true;
+    }
 
     VkMemoryGetWin32HandleInfoKHR gh{VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
     gh.memory = s.memory; gh.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -960,6 +1111,33 @@ bool BuildImage(Target& t, int i, std::string& err) {
     if (e != GL_NO_ERROR) { err = "OpenGL could not import the image (error " + std::to_string(e) + ")"; return false; }
     return true;
 }
+
+// The AMD OpenGL driver (seen in a crash dump: atio6axx.dll, a worker thread writing to address 0 while the render thread sat in
+// glWaitSemaphoreEXT) does not survive the Vulkan <-> OpenGL semaphores. There the two sides are ordered on the CPU instead:
+// Vulkan's frame is waited for after its submit, and OpenGL finishes with the pictures (glFinish) before Vulkan may overwrite them.
+// XSIVK_GL_SEMAPHORES=1 forces the semaphores on, =0 forces them off (decided once, with a current OpenGL context).
+int g_skipped = 0;
+int g_semaphoreMode = -1;   // -1 not decided; 0 CPU ordering (shared memory, no semaphores); 1 shared memory + semaphores; 2 host copy (no sharing at all)
+std::string g_semaphoreWhy;
+void DecideInterop() {
+    if (g_semaphoreMode >= 0) return;
+    const char* forced = std::getenv("XSIVK_INTEROP");           // semaphores | cpu | copy
+    const char* old = std::getenv("XSIVK_GL_SEMAPHORES");        // 1 | 0 (the first experimental build)
+    const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    std::string v = vendor ? vendor : "";
+    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    const bool amd = v.find("ati") != std::string::npos || v.find("amd") != std::string::npos || v.find("advanced micro") != std::string::npos;
+    std::string f = forced ? forced : (old ? (old[0] == '1' ? "semaphores" : "cpu") : "");
+    if (f == "semaphores") { g_semaphoreMode = 1; g_semaphoreWhy = "shared memory with OpenGL semaphores (forced)"; }
+    else if (f == "cpu") { g_semaphoreMode = 0; g_semaphoreWhy = "shared memory, ordered on the CPU, no OpenGL semaphores (forced)"; }
+    else if (f == "copy") { g_semaphoreMode = 2; g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (forced)"; }
+    else if (amd) { g_semaphoreMode = 2; g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (AMD OpenGL driver: " + std::string(vendor ? vendor : "") + "); an unchanged picture is not redrawn"; }
+    else { g_semaphoreMode = 1; g_semaphoreWhy = "shared memory with OpenGL semaphores"; }
+}
+bool UseGlSemaphores() { DecideInterop(); return g_semaphoreMode == 1; }
+bool UseHostCopy() { DecideInterop(); return g_semaphoreMode == 2; }
+// XSIVK_COPY_LAG=1: a frame shows the picture of the one before (no waiting for Vulkan inside the frame; one frame late while the view moves)
+bool CopyLag() { static const bool lag = [] { const char* v = std::getenv("XSIVK_COPY_LAG"); return v && v[0] == '1'; }(); return lag; }
 
 bool BuildSemaphore(VkSemaphore& vk, GLuint& gl, std::string& err) {
     VkExportSemaphoreCreateInfo exp{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
@@ -1114,9 +1292,16 @@ bool EnsureHistory(Target& t, History& h, std::string& err) {
 // What a frame is made from: when this is what it was, the picture is still.
 unsigned long long Signature(const ViewFrame& f, const std::vector<DrawItem>& items) {
     unsigned long long h = 1469598103934665603ull;
-    auto mix = [&](const void* data, size_t bytes) {
+    auto mix = [&](const void* data, size_t bytes) {   // eight bytes at a time: every frame hashes the whole scene
         const uint8_t* b = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        size_t i = 0;
+        for (; i + 8 <= bytes; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, b + i, 8);
+            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
+        for (; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ull;
     };
     mix(&f, sizeof f);
     if (!items.empty()) mix(items.data(), items.size() * sizeof(DrawItem));
@@ -1185,6 +1370,7 @@ Target* GetTarget(int w, int h, std::string& err) {
             da.pSetLayouts = &S.rayLayout;
             VKCHECK(vkAllocateDescriptorSets(S.device, &da, &t->raySet));
         }
+        if (!UseGlSemaphores()) return true;   // (CPU ordering: no semaphores are made)
         return BuildSemaphore(t->vkDone, t->glVkDone, err) && BuildSemaphore(t->glDone, t->glGlDone, err);
     };
     if (!build()) { DestroyTarget(*t); return nullptr; }
@@ -2149,13 +2335,42 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     S.refined = refining ? history->count : 0;
     S.wantsMore = refining && history->count < asked.refineSamples;
     if (post) RecordPost(t, f, glass);
+    if (UseHostCopy()) {   // the two shared images leave Vulkan through host buffers
+        for (int i = 0; i < 2; ++i) {
+            VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL; barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = t.img[i].image; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {uint32_t(t.w), uint32_t(t.h), 1};
+            vkCmdCopyImageToBuffer(t.cmd, t.img[i].image, VK_IMAGE_LAYOUT_GENERAL, t.readback[t.writeSet][i].buffer, 1, &region);
+        }
+    }
     VKCHECK(vkEndCommandBuffer(t.cmd));
     // OpenGL reads both shared images (colour and depth) until it signals; the depth is written by an early pass (fragment tests), well before
     // colour output, so a wait at colour output alone let Vulkan start overwriting the depth while OpenGL still sampled the last frame's.
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    const bool semaphores = UseGlSemaphores();
+    if (semaphores && t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
+    si.commandBufferCount = 1; si.pCommandBuffers = &t.cmd; si.signalSemaphoreCount = semaphores ? 1 : 0; si.pSignalSemaphores = &t.vkDone;
+    VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
+    t.glSignalled = false;
+    S.inFlight = true;
+    return true;
+}
+
+// A frame whose picture is unchanged does no Vulkan work, but with the OpenGL semaphores the shared images still have to pass from OpenGL to
+// Vulkan and back (an empty submit: waits for OpenGL's signal, gives its own), so that every signal keeps its wait.
+bool SkipVulkan(Target& t, std::string& err) {
+    VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
+    VKCHECK(vkResetFences(S.device, 1, &t.fence));
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     if (t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
-    si.commandBufferCount = 1; si.pCommandBuffers = &t.cmd; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &t.vkDone;
+    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &t.vkDone;
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
     t.glSignalled = false;
     S.inFlight = true;
@@ -2230,6 +2445,7 @@ void InteropRemoveMesh(uint32_t id) {
 
 int InteropRefined() { return S.refined; }
 bool InteropWantsMore() { return S.wantsMore; }
+int InteropSkippedFrames() { return g_skipped; }
 
 void InteropClearMeshes() {
     while (!S.meshes.empty()) InteropRemoveMesh(S.meshes.begin()->first);
@@ -2301,12 +2517,65 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     Target* t = GetTarget(f.width, f.height, err);
     if (!t) return false;
     t->lastUse = ++S.frame;
-    if (!RenderVulkan(*t, f, items, err)) return false;
+    const bool hostCopy = UseHostCopy();
+    // a picture that is still (same view, same scene, refinement finished) is already in the images OpenGL draws, so nothing is rendered
+    // (host copy: nor copied or uploaded). XSIVK_ALWAYS_RENDER=1 switches this off.
+    static const bool alwaysRender = [] { const char* v = std::getenv("XSIVK_ALWAYS_RENDER"); return v && v[0] == '1'; }();
+    const unsigned long long signature = alwaysRender ? 0 : Signature(f, items);
+    const bool unchanged = !alwaysRender && t->shown && t->shownFinal && signature == t->shownSignature;
+    if (unchanged) {
+        S.wantsMore = false; ++g_skipped;
+        if (!hostCopy && UseGlSemaphores() && !SkipVulkan(*t, err)) return false;
+    } else {
+        if (hostCopy) {
+            t->lastWritten = t->writeSet;
+            if (t->pinned && t->pinFence[t->writeSet]) {   // OpenGL must be done reading this set (the picture before the last one) before Vulkan writes it again
+                glClientWaitSync(t->pinFence[t->writeSet], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                glDeleteSync(t->pinFence[t->writeSet]);
+                t->pinFence[t->writeSet] = nullptr;
+            }
+        }
+        if (!RenderVulkan(*t, f, items, err)) return false;
+        if (hostCopy) { t->setSignature[t->lastWritten] = signature; t->setFinal[t->lastWritten] = !S.wantsMore; }
+        else { t->shownSignature = signature; t->shown = !alwaysRender; t->shownFinal = !S.wantsMore; }
+    }
     while (glGetError() != GL_NO_ERROR) {}   // what the host left behind is not ours to stop for
 
     const GLuint textures[2] = {t->img[0].glTexture, t->img[1].glTexture};
     const GLenum layouts[2] = {GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT};
-    glWaitSemaphoreEXT(t->glVkDone, 0, nullptr, 2, textures, layouts);
+    const bool semaphores = UseGlSemaphores();
+    if (hostCopy && !unchanged) {   // put Vulkan's two pictures into the plain OpenGL textures
+        int source = t->lastWritten;
+        const bool lag = CopyLag() && t->hasPrev;
+        if (lag) source = t->prevWritten;   // the frame before is finished (RenderVulkan waited for it): no waiting here
+        else VKCHECK(vkWaitForFences(S.device, 1, &t->fence, VK_TRUE, 2000000000ull));
+        glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4); glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_SKIP_ROWS, 0); glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glActiveTexture(GL_TEXTURE0);
+        static bool firstUpload = true;
+        if (t->pinned && firstUpload) Trace("pinned memory: first upload");
+        for (int i = 0; i < 2; ++i) {
+            glBindTexture(GL_TEXTURE_2D, textures[i]);
+            if (t->pinned) {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, t->pinBuffer[source][i]);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : GL_UNSIGNED_BYTE, t->readback[source][i].mapped);
+        }
+        if (t->pinned) {
+            if (t->pinFence[source]) glDeleteSync(t->pinFence[source]);
+            t->pinFence[source] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+            if (firstUpload) Trace("pinned memory: first upload issued");
+        }
+        firstUpload = false;
+        glPopClientAttrib();
+        t->prevWritten = t->lastWritten; t->hasPrev = true;
+        if (CopyLag() || t->pinned) t->writeSet ^= 1;   // (pinned: OpenGL may still be reading this set when the next frame is written)
+        t->shownSignature = t->setSignature[source]; t->shown = true; t->shownFinal = t->setFinal[source];
+        if (t->shownSignature != signature) S.wantsMore = true;   // (lagging) what is shown is not this frame: the next one brings it
+    } else if (hostCopy) {
+    } else if (semaphores) glWaitSemaphoreEXT(t->glVkDone, 0, nullptr, 2, textures, layouts);
+    else VKCHECK(vkWaitForFences(S.device, 1, &t->fence, VK_TRUE, 2000000000ull));   // Vulkan's frame is finished before OpenGL reads it
 
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST);
     glDisable(GL_COLOR_LOGIC_OP); glDisable(GL_POLYGON_OFFSET_FILL);
@@ -2323,15 +2592,20 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 1.0f); glVertex2f(-1.0f, 1.0f);
     glEnd();
 
-    glSignalSemaphoreEXT(t->glGlDone, 0, nullptr, 2, textures, layouts);
-    glFlush();   // the signal must reach the driver before Vulkan waits on it
-    t->glSignalled = true;
+    if (semaphores) {
+        glSignalSemaphoreEXT(t->glGlDone, 0, nullptr, 2, textures, layouts);
+        glFlush();   // the signal must reach the driver before Vulkan waits on it
+        t->glSignalled = true;
+    } else if (!hostCopy) glFinish();   // OpenGL is done with the pictures before Vulkan draws into them again
     const GLenum e = glGetError();
     if (e != GL_NO_ERROR) { err = "OpenGL error " + std::to_string(e) + " while compositing"; return false; }
     return true;
 }
 
 std::string InteropDeviceName() { return S.deviceName; }
+void InteropSetTrace(void (*trace)(const std::string&)) { g_trace = trace; }
+std::string InteropPinnedNote() { return g_pinnedNote; }
+std::string InteropSyncMode() { UseGlSemaphores(); return g_semaphoreWhy; }
 bool InteropHasRayTracing() { return S.rays; }
 
 void InteropSetPictureLoader(FxPictureLoader loader) { g_pictureLoader = loader; }

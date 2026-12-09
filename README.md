@@ -23,7 +23,7 @@ the grid, selection, manipulators and overlays keep working as usual.
 
 - Autodesk Softimage 2015 SP2, 64 bit, on Windows.
 - A GPU and driver with Vulkan and the OpenGL external memory and semaphore extensions. Ray traced effects also need
-  Vulkan ray queries. **Only tested on an NVIDIA RTX 4070**; AMD and Intel are untested.
+  Vulkan ray queries. **Tested on an NVIDIA RTX 4070 and an AMD RX 6900 XT** (AMD uses a copy through system memory, see the 1.2.1 notes); Intel is untested.
 - **Sycles 2.4.1 (the latest) must be installed** for the add-on to work correctly ([download page](https://ssoftadd.github.io/syclesSecondGenPage.html)): the Cycles materials, Match Cycles (light units and colour management), the Cycles environment and background, and the Megascans materials all depend on it, and the view is tuned to match its renders.
 - To build: Visual Studio 2022 and the Softimage 2015 SP2 SDK.
 

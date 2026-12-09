@@ -101,6 +101,15 @@ static void DisplaceChecks(unsigned fbo, BindFn bindF) {
     std::vector<Px> processor, graphics;
     draw(40, processor);
     draw(41, graphics);
+    {   // the same frame again: in host copy mode it is not rendered, and the picture must be the very same
+        const int before = InteropSkippedFrames();
+        std::vector<Px> again;
+        draw(41, again);
+        bool same = again.size() == graphics.size();
+        for (size_t i = 0; same && i < again.size(); ++i) for (int k = 0; k < 4; ++k) if (again[i].c[k] != graphics[i].c[k]) same = false;
+        Check(same, "an unchanged frame gives the same picture");
+        printf("repeat frame   %s\n", InteropSkippedFrames() > before ? "not rendered again (picture unchanged)" : "rendered again");
+    }
     int worst = 0, apart = 0;
     for (size_t i = 0; i < processor.size(); ++i) {
         const int d = (std::max)(abs(int(processor[i].c[0]) - graphics[i].c[0]), abs(int(processor[i].c[1]) - graphics[i].c[1]));
@@ -1780,6 +1789,8 @@ int main(int argc, char** argv) {
     printf("Vulkan device  %s\n", InteropDeviceName().c_str());
     printf("frames         %d (3 sizes, up to 1920x1080)\n", frames);
     printf("CPU time per interop frame, average  %.3f ms\n", totalMs / (frames > 0 ? frames : 1));
+    printf("frames not rendered (picture unchanged)  %d\n", InteropSkippedFrames());
+    if (!InteropPinnedNote().empty()) printf("%s\n", InteropPinnedNote().c_str());
     printf("wrong frames: stale %d, shape %d, background %d, depth occlusion %d, GL state not restored %d\n", stale, shape, background, occlusion, state);
     Check(!stale, "every frame shows the current Vulkan image");
     Check(!shape, "the image is upright");

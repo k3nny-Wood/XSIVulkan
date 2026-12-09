@@ -3,7 +3,7 @@ XSI Vulkan Viewport - a Vulkan realtime view for Autodesk Softimage 2015 SP2 (64
 REQUIREMENTS
   - A GPU and driver with Vulkan and the OpenGL external memory and semaphore extensions. The ray traced effects
     (reflections, shadows, ambient occlusion) also need Vulkan ray queries.
-  - Tested only on an NVIDIA RTX 4070 with Windows 11. AMD and Intel are untested.
+  - Tested on an NVIDIA RTX 4070 and an AMD RX 6900 XT with Windows 11 (AMD works through system memory). Intel is untested.
   - Sycles 2.4.1 (the latest; Cycles for Softimage) must be installed for this add-on to work correctly. Download:
     https://ssoftadd.github.io/syclesSecondGenPage.html
     The Cycles materials, Match Cycles (light units and colour management), the Cycles environment and background and the

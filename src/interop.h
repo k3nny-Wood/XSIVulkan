@@ -164,10 +164,14 @@ bool InteropSetColourTable(const float* rgb, int size, std::string& err);
 // How a picture file of an FX Tree image clip is read (RGBA bytes, bottom row first; false: unreadable). The plug-in sets it; the renderer does not read files itself.
 typedef bool (*FxPictureLoader)(const std::wstring& path, std::vector<uint8_t>& rgba, int& width, int& height);
 void InteropSetPictureLoader(FxPictureLoader loader);
+void InteropSetTrace(void (*trace)(const std::string&));   // one-line notes of the risky first steps (written to the report before they run)
+std::string InteropPinnedNote();   // host copy mode: whether pinned memory is used, and why not
 bool InteropRender(const ViewFrame& frame, const std::vector<DrawItem>& items, std::string& err);
 void InteropShutdown();
 // After a render: how many frames the view's average holds (0 without refinement), and whether more would add to it.
 int InteropRefined();
 bool InteropWantsMore();
+int InteropSkippedFrames();   // host copy mode: frames that were not rendered because the picture had not changed
 std::string InteropDeviceName();
+std::string InteropSyncMode();   // how Vulkan and OpenGL are ordered (needs a current OpenGL context)
 bool InteropHasRayTracing();   // meaningful after the first call that started Vulkan
