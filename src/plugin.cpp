@@ -1,4 +1,4 @@
-// Softimage add-on: a Vulkan viewport.
+﻿// Softimage add-on: a Vulkan viewport.
 //   "XsiVkAudit"  display callback: once per session, writes the viewport's OpenGL report
 //   "XsiVulkan"   custom view mode (Realtime Shaders menu): the scene's polygon meshes drawn by Vulkan, composited with
 //                 depth into XSI's frame, then XSI's own wireframe for selected and non-mesh objects
@@ -382,7 +382,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
         f.viewKey = reinterpret_cast<uintptr_t>(wglGetCurrentDC()) * 1099511628211ull ^ (uint64_t(uint32_t(vp[0])) << 32 | uint32_t(vp[1]));
         static bool syncReported = false;
-        if (ok && !syncReported) { syncReported = true; Report("--- first frame about to start ---\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
+        if (ok && !syncReported) { syncReported = true; Report("--- first frame about to start ---\nbuild          AMD experimental 3\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
         ok = ok && InteropRender(f, items, err);
         // the first further frame waits a moment, so that a view in motion is left alone
         if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
