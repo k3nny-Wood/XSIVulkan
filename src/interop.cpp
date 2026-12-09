@@ -1292,9 +1292,16 @@ bool EnsureHistory(Target& t, History& h, std::string& err) {
 // What a frame is made from: when this is what it was, the picture is still.
 unsigned long long Signature(const ViewFrame& f, const std::vector<DrawItem>& items) {
     unsigned long long h = 1469598103934665603ull;
-    auto mix = [&](const void* data, size_t bytes) {
+    auto mix = [&](const void* data, size_t bytes) {   // eight bytes at a time: every frame hashes the whole scene
         const uint8_t* b = static_cast<const uint8_t*>(data);
-        for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        size_t i = 0;
+        for (; i + 8 <= bytes; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, b + i, 8);
+            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 29;
+        }
+        for (; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ull;
     };
     mix(&f, sizeof f);
     if (!items.empty()) mix(items.data(), items.size() * sizeof(DrawItem));
@@ -2355,6 +2362,21 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     return true;
 }
 
+// A frame whose picture is unchanged does no Vulkan work, but with the OpenGL semaphores the shared images still have to pass from OpenGL to
+// Vulkan and back (an empty submit: waits for OpenGL's signal, gives its own), so that every signal keeps its wait.
+bool SkipVulkan(Target& t, std::string& err) {
+    VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
+    VKCHECK(vkResetFences(S.device, 1, &t.fence));
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    if (t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
+    si.signalSemaphoreCount = 1; si.pSignalSemaphores = &t.vkDone;
+    VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
+    t.glSignalled = false;
+    S.inFlight = true;
+    return true;
+}
+
 }  // namespace
 
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err) {
@@ -2496,15 +2518,15 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     if (!t) return false;
     t->lastUse = ++S.frame;
     const bool hostCopy = UseHostCopy();
-    // host copy: a picture that is still (same view, same scene, refinement finished) is already in the OpenGL textures, so nothing is rendered, copied or uploaded
-    unsigned long long signature = 0;
-    bool unchanged = false;
-    if (hostCopy) {
-        signature = Signature(f, items);
-        unchanged = t->shown && t->shownFinal && signature == t->shownSignature;
-    }
-    if (unchanged) { S.wantsMore = false; ++g_skipped; }
-    else {
+    // a picture that is still (same view, same scene, refinement finished) is already in the images OpenGL draws, so nothing is rendered
+    // (host copy: nor copied or uploaded). XSIVK_ALWAYS_RENDER=1 switches this off.
+    static const bool alwaysRender = [] { const char* v = std::getenv("XSIVK_ALWAYS_RENDER"); return v && v[0] == '1'; }();
+    const unsigned long long signature = alwaysRender ? 0 : Signature(f, items);
+    const bool unchanged = !alwaysRender && t->shown && t->shownFinal && signature == t->shownSignature;
+    if (unchanged) {
+        S.wantsMore = false; ++g_skipped;
+        if (!hostCopy && UseGlSemaphores() && !SkipVulkan(*t, err)) return false;
+    } else {
         if (hostCopy) {
             t->lastWritten = t->writeSet;
             if (t->pinned && t->pinFence[t->writeSet]) {   // OpenGL must be done reading this set (the picture before the last one) before Vulkan writes it again
@@ -2515,6 +2537,7 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
         }
         if (!RenderVulkan(*t, f, items, err)) return false;
         if (hostCopy) { t->setSignature[t->lastWritten] = signature; t->setFinal[t->lastWritten] = !S.wantsMore; }
+        else { t->shownSignature = signature; t->shown = !alwaysRender; t->shownFinal = !S.wantsMore; }
     }
     while (glGetError() != GL_NO_ERROR) {}   // what the host left behind is not ours to stop for
 
