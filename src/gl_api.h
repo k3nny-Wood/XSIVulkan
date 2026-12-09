@@ -8,6 +8,7 @@
 
 typedef char GLchar;
 typedef unsigned long long GLuint64;
+typedef struct __GLsync* GLsync;
 
 #define GL_NUM_EXTENSIONS                0x821D
 #define GL_MAJOR_VERSION                 0x821B
@@ -40,6 +41,11 @@ typedef unsigned long long GLuint64;
 #define GL_LAYOUT_GENERAL_EXT            0x958D
 #define GL_NUM_DEVICE_UUIDS_EXT          0x9596
 #define GL_DEVICE_UUID_EXT               0x9597
+#define GL_EXTERNAL_VIRTUAL_MEMORY_BUFFER_AMD 0x9160   // GL_AMD_pinned_memory
+#define GL_PIXEL_UNPACK_BUFFER           0x88EC
+#define GL_STREAM_DRAW                   0x88E0
+#define GL_SYNC_GPU_COMMANDS_COMPLETE    0x9117
+#define GL_SYNC_FLUSH_COMMANDS_BIT       0x00000001
 
 // name, return type, parameters
 #define GL_API_LIST(X) \
@@ -73,7 +79,14 @@ typedef unsigned long long GLuint64;
 
 // optional ones, used when present
 #define GL_API_OPTIONAL(X) \
-    X(glBindSampler, void, (GLuint, GLuint))
+    X(glBindSampler, void, (GLuint, GLuint)) \
+    X(glGenBuffers, void, (GLsizei, GLuint*)) \
+    X(glBindBuffer, void, (GLenum, GLuint)) \
+    X(glBufferData, void, (GLenum, ptrdiff_t, const void*, GLenum)) \
+    X(glDeleteBuffers, void, (GLsizei, const GLuint*)) \
+    X(glFenceSync, GLsync, (GLenum, GLuint)) \
+    X(glClientWaitSync, GLenum, (GLsync, GLuint, GLuint64)) \
+    X(glDeleteSync, void, (GLsync))
 
 #define GL_API_DECL(name, ret, args) typedef ret(APIENTRY* name##_fn) args; extern name##_fn name;
 GL_API_LIST(GL_API_DECL)

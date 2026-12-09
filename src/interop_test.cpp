@@ -1790,6 +1790,7 @@ int main(int argc, char** argv) {
     printf("frames         %d (3 sizes, up to 1920x1080)\n", frames);
     printf("CPU time per interop frame, average  %.3f ms\n", totalMs / (frames > 0 ? frames : 1));
     printf("frames not rendered (picture unchanged)  %d\n", InteropSkippedFrames());
+    if (!InteropPinnedNote().empty()) printf("%s\n", InteropPinnedNote().c_str());
     printf("wrong frames: stale %d, shape %d, background %d, depth occlusion %d, GL state not restored %d\n", stale, shape, background, occlusion, state);
     Check(!stale, "every frame shows the current Vulkan image");
     Check(!shape, "the image is upright");

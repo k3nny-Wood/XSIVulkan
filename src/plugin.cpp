@@ -381,8 +381,10 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
         f.viewKey = reinterpret_cast<uintptr_t>(wglGetCurrentDC()) * 1099511628211ull ^ (uint64_t(uint32_t(vp[0])) << 32 | uint32_t(vp[1]));
+        static bool traceSet = false;
+        if (!traceSet) { traceSet = true; InteropSetTrace([](const std::string& line) { Report(line + "\n", true); }); }   // (the risky first steps write themselves to the report before they run)
         static bool syncReported = false;
-        if (ok && !syncReported) { syncReported = true; Report("--- first frame about to start ---\nbuild          AMD experimental 4\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
+        if (ok && !syncReported) { syncReported = true; Report("--- first frame about to start ---\nbuild          AMD experimental 5\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
         ok = ok && InteropRender(f, items, err);
         // the first further frame waits a moment, so that a view in motion is left alone
         if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
@@ -392,6 +394,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
             g_reported = true;
             std::ostringstream o;
             o << "--- custom view mode ---\nVulkan device  " << InteropDeviceName() << "\nviewport       " << vp[0] << " " << vp[1] << " " << vp[2] << " " << vp[3] << "\n";
+            if (!InteropPinnedNote().empty()) o << InteropPinnedNote() << "\n";
             o << "ray tracing    " << (InteropHasRayTracing() ? "available" : "not available: bounce light and traced reflections are off") << "\n";
             Report(o.str(), true);
         }
