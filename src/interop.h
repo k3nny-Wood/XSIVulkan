@@ -169,6 +169,7 @@ void InteropShutdown();
 // After a render: how many frames the view's average holds (0 without refinement), and whether more would add to it.
 int InteropRefined();
 bool InteropWantsMore();
+int InteropSkippedFrames();   // host copy mode: frames that were not rendered because the picture had not changed
 std::string InteropDeviceName();
 std::string InteropSyncMode();   // how Vulkan and OpenGL are ordered (needs a current OpenGL context)
 bool InteropHasRayTracing();   // meaningful after the first call that started Vulkan
