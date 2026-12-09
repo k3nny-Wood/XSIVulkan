@@ -11,6 +11,8 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <cstdlib>
+#include <cctype>
 #include <execution>
 #include <numeric>
 #include <map>
@@ -961,6 +963,26 @@ bool BuildImage(Target& t, int i, std::string& err) {
     return true;
 }
 
+// The AMD OpenGL driver (seen in a crash dump: atio6axx.dll, a worker thread writing to address 0 while the render thread sat in
+// glWaitSemaphoreEXT) does not survive the Vulkan <-> OpenGL semaphores. There the two sides are ordered on the CPU instead:
+// Vulkan's frame is waited for after its submit, and OpenGL finishes with the pictures (glFinish) before Vulkan may overwrite them.
+// XSIVK_GL_SEMAPHORES=1 forces the semaphores on, =0 forces them off (decided once, with a current OpenGL context).
+int g_semaphoreMode = -1;   // -1 not decided, 0 CPU ordering, 1 semaphores
+std::string g_semaphoreWhy;
+bool UseGlSemaphores() {
+    if (g_semaphoreMode >= 0) return g_semaphoreMode == 1;
+    const char* forced = std::getenv("XSIVK_GL_SEMAPHORES");
+    const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
+    std::string v = vendor ? vendor : "";
+    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    const bool amd = v.find("ati") != std::string::npos || v.find("amd") != std::string::npos || v.find("advanced micro") != std::string::npos;
+    if (forced && forced[0] == '1') { g_semaphoreMode = 1; g_semaphoreWhy = "OpenGL semaphores (forced on by XSIVK_GL_SEMAPHORES)"; }
+    else if (forced && forced[0] == '0') { g_semaphoreMode = 0; g_semaphoreWhy = "CPU ordering, no OpenGL semaphores (forced by XSIVK_GL_SEMAPHORES)"; }
+    else if (amd) { g_semaphoreMode = 0; g_semaphoreWhy = "CPU ordering, no OpenGL semaphores (AMD OpenGL driver: " + std::string(vendor ? vendor : "") + ")"; }
+    else { g_semaphoreMode = 1; g_semaphoreWhy = "OpenGL semaphores"; }
+    return g_semaphoreMode == 1;
+}
+
 bool BuildSemaphore(VkSemaphore& vk, GLuint& gl, std::string& err) {
     VkExportSemaphoreCreateInfo exp{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
     exp.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
@@ -1185,6 +1207,7 @@ Target* GetTarget(int w, int h, std::string& err) {
             da.pSetLayouts = &S.rayLayout;
             VKCHECK(vkAllocateDescriptorSets(S.device, &da, &t->raySet));
         }
+        if (!UseGlSemaphores()) return true;   // (CPU ordering: no semaphores are made)
         return BuildSemaphore(t->vkDone, t->glVkDone, err) && BuildSemaphore(t->glDone, t->glGlDone, err);
     };
     if (!build()) { DestroyTarget(*t); return nullptr; }
@@ -2152,8 +2175,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VKCHECK(vkEndCommandBuffer(t.cmd));
     const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;   // only the last pass touches the shared images
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    if (t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
-    si.commandBufferCount = 1; si.pCommandBuffers = &t.cmd; si.signalSemaphoreCount = 1; si.pSignalSemaphores = &t.vkDone;
+    const bool semaphores = UseGlSemaphores();
+    if (semaphores && t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
+    si.commandBufferCount = 1; si.pCommandBuffers = &t.cmd; si.signalSemaphoreCount = semaphores ? 1 : 0; si.pSignalSemaphores = &t.vkDone;
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
     t.glSignalled = false;
     S.inFlight = true;
@@ -2304,7 +2328,9 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
 
     const GLuint textures[2] = {t->img[0].glTexture, t->img[1].glTexture};
     const GLenum layouts[2] = {GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT};
-    glWaitSemaphoreEXT(t->glVkDone, 0, nullptr, 2, textures, layouts);
+    const bool semaphores = UseGlSemaphores();
+    if (semaphores) glWaitSemaphoreEXT(t->glVkDone, 0, nullptr, 2, textures, layouts);
+    else VKCHECK(vkWaitForFences(S.device, 1, &t->fence, VK_TRUE, 2000000000ull));   // Vulkan's frame is finished before OpenGL reads it
 
     glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDisable(GL_ALPHA_TEST); glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST);
     glDisable(GL_COLOR_LOGIC_OP); glDisable(GL_POLYGON_OFFSET_FILL);
@@ -2321,15 +2347,18 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 1.0f); glVertex2f(-1.0f, 1.0f);
     glEnd();
 
-    glSignalSemaphoreEXT(t->glGlDone, 0, nullptr, 2, textures, layouts);
-    glFlush();   // the signal must reach the driver before Vulkan waits on it
-    t->glSignalled = true;
+    if (semaphores) {
+        glSignalSemaphoreEXT(t->glGlDone, 0, nullptr, 2, textures, layouts);
+        glFlush();   // the signal must reach the driver before Vulkan waits on it
+        t->glSignalled = true;
+    } else glFinish();   // OpenGL is done with the pictures before Vulkan draws into them again
     const GLenum e = glGetError();
     if (e != GL_NO_ERROR) { err = "OpenGL error " + std::to_string(e) + " while compositing"; return false; }
     return true;
 }
 
 std::string InteropDeviceName() { return S.deviceName; }
+std::string InteropSyncMode() { UseGlSemaphores(); return g_semaphoreWhy; }
 bool InteropHasRayTracing() { return S.rays; }
 
 void InteropSetPictureLoader(FxPictureLoader loader) { g_pictureLoader = loader; }

@@ -170,4 +170,5 @@ void InteropShutdown();
 int InteropRefined();
 bool InteropWantsMore();
 std::string InteropDeviceName();
+std::string InteropSyncMode();   // how Vulkan and OpenGL are ordered (needs a current OpenGL context)
 bool InteropHasRayTracing();   // meaningful after the first call that started Vulkan
