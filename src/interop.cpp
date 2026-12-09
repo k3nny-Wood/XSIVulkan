@@ -2173,7 +2173,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     S.wantsMore = refining && history->count < asked.refineSamples;
     if (post) RecordPost(t, f, glass);
     VKCHECK(vkEndCommandBuffer(t.cmd));
-    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;   // only the last pass touches the shared images
+    // OpenGL reads both shared images (colour and depth) until it signals; the depth is written by an early pass (fragment tests), well before
+    // colour output, so a wait at colour output alone let Vulkan start overwriting the depth while OpenGL still sampled the last frame's.
+    const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     const bool semaphores = UseGlSemaphores();
     if (semaphores && t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
