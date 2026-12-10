@@ -16,6 +16,8 @@ enum MirrorChange {
     kListChanged = 4,    // objects added or removed: the list of objects too
 };
 void MirrorSceneChanged(MirrorChange what);
+// A volume is shown (the view is redrawn while a mouse button is held, as a slider elsewhere may be changing it).
+bool MirrorShowsVolumes();
 // A parameter changed: its full name says what has to be read again. `shaderParameter`: it belongs to a shader.
 void MirrorValueChanged(const std::string& name, bool shaderParameter);
 // Diagnostic: how many visible meshes differ from what Softimage has now (0 when the view is up to date).

@@ -151,6 +151,7 @@ struct Target {
     unsigned long long lastUse = 0;
     Buffer lightBuffer;
     VkDescriptorSet lightSet{};
+    Buffer volumeHeader;            // this frame's volumes (binding 10 of lightSet)
     Buffer fxProgram;               // the FX graph's programs for this frame (binding 9 of lightSet), made with the first FX run
 };
 
@@ -200,6 +201,10 @@ struct State {
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
     Buffer white;   // opaque white vertex colours, for meshes that have none
+    struct VolumeGrid { int nx = 0, ny = 0, nz = 0; std::vector<float> data; uint32_t offset = 0; };
+    std::map<uint32_t, VolumeGrid> volumeGrids;
+    Buffer volumeData;           // every grid, one after the other (always something in it: the shader's binding 11)
+    std::vector<VolumeItem> volumes;
     std::map<uint32_t, Texture> textures;   // 0 is the white pixel
     VkSampler sampler{}, environmentSampler{};
     std::map<std::array<uint32_t, kMaps>, VkDescriptorSet> materials;   // one set per combination of maps in use
@@ -447,7 +452,9 @@ bool InitVulkan(std::string& err) {
     sceneSlots[7] = {7, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[8] = {8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    sl.bindingCount = 10; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
+    sceneSlots[10] = {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // volumes
+    sceneSlots[11] = {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // their density grids
+    sl.bindingCount = 12; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.lightLayout));
     for (uint32_t i = 0; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -640,6 +647,7 @@ void DestroyTarget(Target& t) {
     if (t.lightSet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.lightSet);
     DestroyBuffer(t.lightBuffer);
     DestroyBuffer(t.fxProgram);
+    DestroyBuffer(t.volumeHeader);
     if (t.cmd) vkFreeCommandBuffers(S.device, S.pool, 1, &t.cmd);
     if (t.fence) vkDestroyFence(S.device, t.fence, nullptr);
     if (t.vkDone) vkDestroySemaphore(S.device, t.vkDone, nullptr);
@@ -2046,6 +2054,54 @@ void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebu
     vkCmdEndRenderPass(c);
 }
 
+// ---- volumes: the boxes (binding 10, rebuilt for each frame as the view moves) and their density grids (binding 11) ----
+constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 10;
+
+bool PackVolumeGrids(std::string& err) {
+    Idle();
+    size_t total = 16;
+    for (auto& g : S.volumeGrids) { g.second.offset = uint32_t(total); total += g.second.data.size(); }
+    std::vector<float> all(total, 1.0f);
+    for (auto& g : S.volumeGrids) std::memcpy(all.data() + g.second.offset, g.second.data.data(), g.second.data.size() * sizeof(float));
+    return Fill(S.volumeData, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, all.data(), all.size() * sizeof(float), err);
+}
+
+// Writes this frame's volumes for the view and points the descriptors at them.
+bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
+    if (!S.volumeData.buffer && !PackVolumeGrids(err)) return false;
+    const size_t count = (std::min)(S.volumes.size(), kMaxVolumes);
+    std::vector<float> header((1 + kMaxVolumes * kVolumeVec4) * 4, 0.0f);
+    header[0] = float(count);
+    for (size_t k = 0; k < count; ++k) {
+        const VolumeItem& v = S.volumes[k];
+        float mv[16], local[16], unit[16] = {};
+        Multiply(f.view, v.model, mv);
+        if (!Inverse(mv, local)) { header[0] = float(k); break; }
+        float size[3];
+        for (int i = 0; i < 3; ++i) size[i] = (std::max)(v.high[i] - v.low[i], 1e-6f);
+        for (int i = 0; i < 3; ++i) { unit[i * 5] = 1.0f / size[i]; unit[12 + i] = -v.low[i] / size[i]; }
+        unit[15] = 1.0f;
+        float* h = header.data() + (1 + k * kVolumeVec4) * 4;
+        Multiply(unit, local, h);   // view space -> the box's unit cube
+        h[16] = v.colour[0]; h[17] = v.colour[1]; h[18] = v.colour[2]; h[19] = v.density;
+        h[20] = v.emission[0] * v.emissionStrength; h[21] = v.emission[1] * v.emissionStrength; h[22] = v.emission[2] * v.emissionStrength; h[23] = 0.0f;
+        const auto grid = S.volumeGrids.find(v.grid);
+        h[24] = v.anisotropy;
+        if (grid != S.volumeGrids.end()) { h[25] = float(grid->second.offset); h[26] = float(grid->second.nx); h[27] = float(grid->second.ny); h[28] = float(grid->second.nz); }
+        else { h[25] = 0.0f; h[26] = h[27] = h[28] = 0.0f; }   // an even density of 1 (the first values of the grid buffer)
+        h[29] = size[0]; h[30] = size[1]; h[31] = size[2];
+    }
+    if (!Fill(t.volumeHeader, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, header.data(), header.size() * sizeof(float), err)) return false;
+    const VkDescriptorBufferInfo infos[2] = {{t.volumeHeader.buffer, 0, VK_WHOLE_SIZE}, {S.volumeData.buffer, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (int i = 0; i < 2; ++i) {
+        writes[i].dstSet = t.lightSet; writes[i].dstBinding = 10 + i; writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(S.device, 2, writes, 0, nullptr);
+    return true;
+}
+
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
     VKCHECK(vkResetFences(S.device, 1, &t.fence));
@@ -2163,6 +2219,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         e.maps[0] = d.aoStrength; e.maps[1] = d.normalScale; e.maps[2] = float(d.packedMaps | (d.alphaGrey ? 8 : 0));
         scatters = scatters || (!through && d.pbr && d.subsurface > 0.0f && (d.subsurfaceRadius[0] > 0.0f || d.subsurfaceRadius[1] > 0.0f || d.subsurfaceRadius[2] > 0.0f));
     }
+    if (!WriteVolumes(t, f, err)) return false;
     if (scatters && !EnsureScatter(t, err)) return false;
     if (glass && !EnsureGlass(t, err)) return false;
     SetGlassInputs(t, scatters ? t.scatteredSet : t.postSet, glass);
@@ -2457,6 +2514,29 @@ bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCoun
     return true;
 }
 
+bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err) {
+    if (nx < 1 || ny < 1 || nz < 1 || !density) { err = "a volume grid needs values"; return false; }
+    if (!InitVulkan(err)) return false;
+    ++S.content;
+    State::VolumeGrid& g = S.volumeGrids[id];
+    g.nx = nx; g.ny = ny; g.nz = nz;
+    g.data.assign(density, density + size_t(nx) * size_t(ny) * size_t(nz));
+    return PackVolumeGrids(err);
+}
+
+void InteropRemoveVolumeGrid(uint32_t id) {
+    if (!S.volumeGrids.erase(id) || !S.device) return;
+    ++S.content;
+    std::string err;
+    PackVolumeGrids(err);
+}
+
+void InteropSetVolumes(const std::vector<VolumeItem>& volumes) {
+    if (volumes.size() == S.volumes.size() && (volumes.empty() || !std::memcmp(volumes.data(), S.volumes.data(), volumes.size() * sizeof(VolumeItem)))) return;
+    ++S.content;
+    S.volumes = volumes;
+}
+
 void InteropRemoveMesh(uint32_t id) {
     const auto found = S.meshes.find(id);
     if (found == S.meshes.end()) return;
@@ -2648,6 +2728,7 @@ void InteropShutdown() {
         S.targets.clear();
         InteropClearMeshes();
         DestroyBuffer(S.white);
+        DestroyBuffer(S.volumeData);
         DestroyGpuSplit();
         ForgetMaterials();
         for (auto& t : S.textures) DestroyTexture(t.second);

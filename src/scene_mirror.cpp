@@ -58,8 +58,10 @@
 #include <cwctype>
 #include <algorithm>
 #include "displace.h"
+#include "volume_graph.h"
 #include <deque>
 #include <future>
+#include <array>
 #include <map>
 #include <memory>
 #include <thread>
@@ -103,6 +105,7 @@ struct Entry {
     std::shared_ptr<Subdivision> split;   // (split on the graphics card: only where each material's triangles are)
     std::string splitKey;       // what the processor's split was made for
     uint32_t splitCamera = 0;   // ... and with which of the cameras
+    float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};   // the points' bounds (a volume's box)
     bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
 };
 
@@ -148,7 +151,17 @@ std::string g_traceLast;
 std::map<uint32_t, unsigned long long> g_traceHashes;
 
 // ---- materials: what XSI's own textured view would use (its OpenGL translation of the render tree) ----
+// a Cycles Principled Volume on a material's Volume port: the object is a volume, its box the object's bounds
+struct VolumeSpec {
+    float colour[3] = {0.5f, 0.5f, 0.5f}, density = 1.0f, anisotropy = 0.0f, emission[3] = {1, 1, 1}, emissionStrength = 0.0f;
+    std::shared_ptr<volgraph::Graph> graph;   // what is wired to Density (null: the number is the density)
+    bool surfaceToo = false;                  // the material has a surface shader as well: the mesh is drawn
+    std::string key;                          // changes with anything that changes the density grid
+};
+
 struct MaterialInfo {
+    std::shared_ptr<VolumeSpec> volume;       // set when the material has a volume (read once: volumeRead)
+    bool volumeRead = false;
     float color[4] = {0.72f, 0.72f, 0.72f, 1.0f};   // a: 1 lit, 0 constant
     uint32_t texture = 0, normalMap = 0, specularMap = 0;
     float specular[3] = {0, 0, 0};
@@ -1234,7 +1247,234 @@ void SayWarnings(const Material& material) {
     g_warnings.clear();
 }
 
+void ColourOf(const Parameter& colour, float out[3]);
+
+// ---- volumes: the Cycles Principled Volume on a material's Volume port, and the nodes wired to its Density ----
+Shader VolumeShader(const Material& material) {
+    CParameterRefArray& params = material.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter volume(params[i]);
+        if (std::string(volume.GetScriptName().GetAsciiString()) != "volume" || !volume.GetSource().IsValid()) continue;
+        Shader shader(volume.GetSource());
+        return shader.IsValid() ? shader : Shader(SIObject(volume.GetSource()).GetParent());
+    }
+    return Shader();
+}
+
+float NumberOf(const Parameter& p, float fallback) {
+    if (!p.IsValid()) return fallback;
+    const CValue v = p.GetValue();
+    return v.IsEmpty() ? fallback : float(double(v));
+}
+std::string TextOf(const Parameter& p, const char* fallback) {
+    if (!p.IsValid()) return fallback;
+    const CValue v = p.GetValue();
+    return v.IsEmpty() ? fallback : std::string(CString(v).GetAsciiString());
+}
+std::string Lower(std::string s) { for (char& c : s) c = char(std::tolower((unsigned char)c)); return s; }
+
+// A clip's picture as bytes for the density grids, read once (the file's name and the clip's name tell it from others)
+std::map<std::wstring, std::shared_ptr<const std::vector<uint8_t>>> g_volumePictures;
+std::map<std::wstring, std::pair<int, int>> g_volumePictureSizes;
+std::shared_ptr<const std::vector<uint8_t>> VolumePixels(ImageClip2& clip, int& w, int& h, std::string& note) {
+    const std::wstring path = clip.GetFileName().GetWideString();
+    const std::wstring key = std::wstring(clip.GetFullName().GetWideString()) + L"|" + path;
+    const auto known = g_volumePictures.find(key);
+    if (known != g_volumePictures.end()) { w = g_volumePictureSizes[key].first; h = g_volumePictureSizes[key].second; return known->second; }
+    std::vector<uint8_t> rgba;
+    std::shared_ptr<const std::vector<uint8_t>> picture;
+    if ((ShowsItsFile(clip) && ImageFileRead(path, rgba, w, h)) || ReadImage(clip, rgba, w, h, note)) picture = std::make_shared<const std::vector<uint8_t>>(std::move(rgba));
+    g_volumePictures[key] = picture;
+    g_volumePictureSizes[key] = {w, h};
+    return picture;
+}
+
+struct VolumeReader {
+    volgraph::Graph& graph;
+    std::map<ULONG, int> done;          // shaders already made into nodes, by object id
+    std::string key;
+    int depth = 0;
+
+    volgraph::Input Read(const Parameter& p, float fallback) {
+        volgraph::Input in;
+        in.value = {NumberOf(p, fallback), NumberOf(p, fallback), NumberOf(p, fallback)};
+        key += std::to_string(in.value.x) + ",";
+        const CRef source = p.IsValid() ? CRef(p.GetSource()) : CRef();
+        if (!source.IsValid() || depth > 24) return in;
+        Shader shader(source);
+        std::string output;
+        if (!shader.IsValid()) { output = Lower(SIObject(source).GetName().GetAsciiString()); shader = Shader(SIObject(source).GetParent()); }
+        if (!shader.IsValid()) return in;
+        const int node = NodeOf(shader);
+        if (node < 0) return in;
+        in.node = node;
+        const size_t dot = output.rfind('.');
+        in.output = dot == std::string::npos ? output : output.substr(dot + 1);
+        if (in.output.size() > 3 && in.output.compare(0, 3, "out") == 0) in.output = in.output.substr(3);   // outFac, outColor, outObject, outX ...
+        key += "<" + in.output + ">";
+        return in;
+    }
+    // the sixteen settings of a node that are not inputs, and its inputs, by the order in volume_graph.cpp
+    int NodeOf(const Shader& shader) {
+        const ULONG id = shader.GetObjectID();
+        const auto known = done.find(id);
+        if (known != done.end()) return known->second;
+        volgraph::Node n;
+        const std::string program = shader.GetProgID().GetAsciiString();
+        auto has = [&](const char* part) { return program.find(part) != std::string::npos; };
+        auto in = [&](int k, const wchar_t* name, float fallback) { n.in[k] = Read(shader.GetParameter(name), fallback); };
+        const int at = int(graph.nodes.size());
+        graph.nodes.push_back(n);   // (its place is taken before its inputs are read, so that loops end)
+        done[id] = at;
+        ++depth;
+        key += "{" + program + ":";
+        if (has("CyclesNoiseTexture")) {
+            n.kind = volgraph::Noise; n.mode = TextOf(shader.GetParameter(L"type"), "fbm");
+            n.p[0] = shader.GetParameter(L"normalize").IsValid() && bool(shader.GetParameter(L"normalize").GetValue()) ? 1.0f : 0.0f;
+            if (TextOf(shader.GetParameter(L"NoiseDimensions"), "3d") != "3d") graph.notes.push_back("Noise Texture: only 3D is worked out (taken as 3D)");
+            in(0, L"Vector", 0.0f); in(1, L"Scale", 5.0f); in(2, L"Detail", 2.0f); in(3, L"Roughness", 0.5f); in(4, L"Lacunarity", 2.0f);
+            in(5, L"Distortion", 0.0f); in(6, L"Offset", 0.0f); in(7, L"Gain", 1.0f);
+            key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesGradientTexture")) {
+            n.kind = volgraph::Gradient; n.mode = TextOf(shader.GetParameter(L"Type"), "Linear");
+            in(0, L"Vector", 0.0f);
+            key += n.mode;
+        } else if (has("CyclesMath") && !has("VectorMath")) {
+            n.kind = volgraph::Math; n.mode = TextOf(shader.GetParameter(L"Type"), "add");
+            n.p[0] = shader.GetParameter(L"UseClamp").IsValid() && bool(shader.GetParameter(L"UseClamp").GetValue()) ? 1.0f : 0.0f;
+            in(0, L"Value1", 0.0f); in(1, L"Value2", 0.0f); in(2, L"Value3", 0.0f);
+            key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesMapRange") && !has("VectorMapRange")) {
+            n.kind = volgraph::MapRange; n.mode = TextOf(shader.GetParameter(L"Type"), "linear");
+            n.p[0] = !shader.GetParameter(L"Clamp").IsValid() || bool(shader.GetParameter(L"Clamp").GetValue()) ? 1.0f : 0.0f;
+            in(0, L"Value", 1.0f); in(1, L"FromMin", 0.0f); in(2, L"FromMax", 1.0f); in(3, L"ToMin", 0.0f); in(4, L"ToMax", 1.0f); in(5, L"Steps", 4.0f);
+            key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesClamp")) {
+            n.kind = volgraph::Clamp; n.mode = TextOf(shader.GetParameter(L"Type"), "min_max");
+            in(0, L"Value", 1.0f); in(1, L"Min", 0.0f); in(2, L"Max", 1.0f);
+            key += n.mode;
+        } else if (has("CyclesMixFloat")) {
+            n.kind = volgraph::MixFloat;
+            n.p[0] = shader.GetParameter(L"UseClamp").IsValid() && bool(shader.GetParameter(L"UseClamp").GetValue()) ? 1.0f : 0.0f;
+            in(0, L"Factor", 0.5f); in(1, L"A", 0.0f); in(2, L"B", 0.0f);
+            key += std::to_string(n.p[0]);
+        } else if (has("CyclesTextureCoordinate")) {
+            n.kind = volgraph::Coordinates;
+        } else if (has("CyclesMapping")) {
+            n.kind = volgraph::Mapping; n.mode = TextOf(shader.GetParameter(L"Type"), "Point");
+            in(0, L"Vector", 0.0f);
+            const wchar_t* t[3] = {L"TranslationX", L"TranslationY", L"TranslationZ"}, *r[3] = {L"RotationX", L"RotationY", L"RotationZ"}, *sc[3] = {L"ScaleX", L"ScaleY", L"ScaleZ"};
+            float* tv[3] = {&n.in[1].value.x, &n.in[1].value.y, &n.in[1].value.z}, *rv[3] = {&n.in[2].value.x, &n.in[2].value.y, &n.in[2].value.z}, *sv[3] = {&n.in[3].value.x, &n.in[3].value.y, &n.in[3].value.z};
+            for (int k = 0; k < 3; ++k) {
+                *tv[k] = NumberOf(shader.GetParameter(t[k]), 0.0f); *rv[k] = NumberOf(shader.GetParameter(r[k]), 0.0f); *sv[k] = NumberOf(shader.GetParameter(sc[k]), 1.0f);
+                key += std::to_string(*tv[k]) + "," + std::to_string(*rv[k]) + "," + std::to_string(*sv[k]) + ";";
+            }
+            key += n.mode;
+        } else if (has("CyclesSeparateXYZ")) {
+            n.kind = volgraph::SeparateXYZ;
+            in(0, L"Vector", 0.0f);
+        } else if (has("CyclesRGBToBW")) {
+            n.kind = volgraph::RgbToBw;
+            in(0, L"Color", 0.0f);
+        } else if (has("CyclesInvert")) {
+            n.kind = volgraph::Invert;
+            in(0, L"Fac", 1.0f); in(1, L"Color", 0.0f);
+        } else if (has("CyclesColorRamp")) {
+            n.kind = volgraph::Ramp;
+            in(0, L"Fac", 0.5f);
+            const Parameter gradient = shader.GetParameter(L"Gradient");
+            const Parameter markers = gradient.IsValid() ? gradient.GetParameter(L"markers") : Parameter();
+            std::vector<std::array<float, 5>> stops;
+            if (markers.IsValid()) {
+                CParameterRefArray& items = markers.GetParameters();
+                for (LONG i = 0; i < items.GetCount(); ++i) {
+                    const Parameter item(items[i]);
+                    const float pos = NumberOf(item.GetParameter(L"pos"), -1.0f);
+                    if (pos < 0.0f) continue;   // unused slots hold -1
+                    const Parameter value = item.GetParameter(L"value");
+                    stops.push_back({pos, NumberOf(value.GetParameter(L"red"), 0.0f), NumberOf(value.GetParameter(L"green"), 0.0f), NumberOf(value.GetParameter(L"blue"), 0.0f), NumberOf(value.GetParameter(L"alpha"), 1.0f)});
+                }
+            }
+            std::sort(stops.begin(), stops.end(), [](const std::array<float, 5>& a, const std::array<float, 5>& b) { return a[0] < b[0]; });
+            for (const auto& stop : stops) { n.ramp.insert(n.ramp.end(), stop.begin(), stop.end()); for (float f : stop) key += std::to_string(f) + ","; }
+            if (stops.empty()) graph.notes.push_back("Color Ramp: no colour stops could be read (taken as the factor itself)");
+            const float interpolation = gradient.IsValid() ? NumberOf(gradient.GetParameter(L"interpolation"), 0.0f) : 0.0f;
+            if (interpolation != 0.0f) n.mode = "constant";
+            key += "ramp" + std::to_string(interpolation);
+        } else if (has("CyclesImageTexture")) {
+            n.kind = volgraph::Image;
+            in(0, L"Vector", 0.0f);
+            auto lowered = [&](const wchar_t* name, const char* fallback) { std::string t = TextOf(shader.GetParameter(name), fallback); for (char& ch : t) ch = char(std::tolower((unsigned char)ch)); return t; };
+            n.mode = lowered(L"Extension", "repeat");
+            n.p[0] = lowered(L"Interpolation", "linear") == "closest" ? 1.0f : 0.0f;
+            const std::string space = lowered(L"ColorSpace", "color");
+            n.p[1] = space.find("non") == std::string::npos && space.find("raw") == std::string::npos && space.find("linear") == std::string::npos ? 1.0f : 0.0f;
+            if (lowered(L"Projection", "flat") != "flat") graph.notes.push_back("Image Texture: only flat projection is worked out (taken as flat, over the box's X and Y)");
+            Shader found;
+            CRef clipRef;
+            if (ImageNodeOf(shader.GetRef(), 0, found, clipRef)) {
+                ImageClip2 clip(clipRef);
+                std::string note;
+                int w = 0, h = 0;
+                n.image = VolumePixels(clip, w, h, note);
+                n.imageWidth = w; n.imageHeight = h;
+                key += "img:" + std::string(clip.GetFileName().GetAsciiString()) + n.mode + std::to_string(n.p[0]) + std::to_string(n.p[1]);
+                if (!n.image) graph.notes.push_back("Image Texture: the picture could not be read: " + note);
+            } else graph.notes.push_back("Image Texture: no picture is wired (taken as 0)");
+        } else if (has("CyclesValue")) {
+            n.kind = volgraph::Constant;
+            n.in[0].value = {NumberOf(shader.GetParameter(L"Value"), 0.0f), NumberOf(shader.GetParameter(L"Value"), 0.0f), NumberOf(shader.GetParameter(L"Value"), 0.0f)};
+            key += std::to_string(n.in[0].value.x);
+        } else {
+            graph.notes.push_back(program + " cannot be worked out for a volume: its value is taken as 0");
+            n.kind = volgraph::Constant;
+            --depth; key += "}";
+            graph.nodes[size_t(at)] = n;
+            return at;
+        }
+        --depth;
+        key += "}";
+        graph.nodes[size_t(at)] = n;
+        return at;
+    }
+};
+
+std::shared_ptr<VolumeSpec> ReadVolume(const Material& material) {
+    const Shader volume = VolumeShader(material);
+    if (!IsProgram(volume, "CyclesPrincipledVolume")) return nullptr;
+    auto spec = std::make_shared<VolumeSpec>();
+    spec->surfaceToo = SurfaceShader(material).IsValid();
+    ColourOf(volume.GetParameter(L"Color"), spec->colour);
+    ColourOf(volume.GetParameter(L"EmissionColor"), spec->emission);
+    spec->anisotropy = NumberOf(volume.GetParameter(L"Anisotropy"), 0.0f);
+    spec->emissionStrength = NumberOf(volume.GetParameter(L"EmissionStrength"), 0.0f);
+    spec->density = NumberOf(volume.GetParameter(L"Density"), 1.0f);
+    spec->key = std::to_string(spec->density) + "|";
+    const Parameter density = volume.GetParameter(L"Density");
+    if (density.IsValid() && density.GetSource().IsValid()) {
+        auto graph = std::make_shared<volgraph::Graph>();
+        VolumeReader reader{*graph, {}, {}, 0};
+        graph->root = reader.Read(density, spec->density);
+        graph->Prepare();
+        spec->key += reader.key;
+        for (const std::string& note : graph->notes) Report("volume " + std::string(material.GetName().GetAsciiString()) + ": " + note + "\n", true);
+        if (graph->root.node >= 0) spec->graph = graph;
+    }
+    return spec;
+}
+
+const MaterialInfo& MaterialOfBase(const Material& material);
 const MaterialInfo& MaterialOf(const Material& material) {
+    const MaterialInfo& found = MaterialOfBase(material);
+    if (!found.volumeRead) {
+        MaterialInfo& info = const_cast<MaterialInfo&>(found);   // (cached in g_materials, which is not const)
+        info.volumeRead = true;
+        info.volume = ReadVolume(material);
+    }
+    return found;
+}
+
+const MaterialInfo& MaterialOfBase(const Material& material) {
     const uint32_t id = uint32_t(material.GetObjectID());
     const auto known = g_materials.find(id);
     if (known != g_materials.end()) return known->second;
@@ -1676,6 +1916,11 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
     CDoubleArray positions;
     acc.GetVertexPositions(positions);
     const unsigned long long hash = Hash(positions);
+    if (positions.GetCount() >= 3) {
+        for (int k = 0; k < 3; ++k) e.low[k] = e.high[k] = float(positions[k]);
+        for (LONG i = 3; i + 2 < positions.GetCount(); i += 3)
+            for (int k = 0; k < 3; ++k) { const float v = float(positions[i + k]); e.low[k] = (std::min)(e.low[k], v); e.high[k] = (std::max)(e.high[k], v); }
+    }
     CRefArray uvSets = acc.GetUVs();
     if (onlyIfMoved && !topology && hash == e.positionsHash) {
         if (!watchUvs) return true;
@@ -2126,6 +2371,54 @@ bool MirrorCamera(const float viewMatrix[16], const float projection[16], int he
     return false;
 }
 
+
+// ---- volumes drawn this frame, and the density grids made for them ----
+std::vector<VolumeItem> g_volumeItems;
+std::map<uint32_t, std::string> g_volumeGrids;   // by object: what its grid was made from
+std::set<uint32_t> g_volumesUsed;                // objects with a volume in the frame being built
+
+void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const VolumeSpec& spec) {
+    VolumeItem v{};
+    Columns(matrix, v.model);
+    for (int k = 0; k < 3; ++k) { v.low[k] = e.low[k]; v.high[k] = e.high[k]; v.colour[k] = spec.colour[k]; v.emission[k] = spec.emission[k]; }
+    if (v.high[0] - v.low[0] < 1e-6f || v.high[1] - v.low[1] < 1e-6f || v.high[2] - v.low[2] < 1e-6f) return;   // a flat or empty mesh has no inside
+    v.density = spec.graph ? 1.0f : spec.density;
+    v.anisotropy = spec.anisotropy;
+    v.emissionStrength = spec.emissionStrength;
+    if (spec.graph) {
+        // the grid: 64 cells along the longest side, in proportion on the others; made again when the nodes, their values or the box change
+        float size[3], longest = 0.0f;
+        for (int k = 0; k < 3; ++k) { size[k] = v.high[k] - v.low[k]; longest = (std::max)(longest, size[k]); }
+        int dim[3];
+        for (int k = 0; k < 3; ++k) dim[k] = (std::min)((std::max)(int(std::lround(64.0f * size[k] / longest)), 4), 64);
+        char box[200];
+        snprintf(box, sizeof box, "%.6g %.6g %.6g %.6g %.6g %.6g %d %d %d", v.low[0], v.low[1], v.low[2], v.high[0], v.high[1], v.high[2], dim[0], dim[1], dim[2]);
+        const std::string made = spec.key + "|" + box;
+        auto known = g_volumeGrids.find(id);
+        if (known == g_volumeGrids.end() || known->second != made) {
+            std::vector<float> values;
+            volgraph::Bake(*spec.graph, v.low, size, dim[0], dim[1], dim[2], values);
+            std::string err;
+            if (InteropSetVolumeGrid(id, dim[0], dim[1], dim[2], values.data(), err)) g_volumeGrids[id] = made;
+            else { Report("volume grid failed: " + err + "\n", true); return; }
+        }
+        v.grid = id;
+    }
+    g_volumesUsed.insert(id);
+    g_volumeItems.push_back(v);
+}
+bool MirrorShowsVolumes() { return !g_volumeItems.empty(); }
+
+// the grids of objects that no longer show a volume
+void ForgetOldGrids() {
+    for (auto it = g_volumeGrids.begin(); it != g_volumeGrids.end();) {
+        if (g_volumesUsed.count(it->first)) { ++it; continue; }
+        InteropRemoveVolumeGrid(it->first);
+        it = g_volumeGrids.erase(it);
+    }
+    g_volumesUsed.clear();
+}
+
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
     const auto t0 = std::chrono::steady_clock::now();
     g_released = false;
@@ -2200,18 +2493,24 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         g_leftOut = leftOut(candidates);
     }
     items.clear();
+    g_volumeItems.clear();
     long vertices = 0, triangles = 0;
     size_t meshes = 0;
     auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix) {
         DrawItem d{};
         d.mesh = id;
         Columns(matrix, d.model);
+        bool volumeKept = false;
         for (size_t p = 0; p < e.parts.size(); ++p) {
             const Part& part = e.parts[p];
             if (!part.count) continue;
             const auto found = g_materials.find(part.material);
             static const MaterialInfo plain;
             const MaterialInfo& info = found != g_materials.end() ? found->second : plain;
+            if (info.volume) {   // a volume object: its box is marched through, and the mesh itself is not drawn unless it has a surface too
+                if (!volumeKept) { volumeKept = true; AddVolume(id, e, matrix, *info.volume); }
+                if (!info.volume->surfaceToo) continue;
+            }
             std::memcpy(d.color, info.color, sizeof d.color);
             d.texture = info.texture; d.normalMap = info.normalMap; d.specularMap = info.specularMap; d.shininess = info.shininess;
             std::memcpy(d.specular, info.specular, sizeof d.specular);
@@ -2249,6 +2548,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             if (e.uploaded) add(id, e, at->matrix);
         });
     }
+    InteropSetVolumes(g_volumeItems);
+    ForgetOldGrids();
     if (full && !items.empty() && g_summaries < 5) {
         ++g_summaries;
         char line[200];

@@ -203,6 +203,56 @@ static void DisplaceChecks(unsigned fbo, BindFn bindF) {
     InteropRemoveMesh(41);
 }
 
+// Volumes: a box with a density grid in front of a surface darkens it, an emitting one adds light, and outside the box nothing changes.
+static void VolumeChecks(unsigned fbo, BindFn bindF) {
+    const int w = 320, h = 180;
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    std::string err;
+    const float quad[32] = {-1, -1, 0.8f, 0, 0, 1, 0, 0,  1, -1, 0.8f, 0, 0, 1, 1, 0,  1, 1, 0.8f, 0, 0, 1, 1, 1,  -1, 1, 0.8f, 0, 0, 1, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    Check(InteropSetMesh(96, quad, 4, two, 6, err), "volume backdrop uploads");
+    DrawItem d = Item(96, 200, 200, 200);
+    d.color[3] = 0.0f;
+    auto draw = [&]() {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {d}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "a volume frame renders");
+    };
+    auto at = [&](float x) { return Read(int((x * 0.5f + 0.5f) * w), h / 2); };
+    VolumeItem v{};
+    Identity(v.model);
+    for (int k = 0; k < 3; ++k) { v.low[k] = -0.5f; v.high[k] = 0.5f; v.colour[k] = 1.0f; }
+    v.density = 3.0f; v.grid = 0;
+    InteropSetVolumes({v});
+    draw();
+    const Px inside = at(0.0f), outside = at(0.8f);
+    printf("volume         inside %d %d %d, outside %d %d %d\n", inside.c[0], inside.c[1], inside.c[2], outside.c[0], outside.c[1], outside.c[2]);
+    Check(outside.c[0] > 190 && inside.c[0] < 90 && inside.c[0] < outside.c[0] / 2, "a dense volume darkens what is behind it");
+    // a grid: nothing on the left half of the box, density on the right
+    const float cells[2] = {0.0f, 1.0f};
+    Check(InteropSetVolumeGrid(7, 2, 1, 1, cells, err), "a density grid uploads");
+    v.grid = 7;
+    InteropSetVolumes({v});
+    draw();
+    const Px empty = at(-0.25f), full = at(0.25f);
+    printf("volume grid    empty half %d, dense half %d\n", empty.c[0], full.c[0]);
+    Check(empty.c[0] > 180 && full.c[0] < empty.c[0] - 60, "the grid says where the medium is");
+    // glowing, thin
+    v.grid = 0; v.density = 1.0f; v.emission[0] = 1.0f; v.emissionStrength = 2.0f; v.colour[0] = v.colour[1] = v.colour[2] = 0.0f;
+    InteropSetVolumes({v});
+    draw();
+    const Px glow = at(0.0f);
+    printf("volume glow    %d %d %d\n", glow.c[0], glow.c[1], glow.c[2]);
+    Check(glow.c[0] > glow.c[1] + 40, "an emitting volume adds its colour");
+    InteropSetVolumes({});
+    draw();
+    Check(at(0.0f).c[0] > 190, "without volumes the surface is as it was");
+    InteropRemoveVolumeGrid(7);
+}
+
 // Vertex colours multiply the surface colour; taking them away (or a mesh without any) leaves it as it was.
 static void VertexColourChecks(unsigned fbo, BindFn bindF) {
     const int w = 320, h = 180;
@@ -1841,6 +1891,7 @@ int main(int argc, char** argv) {
     DisplaceChecks(fbo[0], bindF);
     LayerChecks(fbo[0], bindF);
     VertexColourChecks(fbo[0], bindF);
+    VolumeChecks(fbo[0], bindF);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");

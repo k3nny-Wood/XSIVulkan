@@ -2,6 +2,7 @@
 // ground shadow, written into the two images the host takes over.
 #include "scene.glsl"
 #include "shadow.glsl"
+#include "volume.glsl"
 #ifdef RAY_TRACED
 #include "rt.glsl"
 #endif
@@ -268,7 +269,7 @@ float groundDarkness(vec3 p, vec3 up) {
     return total > 0.0 ? blocked / total * 0.75 : 0.0;
 }
 
-void main() {
+void shadePixel() {
     const vec2 uv = gl_FragCoord.xy / scene.info.xy;
     const vec4 lit = textureLod(litMap, uv, 0.0);
 #ifdef REFLECT_ONLY
@@ -320,4 +321,24 @@ void main() {
         else if (dark > 0.0) leaveShown(toScreen(filmic(behind)) * (1.0 - dark), 1.0);
         else leave(behind, 1.0);
     } else leaveShown(vec3(0.0), dark > 0.004 ? dark : 0.0);   // darkens the host's own background
+}
+
+// The pixel, then the volumes in front of it: what they add and how much of the pixel still shows. The colour is not premultiplied:
+// the host blends it by its alpha, the coverage.
+void main() {
+    shadePixel();
+#ifndef REFLECT_ONLY
+    if (volumeBoxes.v[0].x < 0.5) return;
+    const vec2 uv = gl_FragCoord.xy / scene.info.xy;
+    const vec3 near = viewAt(uv, 0.0), ray = normalize(viewAt(uv, 1.0) - near);
+    const float depth = textureLod(depthMap, uv, 0.0).r;
+    const float farthest = depth >= 0.999999 ? 1e30 : dot(viewAt(uv, depth) - near, ray);
+    const vec4 fog = volumesAlong(near, ray, farthest);
+    if (fog.a >= 0.99999 && dot(fog.rgb, fog.rgb) <= 0.0) return;
+    const bool post = scene.shadowing.w > 0.5, plain = post && oColor.a >= 1.5;
+    const float cover = clamp(plain ? oColor.a - 2.0 : oColor.a, 0.0, 1.0);
+    const float seen = 1.0 - fog.a * (1.0 - cover);   // the coverage with the volumes in front
+    const vec3 added = post ? fog.rgb : toScreen(filmic(fog.rgb / max(1.0 - fog.a, 1e-4))) * (1.0 - fog.a);
+    oColor = vec4((added + fog.a * cover * oColor.rgb) / max(seen, 1e-4), seen + (plain ? 2.0 : 0.0));
+#endif
 }

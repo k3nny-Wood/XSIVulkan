@@ -142,6 +142,23 @@ bool InteropDisplaceMesh(uint32_t id, const float* base, uint32_t nodes, const u
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err);
 // Vertex colours (RGBA8, one per vertex, same order as the vertices) that multiply the surface colour; null takes them away.
 bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCount, std::string& err);
+
+// Volumes (fog, clouds): a box with a density grid, ray-marched in the last pass with the scene's lights.
+struct VolumeItem {
+    float model[16];         // the box's place (column major); the box itself is low..high in its own units
+    float low[3], high[3];
+    float colour[3];         // scattering colour
+    float density;           // multiplies the grid
+    float anisotropy;        // Henyey-Greenstein g, -1..1
+    float emission[3];       // light the medium gives out, times emissionStrength
+    float emissionStrength;
+    uint32_t grid;           // id given to InteropSetVolumeGrid (0: an even density of 1)
+};
+// nx * ny * nz densities (x runs fastest), 0 or more; replaces the grid with this id.
+bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err);
+void InteropRemoveVolumeGrid(uint32_t id);
+// The volumes of the next frames (up to 4 are drawn). A change makes the picture be drawn again.
+void InteropSetVolumes(const std::vector<VolumeItem>& volumes);
 void InteropRemoveMesh(uint32_t id);
 void InteropClearMeshes();
 

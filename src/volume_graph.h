@@ -1,0 +1,52 @@
+// The density of a volume: a small graph of Cycles nodes (noise, gradients, maths, masks) worked out at the points of a grid.
+// No Softimage types in here: scene_mirror.cpp reads the render tree into a Graph, this file evaluates it. The noise is
+// Cycles' own (Perlin with Jenkins hashes, fractal sums), so the pattern matches the render.
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace volgraph {
+
+struct Vec { float x = 0, y = 0, z = 0; };
+
+struct Input {
+    int node = -1;          // linked: the node that gives the value (-1: the constant below)
+    std::string output;     // which of its outputs, lower case ("fac", "color", "result", "generated", "x", ...)
+    Vec value;              // the constant
+};
+
+enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image };
+
+struct Node {
+    Kind kind = Constant;
+    std::string mode;       // the node's type setting: math operation, gradient kind, mapping type, noise type, ...
+    int op = 0;             // `mode` as a number, set by Prepare
+    float p[16] = {};       // settings that are not inputs (Noise: normalize; Math: clamp; MapRange: clamp; ...)
+    Input in[10];           // the inputs, in the order each kind documents in volume_graph.cpp
+    std::vector<float> ramp;   // Ramp: positions and rgba of the colour stops, 5 numbers each (mode "constant": no blending between them)
+    // Image: rgba bytes, bottom row first; mode is the extension (repeat, extend, clip, mirror); p[0]: 1 closest, p[1]: 1 colours are sRGB
+    std::shared_ptr<const std::vector<uint8_t>> image;
+    int imageWidth = 0, imageHeight = 0;
+};
+
+struct Graph {
+    std::vector<Node> nodes;
+    Input root;             // the density
+    std::vector<std::string> notes;   // what could not be followed
+    void Prepare();         // call once after the nodes are set
+};
+
+// The value of the density at a point: g is the position in the box (0..1 on each side, "Generated"), o the position in
+// the object's own units ("Object"). The first component of the result.
+float Density(const Graph& graph, const float g[3], const float o[3]);
+
+// The grid for a box: nx * ny * nz values (x runs fastest), sampled at the cell centres. `low` and `size` place the box in
+// the object's own units.
+void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out);
+
+// For the tests: the Cycles noise itself, -1..1 (about) and the fractal noise with the Noise node's settings.
+float PerlinNoise(float x, float y, float z);
+
+}  // namespace volgraph
