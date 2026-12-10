@@ -159,6 +159,8 @@ bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* dens
 void InteropRemoveVolumeGrid(uint32_t id);
 // The volumes of the next frames (up to 4 are drawn). A change makes the picture be drawn again.
 void InteropSetVolumes(const std::vector<VolumeItem>& volumes);
+// Steps of the ray march through a volume (8..128).
+void InteropSetVolumeSteps(int steps);
 void InteropRemoveMesh(uint32_t id);
 void InteropClearMeshes();
 

@@ -205,6 +205,7 @@ struct State {
     std::map<uint32_t, VolumeGrid> volumeGrids;
     Buffer volumeData;           // every grid, one after the other (always something in it: the shader's binding 11)
     std::vector<VolumeItem> volumes;
+    int volumeSteps = 40;
     std::map<uint32_t, Texture> textures;   // 0 is the white pixel
     VkSampler sampler{}, environmentSampler{};
     std::map<std::array<uint32_t, kMaps>, VkDescriptorSet> materials;   // one set per combination of maps in use
@@ -2072,6 +2073,7 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
     const size_t count = (std::min)(S.volumes.size(), kMaxVolumes);
     std::vector<float> header((1 + kMaxVolumes * kVolumeVec4) * 4, 0.0f);
     header[0] = float(count);
+    header[1] = float(S.volumeSteps);
     for (size_t k = 0; k < count; ++k) {
         const VolumeItem& v = S.volumes[k];
         float mv[16], local[16], unit[16] = {};
@@ -2529,6 +2531,13 @@ void InteropRemoveVolumeGrid(uint32_t id) {
     ++S.content;
     std::string err;
     PackVolumeGrids(err);
+}
+
+void InteropSetVolumeSteps(int steps) {
+    steps = (std::min)((std::max)(steps, 8), 128);
+    if (steps == S.volumeSteps) return;
+    ++S.content;
+    S.volumeSteps = steps;
 }
 
 void InteropSetVolumes(const std::vector<VolumeItem>& volumes) {

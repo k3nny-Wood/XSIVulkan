@@ -113,6 +113,8 @@ struct Entry {
 struct DisplaceSettings { bool on = true, cycles = true; size_t budget = 1000000; };
 DisplaceSettings g_displace;
 bool g_vertexColours = true;
+bool g_volumesOn = true;
+int g_volumeSteps = 40, g_volumeResolution = 64;
 // The camera meshes are split for: that of one perspective view, taken anew when it has come to rest somewhere else.
 struct SplitCamera {
     bool valid = false;
@@ -2378,6 +2380,7 @@ std::map<uint32_t, std::string> g_volumeGrids;   // by object: what its grid was
 std::set<uint32_t> g_volumesUsed;                // objects with a volume in the frame being built
 
 void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const VolumeSpec& spec) {
+    if (!g_volumesOn) return;
     VolumeItem v{};
     Columns(matrix, v.model);
     for (int k = 0; k < 3; ++k) { v.low[k] = e.low[k]; v.high[k] = e.high[k]; v.colour[k] = spec.colour[k]; v.emission[k] = spec.emission[k]; }
@@ -2390,7 +2393,7 @@ void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const 
         float size[3], longest = 0.0f;
         for (int k = 0; k < 3; ++k) { size[k] = v.high[k] - v.low[k]; longest = (std::max)(longest, size[k]); }
         int dim[3];
-        for (int k = 0; k < 3; ++k) dim[k] = (std::min)((std::max)(int(std::lround(64.0f * size[k] / longest)), 4), 64);
+        for (int k = 0; k < 3; ++k) dim[k] = (std::min)((std::max)(int(std::lround(float(g_volumeResolution) * size[k] / longest)), 4), g_volumeResolution);
         char box[200];
         snprintf(box, sizeof box, "%.6g %.6g %.6g %.6g %.6g %.6g %d %d %d", v.low[0], v.low[1], v.low[2], v.high[0], v.high[1], v.high[2], dim[0], dim[1], dim[2]);
         const std::string made = spec.key + "|" + box;
@@ -2435,6 +2438,20 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         bool colours = true;
         const Property effects(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
         if (effects.IsValid()) { const CValue v = effects.GetParameterValue(L"VertexColours"); if (!v.IsEmpty()) colours = bool(v); }
+        bool volumesOn = true;
+        int volumeSteps = 40, volumeResolution = 64;
+        if (effects.IsValid()) {
+            const CValue on = effects.GetParameterValue(L"Volumes"), steps = effects.GetParameterValue(L"VolumeSteps"), res = effects.GetParameterValue(L"VolumeResolution");
+            if (!on.IsEmpty()) volumesOn = bool(on);
+            if (!steps.IsEmpty()) volumeSteps = int(LONG(steps));
+            if (!res.IsEmpty()) volumeResolution = int(LONG(res));
+        }
+        volumeResolution = (std::min)((std::max)(volumeResolution, 16), 128);
+        if (volumesOn != g_volumesOn || volumeSteps != g_volumeSteps || volumeResolution != g_volumeResolution) {
+            g_volumesOn = volumesOn; g_volumeSteps = volumeSteps; g_volumeResolution = volumeResolution;
+            g_pending |= kTimeChanged;
+        }
+        InteropSetVolumeSteps(g_volumeSteps);
         if (colours != g_vertexColours) {
             g_vertexColours = colours;
             for (auto& m : g_meshes) { m.second.coloursRead = false; m.second.changed = true; }

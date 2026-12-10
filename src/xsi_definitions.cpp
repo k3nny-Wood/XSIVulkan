@@ -364,6 +364,9 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"RayRefraction", L"Ray traced refraction", true);
     whole(L"RefractionRays", L"Rays per rough pixel", 4, 1, 16);
     flag(L"VertexColours", L"Show vertex colours (Color At Vertices)", true);
+    flag(L"Volumes", L"Show volumes (Cycles Principled Volume)", true);
+    whole(L"VolumeSteps", L"Steps along each ray (more: smoother, slower)", 40, 8, 128);
+    whole(L"VolumeResolution", L"Density grid cells along the longest side", 64, 16, 128);
     flag(L"Displacement", L"True displacement", true);
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
@@ -388,12 +391,13 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     group(L"Vertex colours (multiply the surface colour; not on displaced meshes)", {L"VertexColours"});
+    group(L"Volumes (a mesh whose material has a Principled Volume; display only)", {L"Volumes", L"VolumeSteps", L"VolumeResolution"});
     group(L"True displacement (Cycles Displacement node, or the PBR node set to it)", {L"Displacement", L"DisplacementTriangles"});
     return CStatus::OK;
 }
 
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"ContactShadows"); }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"VolumeResolution"); }
 
 // ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
 PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {

@@ -6,7 +6,6 @@ layout(std430, set = 1, binding = 10) readonly buffer VolumeBoxes { vec4 v[]; } 
 layout(std430, set = 1, binding = 11) readonly buffer VolumeGrids { float g[]; } volumeGrids;
 
 const int kVolumeVec4 = 10;
-const int kVolumeSteps = 40;
 
 float gridValue(int offset, ivec3 dim, ivec3 c) {
     c = clamp(c, ivec3(0), dim - 1);
@@ -69,14 +68,15 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest) {
     const vec3 ambient = volumeAmbient();
     const int lights = min(int(scene.info.z + 0.5), 4);
     const float jitter = noise(gl_FragCoord.xy);
+    const int steps = clamp(int(volumeBoxes.v[0].y + 0.5), 8, 128);
     for (int n = 0; n < found && through > 0.01; ++n) {
         const int k = order[n], b = 1 + k * kVolumeVec4;
         const mat4 toUnit = mat4(volumeBoxes.v[b], volumeBoxes.v[b + 1], volumeBoxes.v[b + 2], volumeBoxes.v[b + 3]);
         const vec4 colourDensity = volumeBoxes.v[b + 4], emission = volumeBoxes.v[b + 5], shape = volumeBoxes.v[b + 6], more = volumeBoxes.v[b + 7];
         const int offset = int(shape.y + 0.5);
         const ivec3 dim = ivec3(int(shape.z + 0.5), int(shape.w + 0.5), int(more.x + 0.5));
-        const float t0 = enter[k], t1 = leave[k], dt = (t1 - t0) / float(kVolumeSteps);
-        for (int s = 0; s < kVolumeSteps && through > 0.01; ++s) {
+        const float t0 = enter[k], t1 = leave[k], dt = (t1 - t0) / float(steps);
+        for (int s = 0; s < steps && through > 0.01; ++s) {
             const float t = t0 + (float(s) + jitter) * dt;
             const vec3 p = origin + ray * t;
             const float sigma = volumeDensity(offset, dim, (toUnit * vec4(p, 1.0)).xyz) * colourDensity.w;
