@@ -49,6 +49,7 @@
 #include "color_mix.h"
 #include "color_lut.h"
 #include "match_cycles.h"
+#include "blackbody.h"
 #include "scene_timing.h"
 #include <chrono>
 #include <cstdint>
@@ -156,6 +157,7 @@ std::map<uint32_t, unsigned long long> g_traceHashes;
 // a Cycles Principled Volume on a material's Volume port: the object is a volume, its box the object's bounds
 struct VolumeSpec {
     float colour[3] = {0.5f, 0.5f, 0.5f}, density = 1.0f, anisotropy = 0.0f, emission[3] = {1, 1, 1}, emissionStrength = 0.0f;
+    float absorption[3] = {0, 0, 0}, blackbody[3] = {0, 0, 0};   // Absorption Color; the light of Temperature (times its intensity and tint)
     std::shared_ptr<volgraph::Graph> graph;   // what is wired to Density (null: the number is the density)
     bool surfaceToo = false;                  // the material has a surface shader as well: the mesh is drawn
     std::string key;                          // changes with anything that changes the density grid
@@ -1460,6 +1462,19 @@ std::shared_ptr<VolumeSpec> ReadVolume(const Material& material) {
     spec->anisotropy = NumberOf(volume.GetParameter(L"Anisotropy"), 0.0f);
     spec->emissionStrength = NumberOf(volume.GetParameter(L"EmissionStrength"), 0.0f);
     spec->density = NumberOf(volume.GetParameter(L"Density"), 1.0f);
+    ColourOf(volume.GetParameter(L"AbsorptionColor"), spec->absorption);
+    {   // Stefan-Boltzmann, as Cycles does it
+        const float blackbody = NumberOf(volume.GetParameter(L"BlackbodyIntensity"), 0.0f);
+        float tint[3] = {1, 1, 1}, hue[3];
+        ColourOf(volume.GetParameter(L"BlackbodyTint"), tint);
+        const float t = (std::max)(NumberOf(volume.GetParameter(L"Temperature"), 1000.0f), 0.0f);
+        const float t4 = t * t * t * t, sigma = 5.670373e-8f * 1e-6f / 3.14159265f;
+        const float intensity = sigma * (1.0f + (t4 - 1.0f) * blackbody);   // mix(1, T^4, blackbody)
+        if (blackbody > 0.0f && intensity > 0.0f) {
+            BlackbodyColour(t, hue);
+            for (int k = 0; k < 3; ++k) spec->blackbody[k] = tint[k] * intensity * hue[k];
+        }
+    }
     spec->key = std::to_string(spec->density) + "|";
     const Parameter density = volume.GetParameter(L"Density");
     if (density.IsValid() && density.GetSource().IsValid()) {
@@ -2425,6 +2440,7 @@ void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const 
     v.density = spec.graph ? 1.0f : spec.density;
     v.anisotropy = spec.anisotropy;
     v.emissionStrength = spec.emissionStrength;
+    for (int k = 0; k < 3; ++k) { v.absorptionColour[k] = spec.absorption[k]; v.blackbody[k] = spec.blackbody[k]; }
     if (spec.graph) {
         // the grid: 64 cells along the longest side, in proportion on the others; made again when the nodes, their values or the box change
         float size[3], longest = 0.0f;

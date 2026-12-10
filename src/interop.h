@@ -151,6 +151,8 @@ struct VolumeItem {
     float density;           // multiplies the grid
     float anisotropy;        // Henyey-Greenstein g, -1..1
     float emission[3];       // light the medium gives out, times emissionStrength
+    float absorptionColour[3];   // Cycles' Absorption Color: the colour light has after passing (0: black, all absorbed; 1: none)
+    float blackbody[3];      // extra emission, linear rgb (Cycles' blackbody from Temperature, already times its intensity and tint)
     float emissionStrength;
     uint32_t grid;           // id given to InteropSetVolumeGrid (0: an even density of 1)
 };

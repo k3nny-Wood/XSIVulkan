@@ -265,6 +265,20 @@ static void VolumeChecks(unsigned fbo, BindFn bindF) {
     const Px tl = at(-0.25f), tr = at(0.25f);
     printf("volume colours scatter left %d, right %d\n", tl.c[0], tr.c[0]);
     Check(tr.c[0] > tl.c[0] + 5, "a colour grid sets what scatters, cell by cell");
+    // absorption colour: a medium that only absorbs, red passing, tints what is behind it red
+    v.grid = 0; v.density = 1.5f; v.colour[0] = v.colour[1] = v.colour[2] = 0.0f; v.absorptionColour[0] = 1.0f;
+    InteropSetVolumes({v});
+    draw();
+    const Px absorbed = at(0.0f);
+    printf("volume absorb  %d %d %d\n", absorbed.c[0], absorbed.c[1], absorbed.c[2]);
+    Check(absorbed.c[0] > absorbed.c[1] + 60 && absorbed.c[0] > 120, "an absorption colour tints what is behind");
+    // blackbody light adds its colour
+    v.absorptionColour[0] = 0.0f; v.density = 1.0f; v.blackbody[0] = 2.0f;
+    InteropSetVolumes({v});
+    draw();
+    const Px bb = at(0.0f);
+    Check(bb.c[0] > bb.c[1] + 40, "blackbody light is added");
+    v.blackbody[0] = 0.0f;
     InteropRemoveVolumeGrid(8); InteropRemoveVolumeGrid(9);
     InteropSetVolumes({});
     draw();

@@ -333,12 +333,13 @@ void main() {
     const vec3 near = viewAt(uv, 0.0), ray = normalize(viewAt(uv, 1.0) - near);
     const float depth = textureLod(depthMap, uv, 0.0).r;
     const float farthest = depth >= 0.999999 ? 1e30 : dot(viewAt(uv, depth) - near, ray);
-    const vec4 fog = volumesAlong(near, ray, farthest);
+    vec3 fogRGB;
+    const vec4 fog = volumesAlong(near, ray, farthest, fogRGB);
     if (fog.a >= 0.99999 && dot(fog.rgb, fog.rgb) <= 0.0) return;
     const bool post = scene.shadowing.w > 0.5, plain = post && oColor.a >= 1.5;
     const float cover = clamp(plain ? oColor.a - 2.0 : oColor.a, 0.0, 1.0);
     const float seen = 1.0 - fog.a * (1.0 - cover);   // the coverage with the volumes in front
     const vec3 added = post ? fog.rgb : toScreen(filmic(fog.rgb / max(1.0 - fog.a, 1e-4))) * (1.0 - fog.a);
-    oColor = vec4((added + fog.a * cover * oColor.rgb) / max(seen, 1e-4), seen + (plain ? 2.0 : 0.0));
+    oColor = vec4((added + fogRGB * cover * oColor.rgb) / max(seen, 1e-4), seen + (plain ? 2.0 : 0.0));
 #endif
 }

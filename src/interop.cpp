@@ -2056,7 +2056,7 @@ void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebu
 }
 
 // ---- volumes: the boxes (binding 10, rebuilt for each frame as the view moves) and their density grids (binding 11) ----
-constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 10;
+constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 11;
 
 bool PackVolumeGrids(std::string& err) {
     Idle();
@@ -2104,6 +2104,8 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
         h[29] = size[0]; h[30] = size[1]; h[31] = size[2];
         h[32] = grid != S.volumeGrids.end() ? float(grid->second.colourOffset) : 0.0f;     // 0: the shader's own colour
         h[33] = grid != S.volumeGrids.end() ? float(grid->second.emissionOffset) : 0.0f;
+        // Cycles: extinction = density * (colour + max(1 - colour, 0) * max(1 - sqrt(absorption colour), 0)); the second is made here
+        for (int i = 0; i < 3; ++i) { h[36 + i] = (std::max)(1.0f - std::sqrt((std::max)(v.absorptionColour[i], 0.0f)), 0.0f); h[40 + i] = v.blackbody[i]; }
     }
     if (!Fill(t.volumeHeader, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, header.data(), header.size() * sizeof(float), err)) return false;
     const VkDescriptorBufferInfo infos[2] = {{t.volumeHeader.buffer, 0, VK_WHOLE_SIZE}, {S.volumeData.buffer, 0, VK_WHOLE_SIZE}};

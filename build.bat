@@ -15,6 +15,8 @@ set "COMMON=src\gl_api.cpp src\interop.cpp src\environment.cpp src\color_lut.cpp
 
 cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /wd4100 /I third_party\vulkan /I src /Fo:build\test\ src\interop_test.cpp %COMMON% /Fe:build\interop_test.exe /link opengl32.lib user32.lib gdi32.lib
 if errorlevel 1 goto fail
+cl /nologo /W4 /EHsc /std:c++17 /O2 /MD /wd4100 /I third_party\vulkan /I src /Fo:build\test\ src\volume_match.cpp %COMMON% /Fe:build\volume_match.exe /link opengl32.lib user32.lib gdi32.lib
+if errorlevel 1 goto fail
 
 if not exist "%XSISDK_ROOT%\include\xsi_application.h" (
   echo Softimage SDK not found at "%XSISDK_ROOT%": the add-on was not built.
