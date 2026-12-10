@@ -1337,6 +1337,15 @@ struct VolumeReader {
             in(0, L"Vector", 0.0f); in(1, L"Scale", 5.0f); in(2, L"Detail", 2.0f); in(3, L"Roughness", 0.5f); in(4, L"Lacunarity", 2.0f);
             in(5, L"Distortion", 0.0f); in(6, L"Offset", 0.0f); in(7, L"Gain", 1.0f);
             key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesVoronoiTexture")) {
+            n.kind = volgraph::Voronoi; n.mode = TextOf(shader.GetParameter(L"Feature"), "f1");
+            const std::string metric = TextOf(shader.GetParameter(L"Distance"), "distance");
+            n.p[0] = shader.GetParameter(L"normalize").IsValid() && bool(shader.GetParameter(L"normalize").GetValue()) ? 1.0f : 0.0f;
+            n.p[1] = metric == "manhattan" ? 1.0f : metric == "chebychev" ? 2.0f : metric == "minkowski" ? 3.0f : 0.0f;
+            if (TextOf(shader.GetParameter(L"VoronoiDimensions"), "3d") != "3d") graph.notes.push_back("Voronoi Texture: only 3D is worked out (taken as 3D)");
+            in(0, L"Vector", 0.0f); in(1, L"Scale", 5.0f); in(2, L"Detail", 0.0f); in(3, L"Roughness", 0.5f); in(4, L"Lacunarity", 2.0f);
+            in(5, L"Smoothness", 1.0f); in(6, L"Exponent", 0.5f); in(7, L"Randomness", 1.0f);
+            key += n.mode + metric + std::to_string(n.p[0]);
         } else if (has("CyclesGradientTexture")) {
             n.kind = volgraph::Gradient; n.mode = TextOf(shader.GetParameter(L"Type"), "Linear");
             in(0, L"Vector", 0.0f);
@@ -1461,6 +1470,34 @@ std::shared_ptr<VolumeSpec> ReadVolume(const Material& material) {
         spec->key += reader.key;
         for (const std::string& note : graph->notes) Report("volume " + std::string(material.GetName().GetAsciiString()) + ": " + note + "\n", true);
         if (graph->root.node >= 0) spec->graph = graph;
+    }
+    // wired colours: the density's graph carries them too (a graph with no wired density has a constant one)
+    const Parameter wired[3] = {volume.GetParameter(L"Color"), volume.GetParameter(L"EmissionColor"), volume.GetParameter(L"EmissionStrength")};
+    bool any = false;
+    for (const Parameter& w : wired) if (w.IsValid() && w.GetSource().IsValid()) any = true;
+    if (any) {
+        if (!spec->graph) spec->graph = std::make_shared<volgraph::Graph>();
+        volgraph::Graph& graph = *spec->graph;
+        VolumeReader reader{graph, {}, {}, 0};
+        if (graph.nodes.empty() || graph.root.node < 0) { graph.root = volgraph::Input(); graph.root.value = {spec->density, spec->density, spec->density}; }
+        auto take = [&](const Parameter& w, float fallback, volgraph::Input& to, bool& used) {
+            if (!w.IsValid() || !w.GetSource().IsValid()) return;
+            to = reader.Read(w, fallback);
+            used = to.node >= 0;
+        };
+        bool strength = false;
+        take(wired[0], 0.5f, graph.colour, graph.useColour);
+        take(wired[1], 1.0f, graph.emission, graph.useEmission);
+        take(wired[2], spec->emissionStrength, graph.strength, strength);
+        graph.strength.value = {spec->emissionStrength, spec->emissionStrength, spec->emissionStrength};
+        if (strength || graph.useEmission) {   // the emission grid holds colour times strength
+            graph.useEmission = true;
+            if (graph.emission.node < 0) graph.emission.value = {spec->emission[0], spec->emission[1], spec->emission[2]};
+        }
+        if (graph.colour.node < 0) graph.colour.value = {spec->colour[0], spec->colour[1], spec->colour[2]};
+        graph.Prepare();
+        spec->key += "|c" + reader.key;
+        for (const std::string& note : graph.notes) Report("volume " + std::string(material.GetName().GetAsciiString()) + ": " + note + "\n", true);
     }
     return spec;
 }
@@ -2399,10 +2436,10 @@ void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const 
         const std::string made = spec.key + "|" + box;
         auto known = g_volumeGrids.find(id);
         if (known == g_volumeGrids.end() || known->second != made) {
-            std::vector<float> values;
-            volgraph::Bake(*spec.graph, v.low, size, dim[0], dim[1], dim[2], values);
+            std::vector<float> values, colours, emissions;
+            volgraph::Bake(*spec.graph, v.low, size, dim[0], dim[1], dim[2], values, spec.graph->useColour ? &colours : nullptr, spec.graph->useEmission ? &emissions : nullptr);
             std::string err;
-            if (InteropSetVolumeGrid(id, dim[0], dim[1], dim[2], values.data(), err)) g_volumeGrids[id] = made;
+            if (InteropSetVolumeGrid(id, dim[0], dim[1], dim[2], values.data(), err, colours.empty() ? nullptr : colours.data(), emissions.empty() ? nullptr : emissions.data())) g_volumeGrids[id] = made;
             else { Report("volume grid failed: " + err + "\n", true); return; }
         }
         v.grid = id;

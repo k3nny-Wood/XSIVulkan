@@ -247,6 +247,25 @@ static void VolumeChecks(unsigned fbo, BindFn bindF) {
     const Px glow = at(0.0f);
     printf("volume glow    %d %d %d\n", glow.c[0], glow.c[1], glow.c[2]);
     Check(glow.c[0] > glow.c[1] + 40, "an emitting volume adds its colour");
+    // wired colours: an emission grid red on the left, green on the right replaces the volume's emission
+    const float even[2] = {1.0f, 1.0f}, glowCells[6] = {2, 0, 0,  0, 2, 0};
+    Check(InteropSetVolumeGrid(8, 2, 1, 1, even, err, nullptr, glowCells), "a density grid with an emission grid uploads");
+    v.grid = 8; v.density = 1.0f; v.emission[0] = v.emission[1] = v.emission[2] = 0.0f; v.emissionStrength = 0.0f;
+    InteropSetVolumes({v});
+    draw();
+    const Px gl = at(-0.25f), gr = at(0.25f);
+    printf("volume colours emission left %d %d, right %d %d\n", gl.c[0], gl.c[1], gr.c[0], gr.c[1]);
+    Check(gl.c[0] > gl.c[1] + 40 && gr.c[1] > gr.c[0] + 40, "an emission grid colours the glow cell by cell");
+    // a scattering colour grid: black on the left (nothing scatters), white on the right, lit by the ambient light
+    const float tint[6] = {0, 0, 0,  1, 1, 1};
+    Check(InteropSetVolumeGrid(9, 2, 1, 1, even, err, tint, nullptr), "a density grid with a colour grid uploads");
+    v.grid = 9; v.density = 0.3f; v.colour[0] = v.colour[1] = v.colour[2] = 1.0f;
+    InteropSetVolumes({v});
+    draw();
+    const Px tl = at(-0.25f), tr = at(0.25f);
+    printf("volume colours scatter left %d, right %d\n", tl.c[0], tr.c[0]);
+    Check(tr.c[0] > tl.c[0] + 5, "a colour grid sets what scatters, cell by cell");
+    InteropRemoveVolumeGrid(8); InteropRemoveVolumeGrid(9);
     InteropSetVolumes({});
     draw();
     Check(at(0.0f).c[0] > 190, "without volumes the surface is as it was");

@@ -44,6 +44,33 @@ int main() {
         r.nodes[2].mode = "constant";
         Check(std::fabs(Density(r, p25, o)) < 1e-4f && std::fabs(Density(r, p75, o)) < 1e-4f, "a constant ramp holds the stop before");
     }
+    // Voronoi: F1 distance is 0..1ish, repeatable, varies; its colour output is a cell colour (same inside one cell); wired colours bake
+    {
+        Graph v;
+        v.nodes.resize(2);
+        v.nodes[0].kind = Coordinates;
+        v.nodes[1].kind = Voronoi; v.nodes[1].in[0] = {0, "generated", {}}; v.nodes[1].in[1].value = {4, 4, 4}; v.nodes[1].in[7].value = {1, 1, 1}; v.nodes[1].in[4].value = {2, 2, 2}; v.nodes[1].in[3].value = {0.5f, 0.5f, 0.5f}; v.nodes[1].in[5].value = {1, 1, 1}; v.nodes[1].in[6].value = {0.5f, 0.5f, 0.5f};
+        v.root = {1, "distance", {}};
+        v.colour = {1, "color", {}}; v.useColour = true;
+        v.Prepare();
+        float lo = 1e9f, hi = -1e9f;
+        for (int i = 0; i < 400; ++i) { const float q[3] = {0.013f * i, 0.37f, 0.61f}; const float d = Density(v, q, o); lo = (std::min)(lo, d); hi = (std::max)(hi, d); }
+        const float q1[3] = {0.3f, 0.4f, 0.5f};
+        Check(lo >= 0.0f && hi < 2.0f && hi - lo > 0.2f && Density(v, q1, o) == Density(v, q1, o), "voronoi distance varies and is repeatable");
+        const float low[3] = {0, 0, 0}, size[3] = {1, 1, 1};
+        std::vector<float> dens, col;
+        Bake(v, low, size, 8, 8, 8, dens, &col, nullptr);
+        float cmin = 1e9f, cmax = -1e9f;
+        for (float c : col) { cmin = (std::min)(cmin, c); cmax = (std::max)(cmax, c); }
+        Check(dens.size() == 512 && col.size() == 1536 && cmax - cmin > 0.2f, "a baked voronoi gives a colour grid with cell colours");
+        for (int f = 0; f < 5; ++f) {
+            static const char* modes[5] = {"f1", "f2", "smooth_f1", "distance_to_edge", "n_sphere_radius"};
+            v.nodes[1].mode = modes[f]; v.Prepare();
+            const float d = Density(v, q1, o);
+            char what[80]; snprintf(what, sizeof what, "voronoi feature %s is finite", modes[f]);
+            Check(std::isfinite(d) && d >= 0.0f, what);
+        }
+    }
     // Image mask: two pixels, black then white, flat over X
     {
         Graph m;

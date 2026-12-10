@@ -116,6 +116,205 @@ float NoiseSelect(const std::string& type, Vec p, float detail, float roughness,
 }
 Vec Offset3(float seed) { return {100.0f + Hash2ToFloat(seed, 0.0f) * 100.0f, 100.0f + Hash2ToFloat(seed, 1.0f) * 100.0f, 100.0f + Hash2ToFloat(seed, 2.0f) * 100.0f}; }
 
+
+// ---- Voronoi, 3D (kernel/svm/voronoi.h) ----
+struct I3 { int32_t x, y, z; };
+inline I3 Pcg3(I3 v) {   // hash_pcg3d_i, with wrapping arithmetic
+    uint32_t x = uint32_t(v.x) * 1664525u + 1013904223u, y = uint32_t(v.y) * 1664525u + 1013904223u, z = uint32_t(v.z) * 1664525u + 1013904223u;
+    x += y * z; y += z * x; z += x * y;
+    x ^= uint32_t(int32_t(x) >> 16); y ^= uint32_t(int32_t(y) >> 16); z ^= uint32_t(int32_t(z) >> 16);
+    x += y * z; y += z * x; z += x * y;
+    return {int32_t(x & 0x7FFFFFFFu), int32_t(y & 0x7FFFFFFFu), int32_t(z & 0x7FFFFFFFu)};
+}
+inline Vec HashCell(int x, int y, int z) {
+    const I3 h = Pcg3({x, y, z});
+    const float k = 1.0f / 2147483647.0f;
+    return {float(h.x) * k, float(h.y) * k, float(h.z) * k};
+}
+struct VoronoiParams { float scale, detail, roughness, lacunarity, smoothness, exponent, randomness, maxDistance; bool normalize; int feature, metric; };
+struct VoronoiOut { float distance = 0; Vec colour, position; };
+inline Vec Sub(Vec a, Vec b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline float Dot(Vec a, Vec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+float VDistance(Vec a, Vec b, const VoronoiParams& p) {
+    const Vec d = Sub(a, b);
+    const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
+    if (p.metric == 1) return ax + ay + az;
+    if (p.metric == 2) return (std::max)(ax, (std::max)(ay, az));
+    if (p.metric == 3) return std::pow(std::pow(ax, p.exponent) + std::pow(ay, p.exponent) + std::pow(az, p.exponent), 1.0f / p.exponent);
+    return std::sqrt(Dot(d, d));
+}
+float VBound(Vec a, Vec b, const VoronoiParams& p) {
+    const Vec d = Sub(a, b);
+    const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
+    if (p.metric == 1) return ax + ay + az;
+    if (p.metric == 2) return (std::max)(ax, (std::max)(ay, az));
+    if (p.metric == 3) return std::pow(ax, p.exponent) + std::pow(ay, p.exponent) + std::pow(az, p.exponent);
+    return Dot(d, d);
+}
+Vec CellPoint(int i, int j, int k, int cx, int cy, int cz, float randomness) {
+    const Vec h = HashCell(cx + i, cy + j, cz + k);
+    return {float(i) + h.x * randomness, float(j) + h.y * randomness, float(k) + h.z * randomness};
+}
+VoronoiOut VoronoiF1(const VoronoiParams& p, Vec coord) {
+    const Vec cell = {std::floor(coord.x), std::floor(coord.y), std::floor(coord.z)};
+    const Vec local = Sub(coord, cell);
+    const int cx = int(cell.x), cy = int(cell.y), cz = int(cell.z);
+    float minDistance = 3.4e38f;
+    int ti = 0, tj = 0, tk = 0;
+    Vec target;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const Vec point = CellPoint(i, j, k, cx, cy, cz, p.randomness);
+        const float d = VBound(point, local, p);
+        if (d < minDistance) { ti = i; tj = j; tk = k; minDistance = d; target = point; }
+    }
+    VoronoiOut o;
+    o.distance = VDistance(target, local, p);
+    o.colour = HashCell(cx + ti, cy + tj, cz + tk);
+    o.position = {target.x + cell.x, target.y + cell.y, target.z + cell.z};
+    return o;
+}
+float SmoothStep01(float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
+VoronoiOut VoronoiSmoothF1(const VoronoiParams& p, Vec coord) {
+    const Vec cell = {std::floor(coord.x), std::floor(coord.y), std::floor(coord.z)};
+    const Vec local = Sub(coord, cell);
+    const int cx = int(cell.x), cy = int(cell.y), cz = int(cell.z);
+    float smoothDistance = 0.0f, h = -1.0f;
+    Vec smoothColour, smoothPosition;
+    for (int k = -2; k <= 2; ++k) for (int j = -2; j <= 2; ++j) for (int i = -2; i <= 2; ++i) {
+        const Vec point = CellPoint(i, j, k, cx, cy, cz, p.randomness);
+        const float d = VDistance(point, local, p);
+        h = h == -1.0f ? 1.0f : SmoothStep01(0.5f + 0.5f * (smoothDistance - d) / p.smoothness);
+        float correction = p.smoothness * h * (1.0f - h);
+        smoothDistance = Mixf(smoothDistance, d, h) - correction;
+        correction /= 1.0f + 3.0f * p.smoothness;
+        const Vec colour = HashCell(cx + i, cy + j, cz + k);
+        smoothColour = {Mixf(smoothColour.x, colour.x, h) - correction, Mixf(smoothColour.y, colour.y, h) - correction, Mixf(smoothColour.z, colour.z, h) - correction};
+        smoothPosition = {Mixf(smoothPosition.x, point.x, h) - correction, Mixf(smoothPosition.y, point.y, h) - correction, Mixf(smoothPosition.z, point.z, h) - correction};
+    }
+    VoronoiOut o;
+    o.distance = smoothDistance; o.colour = smoothColour;
+    o.position = {cell.x + smoothPosition.x, cell.y + smoothPosition.y, cell.z + smoothPosition.z};
+    return o;
+}
+VoronoiOut VoronoiF2(const VoronoiParams& p, Vec coord) {
+    const Vec cell = {std::floor(coord.x), std::floor(coord.y), std::floor(coord.z)};
+    const Vec local = Sub(coord, cell);
+    const int cx = int(cell.x), cy = int(cell.y), cz = int(cell.z);
+    float d1 = 3.4e38f, d2 = 3.4e38f;
+    int o2i = 0, o2j = 0, o2k = 0, o1i = 0, o1j = 0, o1k = 0;
+    Vec p1, p2;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const Vec point = CellPoint(i, j, k, cx, cy, cz, p.randomness);
+        const float d = VDistance(point, local, p);
+        if (d < d1) { d2 = d1; d1 = d; o2i = o1i; o2j = o1j; o2k = o1k; o1i = i; o1j = j; o1k = k; p2 = p1; p1 = point; }
+        else if (d < d2) { d2 = d; o2i = i; o2j = j; o2k = k; p2 = point; }
+    }
+    VoronoiOut o;
+    o.distance = d2; o.colour = HashCell(cx + o2i, cy + o2j, cz + o2k);
+    o.position = {p2.x + cell.x, p2.y + cell.y, p2.z + cell.z};
+    return o;
+}
+Vec NormalizedVec(Vec v) { const float l = std::sqrt(Dot(v, v)); return l > 0.0f ? Vec{v.x / l, v.y / l, v.z / l} : v; }
+float VoronoiEdge(const VoronoiParams& p, Vec coord) {
+    const Vec cell = {std::floor(coord.x), std::floor(coord.y), std::floor(coord.z)};
+    const Vec local = Sub(coord, cell);
+    const int cx = int(cell.x), cy = int(cell.y), cz = int(cell.z);
+    Vec toClosest;
+    float minDistance = 3.4e38f;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const Vec v = Sub(CellPoint(i, j, k, cx, cy, cz, p.randomness), local);
+        const float d = Dot(v, v);
+        if (d < minDistance) { minDistance = d; toClosest = v; }
+    }
+    minDistance = 3.4e38f;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const Vec v = Sub(CellPoint(i, j, k, cx, cy, cz, p.randomness), local);
+        const Vec perpendicular = Sub(v, toClosest);
+        if (Dot(perpendicular, perpendicular) > 0.0001f) {
+            const Vec mid = {(toClosest.x + v.x) * 0.5f, (toClosest.y + v.y) * 0.5f, (toClosest.z + v.z) * 0.5f};
+            minDistance = (std::min)(minDistance, Dot(mid, NormalizedVec(perpendicular)));
+        }
+    }
+    return minDistance;
+}
+float VoronoiRadius(const VoronoiParams& p, Vec coord) {
+    const Vec cell = {std::floor(coord.x), std::floor(coord.y), std::floor(coord.z)};
+    const Vec local = Sub(coord, cell);
+    const int cx = int(cell.x), cy = int(cell.y), cz = int(cell.z);
+    Vec closest;
+    int oi = 0, oj = 0, ok = 0;
+    float minSq = 3.4e38f;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const Vec point = CellPoint(i, j, k, cx, cy, cz, p.randomness);
+        const Vec d = Sub(point, local);
+        if (Dot(d, d) < minSq) { minSq = Dot(d, d); closest = point; oi = i; oj = j; ok = k; }
+    }
+    minSq = 3.4e38f;
+    Vec second;
+    for (int k = -1; k <= 1; ++k) for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        if (!i && !j && !k) continue;
+        const Vec point = CellPoint(oi + i, oj + j, ok + k, cx, cy, cz, p.randomness);
+        const Vec d = Sub(closest, point);
+        if (Dot(d, d) < minSq) { minSq = Dot(d, d); second = point; }
+    }
+    const Vec d = Sub(second, closest);
+    return std::sqrt(Dot(d, d)) * 0.5f;
+}
+float VoronoiEdgeFractal(const VoronoiParams& p, Vec coord) {
+    float amplitude = 1.0f, maxAmplitude = p.maxDistance, scale = 1.0f, distance = 8.0f;
+    const bool zero = p.detail == 0.0f || p.roughness == 0.0f;
+    for (int i = 0; i <= int(std::ceil(p.detail)); ++i) {
+        const float octave = VoronoiEdge(p, Scaled(coord, scale));
+        if (zero) { distance = octave; break; }
+        if (float(i) <= p.detail) {
+            maxAmplitude = Mixf(maxAmplitude, p.maxDistance / scale, amplitude);
+            distance = Mixf(distance, (std::min)(distance, octave / scale), amplitude);
+            scale *= p.lacunarity; amplitude *= p.roughness;
+        } else {
+            const float remainder = p.detail - std::floor(p.detail);
+            if (remainder != 0.0f) {
+                const float lerpAmplitude = Mixf(maxAmplitude, p.maxDistance / scale, amplitude);
+                maxAmplitude = Mixf(maxAmplitude, lerpAmplitude, remainder);
+                const float lerpDistance = Mixf(distance, (std::min)(distance, octave / scale), amplitude);
+                distance = Mixf(distance, (std::min)(distance, lerpDistance), remainder);
+            }
+        }
+    }
+    if (p.normalize) distance /= maxAmplitude;
+    return distance;
+}
+VoronoiOut VoronoiFractal(const VoronoiParams& p, Vec coord) {
+    float amplitude = 1.0f, maxAmplitude = 0.0f, scale = 1.0f;
+    VoronoiOut out;
+    const bool zero = p.detail == 0.0f || p.roughness == 0.0f;
+    for (int i = 0; i <= int(std::ceil(p.detail)); ++i) {
+        const Vec at = Scaled(coord, scale);
+        const VoronoiOut octave = p.feature == 1 ? VoronoiF2(p, at) : (p.feature == 2 && p.smoothness != 0.0f) ? VoronoiSmoothF1(p, at) : VoronoiF1(p, at);
+        if (zero) { maxAmplitude = 1.0f; out = octave; break; }
+        if (float(i) <= p.detail) {
+            maxAmplitude += amplitude;
+            out.distance += octave.distance * amplitude;
+            out.colour = Plus(out.colour, Scaled(octave.colour, amplitude));
+            const Vec scaledPosition = Scaled(octave.position, 1.0f / scale);
+            out.position = {Mixf(out.position.x, scaledPosition.x, amplitude), Mixf(out.position.y, scaledPosition.y, amplitude), Mixf(out.position.z, scaledPosition.z, amplitude)};
+            scale *= p.lacunarity; amplitude *= p.roughness;
+        } else {
+            const float remainder = p.detail - std::floor(p.detail);
+            if (remainder != 0.0f) {
+                maxAmplitude = Mixf(maxAmplitude, maxAmplitude + amplitude, remainder);
+                out.distance = Mixf(out.distance, out.distance + octave.distance * amplitude, remainder);
+                out.colour = {Mixf(out.colour.x, out.colour.x + octave.colour.x * amplitude, remainder), Mixf(out.colour.y, out.colour.y + octave.colour.y * amplitude, remainder), Mixf(out.colour.z, out.colour.z + octave.colour.z * amplitude, remainder)};
+                const Vec scaledPosition = Scaled(octave.position, 1.0f / scale);
+                const Vec blended = {Mixf(out.position.x, scaledPosition.x, amplitude), Mixf(out.position.y, scaledPosition.y, amplitude), Mixf(out.position.z, scaledPosition.z, amplitude)};
+                out.position = {Mixf(out.position.x, blended.x, remainder), Mixf(out.position.y, blended.y, remainder), Mixf(out.position.z, blended.z, remainder)};
+            }
+        }
+    }
+    if (p.normalize) { out.distance /= maxAmplitude * p.maxDistance; out.colour = Scaled(out.colour, 1.0f / maxAmplitude); }
+    out.position = p.scale != 0.0f ? Scaled(out.position, 1.0f / p.scale) : Vec{};
+    return out;
+}
+
 // ---- evaluation ----
 struct Ctx { const Graph* graph; Vec g, o; };
 Vec Eval(const Ctx& c, const Input& in, int depth);
@@ -282,6 +481,34 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         const Vec v = Eval(c, n.in[1], d);
         return {Mixf(v.x, 1.0f - v.x, f), Mixf(v.y, 1.0f - v.y, f), Mixf(v.z, 1.0f - v.z, f)};
     }
+    case Voronoi: {
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.o;
+        VoronoiParams params;
+        params.scale = F(c, n.in[1], d);
+        params.detail = std::clamp(F(c, n.in[2], d), 0.0f, 15.0f);
+        params.roughness = std::clamp(F(c, n.in[3], d), 0.0f, 1.0f);
+        params.lacunarity = F(c, n.in[4], d);
+        params.smoothness = std::clamp(F(c, n.in[5], d) / 2.0f, 0.0f, 0.5f);
+        params.exponent = F(c, n.in[6], d);
+        params.randomness = std::clamp(F(c, n.in[7], d), 0.0f, 1.0f);
+        params.normalize = n.p[0] > 0.5f;
+        params.metric = int(n.p[1] + 0.5f);
+        params.feature = n.op;   // 0 f1, 1 f2, 2 smooth f1, 3 distance to edge, 4 n-sphere radius
+        params.maxDistance = 0.0f;
+        p = Scaled(p, params.scale);
+        if (params.feature == 3) {
+            params.maxDistance = 0.5f + 0.5f * params.randomness;
+            const float e = VoronoiEdgeFractal(params, p);
+            return {e, e, e};
+        }
+        if (params.feature == 4) { const float r = VoronoiRadius(params, p); return {r, r, r}; }
+        const float half = 0.5f + 0.5f * params.randomness;
+        params.maxDistance = VDistance({0, 0, 0}, {half, half, half}, params) * (params.feature == 1 ? 2.0f : 1.0f);
+        const VoronoiOut o = VoronoiFractal(params, p);
+        if (in.output == "color") return o.colour;
+        if (in.output == "position") return o.position;
+        return {o.distance, o.distance, o.distance};
+    }
     case Image: {
         const Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.g;
         const int w = n.imageWidth, h = n.imageHeight;
@@ -355,6 +582,8 @@ void Graph::Prepare() {
             n.op = n.mode == "stepped" ? 1 : n.mode == "smooth_step" ? 2 : n.mode == "smoother_step" ? 3 : 0;
         } else if (n.kind == Clamp) {
             n.op = n.mode == "range" ? 1 : 0;
+        } else if (n.kind == Voronoi) {
+            n.op = n.mode == "f2" ? 1 : n.mode == "smooth_f1" ? 2 : n.mode == "distance_to_edge" ? 3 : n.mode == "n_sphere_radius" ? 4 : 0;
         }
     }
 }
@@ -364,8 +593,12 @@ float Density(const Graph& graph, const float g[3], const float o[3]) {
     return F(c, graph.root, 0);
 }
 
-void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out) {
-    out.assign(size_t(nx) * size_t(ny) * size_t(nz), 0.0f);
+void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out,
+          std::vector<float>* colour, std::vector<float>* emission) {
+    const size_t cells = size_t(nx) * size_t(ny) * size_t(nz);
+    out.assign(cells, 0.0f);
+    if (colour) colour->assign(cells * 3, 1.0f);
+    if (emission) emission->assign(cells * 3, 0.0f);
     auto slices = [&](int from, int to) {
         Ctx c{&graph, {}, {}};
         for (int z = from; z < to; ++z)
@@ -373,8 +606,15 @@ void Bake(const Graph& graph, const float low[3], const float size[3], int nx, i
                 for (int x = 0; x < nx; ++x) {
                     c.g = {(float(x) + 0.5f) / float(nx), (float(y) + 0.5f) / float(ny), (float(z) + 0.5f) / float(nz)};
                     c.o = {low[0] + c.g.x * size[0], low[1] + c.g.y * size[1], low[2] + c.g.z * size[2]};
+                    const size_t at = (size_t(z) * size_t(ny) + size_t(y)) * size_t(nx) + size_t(x);
                     const float v = F(c, graph.root, 0);
-                    out[(size_t(z) * size_t(ny) + size_t(y)) * size_t(nx) + size_t(x)] = v > 0.0f ? v : 0.0f;
+                    out[at] = v > 0.0f ? v : 0.0f;
+                    if (colour) { const Vec k = Eval(c, graph.colour, 0); (*colour)[at * 3] = k.x; (*colour)[at * 3 + 1] = k.y; (*colour)[at * 3 + 2] = k.z; }
+                    if (emission) {
+                        const Vec k = Eval(c, graph.emission, 0);
+                        const float s = F(c, graph.strength, 0);
+                        (*emission)[at * 3] = k.x * s; (*emission)[at * 3 + 1] = k.y * s; (*emission)[at * 3 + 2] = k.z * s;
+                    }
                 }
     };
     const int threads = (std::min)((std::max)(int(std::thread::hardware_concurrency()), 1), (std::min)(nz, 16));

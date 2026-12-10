@@ -17,7 +17,7 @@ struct Input {
     Vec value;              // the constant
 };
 
-enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image };
+enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi };
 
 struct Node {
     Kind kind = Constant;
@@ -34,6 +34,8 @@ struct Node {
 struct Graph {
     std::vector<Node> nodes;
     Input root;             // the density
+    Input colour, emission, strength;   // the scattering colour, the emission colour and its strength (when wired: useColour, useEmission)
+    bool useColour = false, useEmission = false;
     std::vector<std::string> notes;   // what could not be followed
     void Prepare();         // call once after the nodes are set
 };
@@ -44,7 +46,9 @@ float Density(const Graph& graph, const float g[3], const float o[3]);
 
 // The grid for a box: nx * ny * nz values (x runs fastest), sampled at the cell centres. `low` and `size` place the box in
 // the object's own units.
-void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out);
+// `colour` and `emission` (3 values a cell, when not null) take the colour inputs' values; the emission already times its strength.
+void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out,
+          std::vector<float>* colour = nullptr, std::vector<float>* emission = nullptr);
 
 // For the tests: the Cycles noise itself, -1..1 (about) and the fractal noise with the Noise node's settings.
 float PerlinNoise(float x, float y, float z);

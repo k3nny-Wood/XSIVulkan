@@ -201,7 +201,7 @@ struct State {
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
     Buffer white;   // opaque white vertex colours, for meshes that have none
-    struct VolumeGrid { int nx = 0, ny = 0, nz = 0; std::vector<float> data; uint32_t offset = 0; };
+    struct VolumeGrid { int nx = 0, ny = 0, nz = 0; std::vector<float> data, colour, emission; uint32_t offset = 0, colourOffset = 0, emissionOffset = 0; };
     std::map<uint32_t, VolumeGrid> volumeGrids;
     Buffer volumeData;           // every grid, one after the other (always something in it: the shader's binding 11)
     std::vector<VolumeItem> volumes;
@@ -2061,9 +2061,19 @@ constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 10;
 bool PackVolumeGrids(std::string& err) {
     Idle();
     size_t total = 16;
-    for (auto& g : S.volumeGrids) { g.second.offset = uint32_t(total); total += g.second.data.size(); }
+    for (auto& g : S.volumeGrids) {
+        State::VolumeGrid& v = g.second;
+        v.offset = uint32_t(total); total += v.data.size();
+        v.colourOffset = v.colour.empty() ? 0 : uint32_t(total); total += v.colour.size();
+        v.emissionOffset = v.emission.empty() ? 0 : uint32_t(total); total += v.emission.size();
+    }
     std::vector<float> all(total, 1.0f);
-    for (auto& g : S.volumeGrids) std::memcpy(all.data() + g.second.offset, g.second.data.data(), g.second.data.size() * sizeof(float));
+    for (auto& g : S.volumeGrids) {
+        const State::VolumeGrid& v = g.second;
+        std::memcpy(all.data() + v.offset, v.data.data(), v.data.size() * sizeof(float));
+        if (!v.colour.empty()) std::memcpy(all.data() + v.colourOffset, v.colour.data(), v.colour.size() * sizeof(float));
+        if (!v.emission.empty()) std::memcpy(all.data() + v.emissionOffset, v.emission.data(), v.emission.size() * sizeof(float));
+    }
     return Fill(S.volumeData, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, all.data(), all.size() * sizeof(float), err);
 }
 
@@ -2092,6 +2102,8 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
         if (grid != S.volumeGrids.end()) { h[25] = float(grid->second.offset); h[26] = float(grid->second.nx); h[27] = float(grid->second.ny); h[28] = float(grid->second.nz); }
         else { h[25] = 0.0f; h[26] = h[27] = h[28] = 0.0f; }   // an even density of 1 (the first values of the grid buffer)
         h[29] = size[0]; h[30] = size[1]; h[31] = size[2];
+        h[32] = grid != S.volumeGrids.end() ? float(grid->second.colourOffset) : 0.0f;     // 0: the shader's own colour
+        h[33] = grid != S.volumeGrids.end() ? float(grid->second.emissionOffset) : 0.0f;
     }
     if (!Fill(t.volumeHeader, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, header.data(), header.size() * sizeof(float), err)) return false;
     const VkDescriptorBufferInfo infos[2] = {{t.volumeHeader.buffer, 0, VK_WHOLE_SIZE}, {S.volumeData.buffer, 0, VK_WHOLE_SIZE}};
@@ -2516,13 +2528,16 @@ bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCoun
     return true;
 }
 
-bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err) {
+bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour, const float* emission) {
     if (nx < 1 || ny < 1 || nz < 1 || !density) { err = "a volume grid needs values"; return false; }
     if (!InitVulkan(err)) return false;
     ++S.content;
     State::VolumeGrid& g = S.volumeGrids[id];
     g.nx = nx; g.ny = ny; g.nz = nz;
-    g.data.assign(density, density + size_t(nx) * size_t(ny) * size_t(nz));
+    const size_t cells = size_t(nx) * size_t(ny) * size_t(nz);
+    g.data.assign(density, density + cells);
+    if (colour) g.colour.assign(colour, colour + cells * 3); else g.colour.clear();
+    if (emission) g.emission.assign(emission, emission + cells * 3); else g.emission.clear();
     return PackVolumeGrids(err);
 }
 

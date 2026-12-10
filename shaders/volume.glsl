@@ -23,6 +23,22 @@ float volumeDensity(int offset, ivec3 dim, vec3 u) {
     const float x11 = mix(gridValue(offset, dim, i + ivec3(0, 1, 1)), gridValue(offset, dim, i + ivec3(1, 1, 1)), f.x);
     return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
 }
+// the same for a grid of three values a cell (colours)
+vec3 gridColour(int offset, ivec3 dim, ivec3 c) {
+    c = clamp(c, ivec3(0), dim - 1);
+    const int at = offset + 3 * ((c.z * dim.y + c.y) * dim.x + c.x);
+    return vec3(volumeGrids.g[at], volumeGrids.g[at + 1], volumeGrids.g[at + 2]);
+}
+vec3 volumeColour(int offset, ivec3 dim, vec3 u) {
+    const vec3 q = u * vec3(dim) - 0.5;
+    const ivec3 i = ivec3(floor(q));
+    const vec3 f = q - vec3(i);
+    const vec3 x00 = mix(gridColour(offset, dim, i), gridColour(offset, dim, i + ivec3(1, 0, 0)), f.x);
+    const vec3 x10 = mix(gridColour(offset, dim, i + ivec3(0, 1, 0)), gridColour(offset, dim, i + ivec3(1, 1, 0)), f.x);
+    const vec3 x01 = mix(gridColour(offset, dim, i + ivec3(0, 0, 1)), gridColour(offset, dim, i + ivec3(1, 0, 1)), f.x);
+    const vec3 x11 = mix(gridColour(offset, dim, i + ivec3(0, 1, 1)), gridColour(offset, dim, i + ivec3(1, 1, 1)), f.x);
+    return mix(mix(x00, x10, f.y), mix(x01, x11, f.y), f.z);
+}
 // Henyey-Greenstein, scaled so that g = 0 gives 1
 float volumePhase(float g, float c) {
     const float k = 1.0 + g * g - 2.0 * g * c;
@@ -75,13 +91,16 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest) {
         const vec4 colourDensity = volumeBoxes.v[b + 4], emission = volumeBoxes.v[b + 5], shape = volumeBoxes.v[b + 6], more = volumeBoxes.v[b + 7];
         const int offset = int(shape.y + 0.5);
         const ivec3 dim = ivec3(int(shape.z + 0.5), int(shape.w + 0.5), int(more.x + 0.5));
+        const vec4 extra = volumeBoxes.v[b + 8];   // x: where the colour grid starts (0: none), y: the emission grid
+        const int colourAt = int(extra.x + 0.5), emissionAt = int(extra.y + 0.5);
         const float t0 = enter[k], t1 = leave[k], dt = (t1 - t0) / float(steps);
         for (int s = 0; s < steps && through > 0.01; ++s) {
             const float t = t0 + (float(s) + jitter) * dt;
             const vec3 p = origin + ray * t;
             const float sigma = volumeDensity(offset, dim, (toUnit * vec4(p, 1.0)).xyz) * colourDensity.w;
             if (sigma <= 1e-5) continue;
-            vec3 source = emission.rgb;
+            const vec3 unit = (toUnit * vec4(p, 1.0)).xyz;
+            vec3 source = emissionAt > 0 && dim.x > 0 ? volumeColour(emissionAt, dim, unit) : emission.rgb;
             vec3 lit = ambient;
             for (int i = 0; i < lights; ++i) {
                 float reach;
@@ -89,7 +108,7 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest) {
                 if (reach <= 0.0) continue;
                 lit += scene.lights[i].color.rgb * (reach * shadowOf(i, p, vec3(0.0)) * volumePhase(shape.x, dot(l, ray)));
             }
-            source += colourDensity.rgb * lit * 0.25;
+            source += (colourAt > 0 && dim.x > 0 ? volumeColour(colourAt, dim, unit) : colourDensity.rgb) * lit * 0.25;
             const float step_ = exp(-sigma * dt);
             light += through * (1.0 - step_) * source;
             through *= step_;

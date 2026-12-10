@@ -155,7 +155,8 @@ struct VolumeItem {
     uint32_t grid;           // id given to InteropSetVolumeGrid (0: an even density of 1)
 };
 // nx * ny * nz densities (x runs fastest), 0 or more; replaces the grid with this id.
-bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err);
+// `colour` and `emission` (3 values a cell, same order) are optional: where they are given they replace the volume's scattering colour and emission.
+bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour = nullptr, const float* emission = nullptr);
 void InteropRemoveVolumeGrid(uint32_t id);
 // The volumes of the next frames (up to 4 are drawn). A change makes the picture be drawn again.
 void InteropSetVolumes(const std::vector<VolumeItem>& volumes);
