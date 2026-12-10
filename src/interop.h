@@ -140,6 +140,8 @@ bool InteropDisplaceMesh(uint32_t id, const float* base, uint32_t nodes, const u
                          const std::vector<DisplaceRange>& ranges, const DisplaceView& view, uint32_t budget, int most, GpuDisplaced& out, std::string& err,
                          uint64_t stamp = 0);   // not 0: the same number as before means the same mesh, whose preparation is reused
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err);
+// Vertex colours (RGBA8, one per vertex, same order as the vertices) that multiply the surface colour; null takes them away.
+bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCount, std::string& err);
 void InteropRemoveMesh(uint32_t id);
 void InteropClearMeshes();
 

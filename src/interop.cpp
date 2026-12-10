@@ -154,7 +154,7 @@ struct Target {
     Buffer fxProgram;               // the FX graph's programs for this frame (binding 9 of lightSet), made with the first FX run
 };
 
-struct Mesh { Buffer vertices, indices; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
+struct Mesh { Buffer vertices, indices, colours; uint32_t colourCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
 
 struct Texture { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; };
 
@@ -199,6 +199,7 @@ struct State {
     VkCommandPool pool{};
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
+    Buffer white;   // opaque white vertex colours, for meshes that have none
     std::map<uint32_t, Texture> textures;   // 0 is the white pixel
     VkSampler sampler{}, environmentSampler{};
     std::map<std::array<uint32_t, kMaps>, VkDescriptorSet> materials;   // one set per combination of maps in use
@@ -275,10 +276,10 @@ bool BuildPipeline(const PipelineSpec& spec, std::string& err) {
         VKCHECK(vkCreateShaderModule(S.device, &sm, nullptr, &mod[i]));
         st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT; st[i].module = mod[i]; st[i].pName = "main";
     }
-    const VkVertexInputBindingDescription binding{0, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputAttributeDescription attributes[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)}, {2, 0, VK_FORMAT_R32G32_SFLOAT, 6 * sizeof(float)}};
+    const VkVertexInputBindingDescription binding[2] = {{0, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX}, {1, 4, VK_VERTEX_INPUT_RATE_VERTEX}};   // 1: the vertex colours (RGBA8)
+    const VkVertexInputAttributeDescription attributes[4] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)}, {2, 0, VK_FORMAT_R32G32_SFLOAT, 6 * sizeof(float)}, {3, 1, VK_FORMAT_R8G8B8A8_UNORM, 0}};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    if (spec.vertices) { vi.vertexBindingDescriptionCount = 1; vi.pVertexBindingDescriptions = &binding; vi.vertexAttributeDescriptionCount = 3; vi.pVertexAttributeDescriptions = attributes; }
+    if (spec.vertices) { vi.vertexBindingDescriptionCount = 2; vi.pVertexBindingDescriptions = binding; vi.vertexAttributeDescriptionCount = 4; vi.pVertexAttributeDescriptions = attributes; }
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = spec.depth != DepthNone; depth.depthWriteEnable = spec.depth == DepthWrite || spec.depth == DepthFarthest; depth.depthCompareOp = spec.depth == DepthFarthest ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS_OR_EQUAL;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -578,6 +579,8 @@ void DestroyTexture(Texture& t) {
 }
 
 void DestroyBuffer(Buffer& b);
+struct Mesh;
+VkBuffer VertexColours(const Mesh& m);
 void DestroyImage(Shared& s);
 struct Structure;
 void DestroyStructure(Structure& a);
@@ -722,6 +725,15 @@ void DestroyBuffer(Buffer& b) {
     if (b.memory) vkFreeMemory(S.device, b.memory, nullptr);   // unmaps it too
     b = Buffer{};
 }
+
+// Vertex colours: a mesh without its own colours reads white from one shared buffer (grown by the calls that change meshes).
+bool EnsureWhite(uint32_t vertices, std::string& err) {
+    if (VkDeviceSize(vertices) * 4 <= S.white.capacity && S.white.buffer) return true;
+    const uint32_t count = (std::max)(vertices, 4096u) * 2;
+    std::vector<uint8_t> ones(size_t(count) * 4, 255);
+    return Fill(S.white, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, ones.data(), ones.size(), err);
+}
+VkBuffer VertexColours(const Mesh& m) { return m.coloured && m.colourCount == m.vertexCount ? m.colours.buffer : S.white.buffer; }
 
 // Waits until the GPU has finished reading mesh buffers, so they can be changed or freed.
 void Idle() {
@@ -1608,7 +1620,9 @@ void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const floa
         }
         vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         const VkDeviceSize zero = 0;
-        vkCmdBindVertexBuffers(c, 0, 1, &m.vertices.buffer, &zero);
+        const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
+        const VkDeviceSize zeros[2] = {0, 0};
+        vkCmdBindVertexBuffers(c, 0, 2, both, zeros);
         vkCmdBindIndexBuffer(c, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(c, count, 1, d.firstIndex, 0, 0);
     }
@@ -2276,7 +2290,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             }
             vkCmdPushConstants(t.cmd, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             const VkDeviceSize zero = 0;
-            vkCmdBindVertexBuffers(t.cmd, 0, 1, &m.vertices.buffer, &zero);
+            const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
+            const VkDeviceSize zeros[2] = {0, 0};
+            vkCmdBindVertexBuffers(t.cmd, 0, 2, both, zeros);
             vkCmdBindIndexBuffer(t.cmd, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexed(t.cmd, count, 1, d.firstIndex, 0, numbers[k]);
         }
@@ -2389,7 +2405,7 @@ bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, co
     if (!indices && vertexCount != m.vertexCount) { err = "the vertex count changed without new triangles"; return false; }
     for (int k = 0; k < 3; ++k) m.low[k] = m.high[k] = vertices[k];
     for (uint32_t i = 1; i < vertexCount; ++i) for (int k = 0; k < 3; ++k) { m.low[k] = (std::min)(m.low[k], vertices[i * 8 + k]); m.high[k] = (std::max)(m.high[k], vertices[i * 8 + k]); }
-    if (!Fill(m.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, VkDeviceSize(vertexCount) * 8 * sizeof(float), err)) { m.indexCount = 0; return false; }
+    if (!Fill(m.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, VkDeviceSize(vertexCount) * 8 * sizeof(float), err) || !EnsureWhite(vertexCount, err)) { m.indexCount = 0; return false; }
     m.vertexCount = vertexCount;
     m.version = ++S.meshVersion;
     if (indices) {
@@ -2423,7 +2439,21 @@ bool InteropDisplaceMesh(uint32_t id, const float* base, uint32_t nodes, const u
     bool ready = stamp != 0 && in.stamp == stamp;
     if (!ready) ready = PrepareGpuInput(in, base, nodes, indices, indexCount, weld, welds, ranges, err);
     in.stamp = ready ? stamp : 0;
-    if (!ready || !DisplaceOnCard(in, m, base, nodes, indices, indexCount, welds, ranges, view, budget, most, out, err)) { ForgetGpuInput(id); m.vertexCount = m.indexCount = 0; return false; }
+    if (!ready || !DisplaceOnCard(in, m, base, nodes, indices, indexCount, welds, ranges, view, budget, most, out, err) || !EnsureWhite(m.vertexCount, err)) { ForgetGpuInput(id); m.vertexCount = m.indexCount = 0; return false; }
+    return true;
+}
+
+// Colours for the mesh's vertices (RGBA8, one per vertex, in the order of the vertex array); null takes them away again.
+bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCount, std::string& err) {
+    const auto found = S.meshes.find(id);
+    if (found == S.meshes.end()) return true;
+    Mesh& m = found->second;
+    if (!rgba || !vertexCount) { if (!m.coloured) return true; ++S.content; m.coloured = false; return true; }
+    if (!InitVulkan(err)) return false;
+    ++S.content;
+    Idle();
+    if (!Fill(m.colours, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, rgba, VkDeviceSize(vertexCount) * 4, err)) { m.coloured = false; return false; }
+    m.colourCount = vertexCount; m.coloured = true;
     return true;
 }
 
@@ -2433,6 +2463,7 @@ void InteropRemoveMesh(uint32_t id) {
     Idle();
     DestroyBuffer(found->second.vertices);
     DestroyBuffer(found->second.indices);
+    DestroyBuffer(found->second.colours);
     for (auto it = S.parts.begin(); it != S.parts.end();) {
         if (std::get<0>(it->first) != id) { ++it; continue; }
         DestroyStructure(it->second);
@@ -2616,6 +2647,7 @@ void InteropShutdown() {
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
         InteropClearMeshes();
+        DestroyBuffer(S.white);
         DestroyGpuSplit();
         ForgetMaterials();
         for (auto& t : S.textures) DestroyTexture(t.second);

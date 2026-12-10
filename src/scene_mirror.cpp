@@ -103,11 +103,13 @@ struct Entry {
     std::shared_ptr<Subdivision> split;   // (split on the graphics card: only where each material's triangles are)
     std::string splitKey;       // what the processor's split was made for
     uint32_t splitCamera = 0;   // ... and with which of the cameras
+    bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
 };
 
 // what true displacement is allowed: the viewport's settings, and Cycles' own displacement method
 struct DisplaceSettings { bool on = true, cycles = true; size_t budget = 1000000; };
 DisplaceSettings g_displace;
+bool g_vertexColours = true;
 // The camera meshes are split for: that of one perspective view, taken anew when it has come to rest somewhere else.
 struct SplitCamera {
     bool valid = false;
@@ -1816,6 +1818,30 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         static const uint32_t none = 0;
         const uint32_t* tri = newTriangles ? (e.baseIndices.empty() ? &none : e.baseIndices.data()) : nullptr;
         if (!InteropSetMesh(id, data.data(), uint32_t(data.size() / 8), tri, uint32_t(e.baseIndices.size()), err)) { e.uploaded = false; return false; }
+        if (topology || !e.coloursRead || newTriangles) {
+            e.coloursRead = true;
+            // Color At Vertices: the first colour property, four numbers (r, g, b, a) for each node
+            std::vector<uint8_t> rgba;
+            if (g_vertexColours) {
+                const CRefArray colours = acc.GetVertexColors();
+                if (colours.GetCount() > 0) {
+                    const ClusterProperty property(colours[0]);
+                    CFloatArray values;
+                    CBitArray set;
+                    property.GetValues(values, set);
+                    const LONG width = property.GetValueSize();
+                    if (width >= 3 && values.GetCount() >= nodes * width) {
+                        rgba.resize(size_t(nodes) * 4);
+                        for (long n = 0; n < nodes; ++n)
+                            for (int k = 0; k < 4; ++k) {
+                                const float v = k < width ? values[LONG(n * width + k)] : 1.0f;
+                                rgba[size_t(n) * 4 + k] = uint8_t((std::min)((std::max)(v, 0.0f), 1.0f) * 255.0f + 0.5f);
+                            }
+                    }
+                }
+            }
+            if (!InteropSetMeshColours(id, rgba.empty() ? nullptr : rgba.data(), uint32_t(nodes), err)) { e.uploaded = false; return false; }
+        }
     }
     static int levels = 0;
     if (topology && e.subdivision && levels < 10) {
@@ -2113,6 +2139,14 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
     {
         const DisplaceSettings now = ReadDisplace();
+        bool colours = true;
+        const Property effects(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
+        if (effects.IsValid()) { const CValue v = effects.GetParameterValue(L"VertexColours"); if (!v.IsEmpty()) colours = bool(v); }
+        if (colours != g_vertexColours) {
+            g_vertexColours = colours;
+            for (auto& m : g_meshes) { m.second.coloursRead = false; m.second.changed = true; }
+            g_pending |= kTimeChanged;
+        }
         if (now.on != g_displace.on || now.cycles != g_displace.cycles || now.budget != g_displace.budget) {
             g_displace = now;
             for (auto& m : g_meshes) m.second.changed = true;

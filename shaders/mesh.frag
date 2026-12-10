@@ -31,6 +31,7 @@ layout(set = 1, binding = 6, std430) readonly buffer Extras { Extra extras[]; };
 layout(location = 2) flat in uint vItem;
 layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec2 vUV;
+layout(location = 3) in vec4 vColour;      // vertex colour, multiplies the base colour (white: none)
 layout(location = 0) out vec4 oColor;      // a: 1 a finished display colour, 2 linear light (PBR, finished by the last pass)
 layout(location = 1) out vec4 oReflect;    // PBR: how strongly the surroundings reflect, roughness
 layout(location = 2) out vec4 oNormal;     // view space, with normal maps
@@ -275,7 +276,7 @@ void main() {
     const float mode = physical ? 0.0 : mod(pc.color.a, 4.0), exponent = physical ? 0.0 : floor(pc.color.a / 4.0);
     const vec3 specular = vec3(pc.n0.w, pc.n1.w, pc.n2.w);
     if (!physical && mode <= 0.5) {   // constant materials
-        oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb, 1.0);
+        oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb, 1.0);
         return;
     }
     const vec3 p = viewPosition();
@@ -310,7 +311,7 @@ void main() {
             n = tilt(n, t, b, m, invert);
         }
         const vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
-        vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb, 0.0, 1.0));
+        vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb * vColour.rgb, 0.0, 1.0));
         if (extra.layers.y > 0.5) albedo = mix(albedo, toLinear(clamp(textureGrad(baseMapB, uvB, dxB, dyB).rgb * pc.color.rgb, 0.0, 1.0)), where);
         const vec4 alphaTexel = textureGrad(alphaMap, uvA, dxA, dyA);
         const bool greyAlpha = (int(extras[vItem].maps.z + 0.5) & 8) != 0;
@@ -387,5 +388,5 @@ void main() {
         }
         light += toScreen(clamp(measured, 0.0, 1.0));
     }
-    oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);
+    oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);
 }

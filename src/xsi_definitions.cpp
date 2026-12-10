@@ -363,6 +363,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"Refraction", L"Refraction", true);
     flag(L"RayRefraction", L"Ray traced refraction", true);
     whole(L"RefractionRays", L"Rays per rough pixel", 4, 1, 16);
+    flag(L"VertexColours", L"Show vertex colours (Color At Vertices)", true);
     flag(L"Displacement", L"True displacement", true);
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
@@ -386,6 +387,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
     group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
+    group(L"Vertex colours (multiply the surface colour; not on displaced meshes)", {L"VertexColours"});
     group(L"True displacement (Cycles Displacement node, or the PBR node set to it)", {L"Displacement", L"DisplacementTriangles"});
     return CStatus::OK;
 }

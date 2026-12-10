@@ -203,6 +203,40 @@ static void DisplaceChecks(unsigned fbo, BindFn bindF) {
     InteropRemoveMesh(41);
 }
 
+// Vertex colours multiply the surface colour; taking them away (or a mesh without any) leaves it as it was.
+static void VertexColourChecks(unsigned fbo, BindFn bindF) {
+    const int w = 320, h = 180;
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    std::string err;
+    const float quad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    Check(InteropSetMesh(95, quad, 4, two, 6, err), "vertex colour quad uploads");
+    DrawItem d = Item(95, 255, 255, 255);
+    d.color[3] = 0.0f;   // constant: the colour as it is
+    auto draw = [&]() {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {d}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "a vertex colour frame renders");
+    };
+    auto at = [&](float x) { return Read(int((x * 0.5f + 0.5f) * w), h / 2); };
+    draw();
+    Check(at(-0.8f).c[0] > 240 && at(-0.8f).c[1] > 240 && at(0.8f).c[2] > 240, "a mesh without colours stays white");
+    const uint8_t rgba[16] = {255, 0, 0, 255,  0, 255, 0, 255,  0, 255, 0, 255,  255, 0, 0, 255};   // red on the left, green on the right
+    Check(InteropSetMeshColours(95, rgba, 4, err), "the colours upload");
+    draw();
+    Check(at(-0.9f).c[0] > 200 && at(-0.9f).c[1] < 60 && at(0.9f).c[1] > 200 && at(0.9f).c[0] < 60, "the vertex colours show");
+    printf("vertex colours left %d %d %d, right %d %d %d\n", at(-0.9f).c[0], at(-0.9f).c[1], at(-0.9f).c[2], at(0.9f).c[0], at(0.9f).c[1], at(0.9f).c[2]);
+    Check(InteropSetMesh(95, quad, 4, nullptr, 0, err), "the points move");
+    draw();
+    Check(at(-0.9f).c[0] > 200 && at(-0.9f).c[1] < 60, "the colours stay when the points move");
+    Check(InteropSetMeshColours(95, nullptr, 0, err), "the colours go");
+    draw();
+    Check(at(-0.9f).c[1] > 240 && at(0.9f).c[0] > 240, "the surface is white again");
+}
+
 // Two layers of pictures blended by a mask, and their tiling.
 static void LayerChecks(unsigned fbo, BindFn bindF) {
     const int w = 640, h = 360;
@@ -1806,6 +1840,7 @@ int main(int argc, char** argv) {
     StressChecks(fbo[0], bindF);
     DisplaceChecks(fbo[0], bindF);
     LayerChecks(fbo[0], bindF);
+    VertexColourChecks(fbo[0], bindF);
     InteropShutdown();
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");
