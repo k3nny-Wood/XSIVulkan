@@ -260,6 +260,14 @@ after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**,
 - Bloom and lens flare come from what is brighter than the threshold: emission, highlights, the HDR background. The
   tone map applies to PBR materials and the HDR background; Phong and constant colours keep theirs.
 
+### Motion blur
+
+Tick **MotionBlur** on the Camera tab of the post effects. Moving objects and a moving scene camera are blurred along their movement
+during the shutter, with sharp objects in front not smearing over those behind. **MotionMatchCycles** takes the shutter and its position
+(`film_motion_shutter`, `film_motion_position`) from the Cycles film; otherwise set **MotionShutter** (frames) and **MotionPosition**
+(0 opens at the frame, 1 centred, 2 closes at the frame: a trail behind, the default). Rigid movement only: skinned or deforming meshes,
+instances, the sky, see-through surfaces and orthographic views are not blurred.
+
 ### FX Tree over the viewport
 
 On the **FX Tree** tab of the post effects page: switch on *Show an FX Tree in the viewport*, give the tree's name (default `FxTree`) and, if

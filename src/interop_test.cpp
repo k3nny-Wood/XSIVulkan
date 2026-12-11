@@ -1436,6 +1436,33 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         Check(at(edge * 9.0f / 16.0f, 0.0f).c[0] < 20, "focus on the middle of the view by itself");
         f.post.focusDistance = 0.8f; f.post.bokeh = 1; f.post.bokehBlades = 6; f.post.bokehHighlights = 0.6f; draw({r2, g2});
         Check(at(edge * 9.0f / 16.0f, 0.0f).c[0] > 30, "bokeh blurs too");
+        // motion blur: a red square that will move to the right streaks sideways over the background, and a still one stays sharp
+        {
+            reset();
+            DrawItem box = Item(85, 255, 0, 0); box.color[3] = 0.0f;
+            draw({box});
+
+            const Px before = at(0.16f, 0.0f), still = at(0.0f, 0.0f);
+            f.motionBlur = 2.0f; f.motionLongest = 400.0f; f.motionSamples = 24;
+            std::memcpy(f.viewLater, f.view, sizeof f.viewLater);
+            draw({box});
+            Check(abs(int(at(0.16f, 0.0f).c[0]) - int(before.c[0])) <= 4 && same(at(0.0f, 0.0f), still.c[0], still.c[1], still.c[2]), "motion blur leaves a still object and a still camera alone");
+            box.moving = true; std::memcpy(box.modelLater, box.model, sizeof box.model); box.modelLater[12] += 0.5f;
+            draw({box});
+            const Px streak = at(0.16f, 0.0f), behind = at(-0.16f, 0.0f), far_ = at(0.8f, 0.0f);
+            Check(streak.c[0] > before.c[0] + 25, "an object that moves leaves a streak on the side it travels");
+            Check(behind.c[0] > before.c[0] + 25, "and on the other side, the blur being centred on the frame");
+            Check(abs(int(far_.c[0]) - int(before.c[0])) <= 4, "but no further than the movement reaches");
+            f.motionPosition = 2.0f; draw({box});   // the shutter closes at the frame: a trail behind, nothing ahead
+            Check(at(-0.16f, 0.0f).c[0] > before.c[0] + 25 && abs(int(at(0.16f, 0.0f).c[0]) - int(before.c[0])) <= 4, "a shutter that closes at the frame blurs only where the object has been");
+            f.motionPosition = 0.0f; draw({box});
+            Check(at(0.16f, 0.0f).c[0] > before.c[0] + 25 && abs(int(at(-0.16f, 0.0f).c[0]) - int(before.c[0])) <= 4, "and one that opens there only ahead of it");
+            f.motionPosition = 1.0f;
+            box.moving = false; f.viewLater[12] -= 0.5f;   // the camera moves instead
+            draw({box});
+            Check(at(0.16f, 0.0f).c[0] > before.c[0] + 25, "a moving camera blurs a still object");
+            f.motionBlur = 0.0f; reset();
+        }
         f = keep; reset();
     }
     InteropClearMeshes();

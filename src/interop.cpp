@@ -153,6 +153,10 @@ struct Target {
     VkDescriptorSet lightSet{};
     Buffer volumeHeader;            // this frame's volumes (binding 10 of lightSet)
     Buffer fxProgram;               // the FX graph's programs for this frame (binding 9 of lightSet), made with the first FX run
+    // motion blur, made the first time a view blurs: the velocity of each pixel (and the depth it was drawn with), the blurred picture
+    Shared velocity, velocityDepth, motionPic, velocityH, velocityMax;
+    VkFramebuffer fbVelocityH{}, fbVelocityMax{}, fbVelocity{}, fbMotionPic{};
+    VkDescriptorSet motionSet{}, motionBackSet{}, dilateSetH{}, dilateSetV{};
 };
 
 struct Mesh { Buffer vertices, indices, colours; uint32_t colourCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
@@ -189,6 +193,8 @@ struct State {
     VkPipeline reflectPipeline{}, smoothPipeline[3] = {};
     VkRenderPass accumulatePass{};
     VkPipeline accumulatePipeline{}, resolvePipeline{};
+    VkRenderPass velocityPass{};
+    VkPipeline velocityPipeline{}, motionPipeline{};   // motion blur
     unsigned long long content = 1;   // moves on when anything handed to the renderer changes
     int refined = 0;
     bool wantsMore = false;
@@ -439,6 +445,7 @@ bool InitVulkan(std::string& err) {
     shaded.insert(shaded.end(), {{VK_FORMAT_R16G16B16A16_SFLOAT, readable}, {VK_FORMAT_R16G16B16A16_SFLOAT, readable}, {VK_FORMAT_R8G8B8A8_UNORM, readable}});
     if (!MakePass(shaded, kept, S.meshScatterPass, err)) return false;
     if (!MakePass({{kFormats[0], VK_IMAGE_LAYOUT_GENERAL}, {kFormats[1], VK_IMAGE_LAYOUT_GENERAL}}, {}, S.pass, err)) return false;
+    if (!MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, readable}}, {kDepthFormat, VK_IMAGE_LAYOUT_UNDEFINED, depthRead, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, S.velocityPass, err)) return false;
 
     VkPushConstantRange range{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     VkDescriptorSetLayoutBinding slots[kMaps];
@@ -517,6 +524,7 @@ bool InitVulkan(std::string& err) {
         {Code(k_fullscreen_vert), Code(k_aoblur_frag), S.postPipelineLayout, S.occlusionPass, false, 1, DepthNone,  false, &S.blurPipeline},
         {Code(k_fullscreen_vert), Code(k_final_frag),  S.postPipelineLayout, S.pass,          false, 2, DepthNone,  false, &S.finalPipeline}};
     for (const PipelineSpec& spec : specs) if (!BuildPipeline(spec, err)) return false;
+    if (!BuildPipeline({Code(k_velocity_vert), Code(k_velocity_frag), S.layout, S.velocityPass, true, 1, DepthWrite, false, &S.velocityPipeline}, err)) return false;
     if (S.rays) {
         const PipelineSpec traced[8] = {
             {Code(k_fullscreen_vert), Code(k_rtgi_frag),     S.rayPipelineLayout,  S.bouncePass, false, 1, DepthNone, false, &S.bouncePipeline},
@@ -561,7 +569,8 @@ bool InitVulkan(std::string& err) {
         const VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         if (!MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, read}, {VK_FORMAT_R16G16B16A16_SFLOAT, read}}, {}, S.accumulatePass, err) ||
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_accumulate_frag), S.fxPipelineLayout, S.accumulatePass, false, 2, DepthNone, false, &S.accumulatePipeline}, err) ||
-            !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_resolve_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.resolvePipeline}, err)) return false;
+            !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_resolve_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.resolvePipeline}, err) ||
+            !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_motion_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.motionPipeline}, err)) return false;
     }
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -625,6 +634,9 @@ void DestroyTarget(Target& t) {
     for (Shared* s : {&t.scatterLight, &t.scatterRadius, &t.scatterColour, &t.scattered, &t.backDepth}) DestroyImage(*s);
     for (Shared* s : {&t.glassDepth, &t.glassLit, &t.glassReflect, &t.glassNormals, &t.glassHostDepth, &t.glassLight, &t.glassRadius, &t.glassTint}) DestroyImage(*s);
     DestroyBuffer(t.extras);
+    for (VkFramebuffer f : {t.fbVelocity, t.fbMotionPic, t.fbVelocityH, t.fbVelocityMax}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
+    for (Shared* s : {&t.velocity, &t.velocityDepth, &t.motionPic, &t.velocityH, &t.velocityMax}) DestroyImage(*s);
+    for (VkDescriptorSet* set : {&t.motionSet, &t.motionBackSet, &t.dilateSetH, &t.dilateSetV}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
     for (VkFramebuffer f : {t.fbHdr, t.fbHalf, t.fbLdr, t.fbPresent, t.fbBright, t.fbGlow}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     for (int i = 0; i < 5; ++i) {
         for (VkFramebuffer f : {t.fbAcross[i], t.fbDown[i]}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
@@ -1284,6 +1296,31 @@ bool EnsurePost(Target& t, std::string& err) {
     for (int i = 0; i < 5; ++i)
         if (!set(t.acrossSet[i], {i ? t.blurDown[i - 1].view : t.bright.view}) || !set(t.downSet[i], {t.blurAcross[i].view})) return false;
     SetInput(t.compositeSet, 4, S.linearClamp, t.glow.view);
+    return true;
+}
+
+// The images and sets of motion blur (the post effects' images must be there).
+bool EnsureMotion(Target& t, std::string& err) {
+    if (t.motionBackSet) return true;
+    const uint32_t w = uint32_t(t.w), h = uint32_t(t.h);
+    if (!MakeImage(t.velocity, w, h, 1, VK_FORMAT_R16G16B16A16_SFLOAT, err) || !MakeImage(t.velocityDepth, w, h, 1, kDepthFormat, err) || !MakeImage(t.motionPic, w, h, 1, VK_FORMAT_R16G16B16A16_SFLOAT, err) ||
+        !MakeFramebuffer(S.velocityPass, {t.velocity.view, t.velocityDepth.view}, w, h, t.fbVelocity, err) || !MakeFramebuffer(S.scatterPass, {t.motionPic.view}, w, h, t.fbMotionPic, err) ||
+        !MakeImage(t.velocityH, w, h, 1, VK_FORMAT_R16G16B16A16_SFLOAT, err) || !MakeImage(t.velocityMax, w, h, 1, VK_FORMAT_R16G16B16A16_SFLOAT, err) ||
+        !MakeFramebuffer(S.scatterPass, {t.velocityH.view}, w, h, t.fbVelocityH, err) || !MakeFramebuffer(S.scatterPass, {t.velocityMax.view}, w, h, t.fbVelocityMax, err)) return false;
+    if (!t.fbResolve && !MakeFramebuffer(S.scatterPass, {t.hdr.view}, w, h, t.fbResolve, err)) return false;   // the blurred picture goes back into hdr through it
+    for (VkDescriptorSet* out : {&t.motionSet, &t.motionBackSet, &t.dilateSetH, &t.dilateSetV}) {
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.fxLayout;
+        VKCHECK(vkAllocateDescriptorSets(S.device, &da, out));
+        for (uint32_t i = 0; i < kFxInputs; ++i) SetInput(*out, i, S.linearClamp, S.textures[0].view);
+    }
+    SetInput(t.motionSet, 0, S.linearClamp, t.hdr.view);
+    SetInput(t.motionSet, 2, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    SetInput(t.motionSet, 4, S.pointSampler, t.velocity.view);
+    SetInput(t.motionSet, 5, S.pointSampler, t.velocityMax.view);
+    SetInput(t.dilateSetH, 4, S.pointSampler, t.velocity.view);
+    SetInput(t.dilateSetV, 4, S.pointSampler, t.velocityH.view);
+    SetInput(t.motionBackSet, 0, S.linearClamp, t.motionPic.view);
     return true;
 }
 
@@ -2009,6 +2046,15 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
     auto pass = [&](VkRenderPass render, VkFramebuffer fb, uint32_t pw, uint32_t ph, VkPipeline pipeline, VkDescriptorSet inputs, const FxValues& values) {
         FxPass(t, render, fb, pw, ph, pipeline, inputs, values);
     };
+    if (f.motionBlur > 0.0f && t.motionSet) {   // motion blur works on the linear picture, which is put back where the rest of the effects expect it
+        auto values = [&](float mode) { return FxValues{{{float(w), float(h), mode, 0.0f}, {f.motionBlur, f.motionLongest, float((std::min)((std::max)(f.motionSamples, 4), 48)), -0.5f * f.motionPosition}}}; };
+        pass(S.scatterPass, t.fbVelocityH, w, h, S.motionPipeline, t.dilateSetH, values(2.0f));   // the widest velocity near each pixel, so what lies beside a moving object blurs too
+        pass(S.scatterPass, t.fbVelocityMax, w, h, S.motionPipeline, t.dilateSetV, values(3.0f));
+        const FxValues blur = values(1.0f);
+        pass(S.scatterPass, t.fbMotionPic, w, h, S.motionPipeline, t.motionSet, blur);
+        const FxValues copy{{{float(w), float(h), 0.0f, 0.0f}}};
+        pass(S.scatterPass, t.fbResolve, w, h, S.motionPipeline, t.motionBackSet, copy);
+    }
     // the FX graph, when there is one, makes the picture the effects below work on
     bool displayReferred = false;
     const VkImageView picture = (p.fxTest || p.fxGraph) ? FxRun(t, p, displayReferred) : t.hdr.view;
@@ -2188,7 +2234,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     lights.contact[0] = contact ? 1.0f : 0.0f;
     if (!contact) lights.sun[3] = 0.0f;
     const bool screen = f.occlusion || contact;   // the pass over the depth
-    const bool post = PostOn(f.post) || refining;   // the average is made of the linear picture
+    const bool motion = f.motionBlur > 0.0f && !items.empty() && f.projection[15] < 0.5f;   // not in orthographic views (nothing to reproject there)
+    const bool post = PostOn(f.post) || refining || motion;   // the average is made of the linear picture
     lights.shadowing[3] = post ? 1.0f : 0.0f;
     // see-through surfaces leave the opaque passes (and cast no shadow); they are drawn after them
     std::vector<DrawItem> opaque, clear_;
@@ -2241,6 +2288,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     SetGlassInputs(t, scatters ? t.scatteredSet : t.postSet, glass);
     if (post) {
         if (!EnsurePost(t, err)) return false;
+        if (motion && !EnsureMotion(t, err)) return false;
         SetInput(t.compositeSet, 2, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         if (glass) SetInput(t.compositeSet, 3, S.pointSampler, t.glassDepth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         else SetInput(t.compositeSet, 3, S.pointSampler, S.textures[0].view);
@@ -2311,6 +2359,31 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         vkCmdEndRenderPass(t.cmd);
     };
     prepass(t.fbDepth, opaque);
+    if (motion) {   // how far each pixel moves between now and a little later; the picture is blurred along it in RecordPost
+        VkClearValue starts[2] = {};
+        starts[1].depthStencil.depth = 1.0f;
+        BeginPass(t.cmd, S.velocityPass, t.fbVelocity, w, h, starts, 2);
+        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.velocityPipeline);
+        for (const DrawItem& d : opaque) {
+            const auto found = S.meshes.find(d.mesh);
+            if (found == S.meshes.end() || !found->second.indexCount) continue;
+            const Mesh& m = found->second;
+            const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
+            if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
+            float pc[32], modelView[16];
+            Multiply(f.view, d.model, modelView);
+            Multiply(f.projection, modelView, pc);
+            Multiply(f.viewLater, d.moving ? d.modelLater : d.model, modelView);
+            Multiply(f.projection, modelView, pc + 16);
+            vkCmdPushConstants(t.cmd, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
+            const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
+            const VkDeviceSize zeros[2] = {0, 0};
+            vkCmdBindVertexBuffers(t.cmd, 0, 2, both, zeros);
+            vkCmdBindIndexBuffer(t.cmd, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(t.cmd, count, 1, d.firstIndex, 0, 0);
+        }
+        vkCmdEndRenderPass(t.cmd);
+    }
     if (scatters) {   // the far side of the scattering surfaces
         std::vector<DrawItem> skins;
         for (const DrawItem& d : opaque) if (d.pbr && d.subsurface > 0.0f) skins.push_back(d);
@@ -2772,8 +2845,8 @@ void InteropShutdown() {
         if (S.meshScatterPipeline) vkDestroyPipeline(S.device, S.meshScatterPipeline, nullptr);
         if (S.backPipeline) vkDestroyPipeline(S.device, S.backPipeline, nullptr);
         for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline, S.fxFilterPipeline, S.fxDofPipeline, S.fxGeometryPipeline, S.fxDisplayPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
-        for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass, S.accumulatePass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
-        for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass, S.accumulatePass, S.velocityPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
+        for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline, S.velocityPipeline, S.motionPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         if (S.fxPipelineLayout) vkDestroyPipelineLayout(S.device, S.fxPipelineLayout, nullptr);
         if (S.fxLayout) vkDestroyDescriptorSetLayout(S.device, S.fxLayout, nullptr);
         if (S.linearClamp) vkDestroySampler(S.device, S.linearClamp, nullptr);

@@ -421,6 +421,13 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
     flag(L"Bokeh", L"Bokeh", false);
     property.AddParameter(L"BokehBlades", CValue::siInt4, saved, L"Blades (below 3: round)", L"", 6l, 0l, 9l, 0l, 9l, p);
     real(L"BokehHighlights", L"Highlights", 0.6, 0.0, 2.0);
+    flag(L"MotionBlur", L"Motion blur", false);
+    flag(L"MotionMatchCycles", L"Shutter of the Cycles film (when the scene has one)", true);
+    property.AddParameter(L"MotionPosition", CValue::siInt4, saved, L"Shutter: 0 opens at the frame, 1 centred, 2 closes at the frame (trail behind)", L"", 2l, 0l, 2l, 0l, 2l, p);
+    real(L"MotionShutter", L"Shutter (frames)", 0.5, 0.0, 4.0);
+    real(L"MotionStrength", L"Strength", 1.0, 0.0, 4.0);
+    property.AddParameter(L"MotionSamples", CValue::siInt4, saved, L"Samples along the streak", L"", 16l, 4l, 48l, 4l, 48l, p);
+    real(L"MotionLongest", L"Longest streak (pixels)", 96.0, 8.0, 512.0);
     flag(L"Vignette", L"Vignette", false);
     real(L"VignetteStrength", L"Strength", 0.5, 0.0, 1.0);
     real(L"VignetteSize", L"Size", 0.45, 0.0, 0.95);
@@ -463,6 +470,7 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_DefineLayout(CRef& in_context) {
     layout.AddTab(L"Camera");
     group(L"Depth of field (perspective views)", {L"DepthOfField", L"DofStrength", L"FocusDistance"});
     group(L"Bokeh (uses the depth of field strength)", {L"Bokeh", L"BokehBlades", L"BokehHighlights"});
+    group(L"Motion blur (animated objects and cameras)", {L"MotionBlur", L"MotionMatchCycles", L"MotionPosition", L"MotionShutter", L"MotionStrength", L"MotionSamples", L"MotionLongest"});
     group(L"Vignette", {L"Vignette", L"VignetteStrength", L"VignetteSize"});
     group(L"Chromatic aberration", {L"ChromaticAberration", L"ChromaStrength"});
     layout.AddTab(L"Color");
@@ -487,7 +495,7 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_DefineLayout(CRef& in_context) {
 }
 
 PLUGIN_EXPORT CStatus XsiVkPostSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkPostSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkPostEffects", L"FxTreeOn"); }
+PLUGIN_EXPORT CStatus XsiVkPostSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkPostEffects", L"MotionPosition"); }
 
 PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Init(CRef&) { return CStatus::OK; }
 

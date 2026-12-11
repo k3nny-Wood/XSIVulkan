@@ -79,6 +79,14 @@ struct ViewFrame {
     // views apart, each keeping its own average.
     int refineSamples;
     unsigned long long viewKey;
+    // motion blur (0: off). A velocity pass finds how far each pixel moves between now and `viewLater`/DrawItem::modelLater (the view and
+    // the objects a little later, as far as half the shutter); the picture is blurred along that, `motionBlur` times 2 (how many halves
+    // make the whole shutter, normally 2, times the strength). motionLongest: the longest streak, in pixels.
+    float motionBlur = 0.0f;
+    float motionLongest = 96.0f;
+    int motionSamples = 16;
+    float motionPosition = 1.0f;   // where the shutter lies about the frame: 0 it opens there (blurs ahead), 1 centred, 2 it closes there (a trail behind)
+    float viewLater[16];
 };
 
 struct DrawItem {
@@ -124,6 +132,8 @@ struct DrawItem {
     // blended in by the red of `mask` (none: one layer). A missing upper map leaves that input to the lower layer.
     float tile[4] = {1, 1, 0, 0}, tileB[4] = {1, 1, 0, 0}, tileMask[4] = {1, 1, 0, 0};
     uint32_t mask = 0, textureB = 0, normalB = 0, roughnessB = 0;
+    bool moving = false;        // modelLater differs from model (an animated object); else the object stands still for the velocity pass
+    float modelLater[16];       // the object's place a little later (see ViewFrame::motionBlur)
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
 };
 

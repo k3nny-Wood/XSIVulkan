@@ -2331,6 +2331,7 @@ void MirrorValueChanged(const std::string& name, bool shaderParameter) {
 namespace {
 
 DisplaceSettings ReadDisplace();
+Property RenderProperty(const wchar_t* name);
 
 // Marks the meshes the changed parameters belong to. A mesh that is only moved or hidden keeps its shape: its points
 // are still looked at, as for every mesh (a moved bone, curve or null may be deforming any of them).
@@ -2475,7 +2476,52 @@ void ForgetOldGrids() {
     g_volumesUsed.clear();
 }
 
+namespace {
+// Motion blur settings (the XsiVkPostEffects property), read once for each sync: objects and the camera are asked for their place a little
+// later (half the shutter), and the renderer blurs along the difference.
+struct MotionRead {
+    bool on = false;
+    double frame = 1.0, later = 0.25;
+    float strength = 1.0f, longest = 96.0f;
+    int samples = 16;
+    float position = 2.0f;
+};
+MotionRead g_motion;
+
+MotionRead ReadMotion() {
+    MotionRead m;
+    const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkPostEffects"));
+    if (!settings.IsValid()) return m;
+    auto number = [&](const wchar_t* name, double fallback) { const CValue v = settings.GetParameterValue(name); return v.IsEmpty() ? fallback : double(v); };
+    const CValue wanted = settings.GetParameterValue(L"MotionBlur");
+    if (wanted.IsEmpty() || !bool(wanted)) return m;
+    double shutter = number(L"MotionShutter", 0.5);
+    m.position = float(number(L"MotionPosition", 2.0));
+    if (number(L"MotionMatchCycles", 1.0) != 0.0) {   // the Cycles film's shutter, when the scene has Cycles options
+        const Property options = RenderProperty(L"Cycles Renderer Options");
+        if (options.IsValid()) { const CValue v = options.GetParameterValue(L"film_motion_shutter"); if (!v.IsEmpty()) shutter = double(v); const CValue pos = options.GetParameterValue(L"film_motion_position"); if (!pos.IsEmpty()) m.position = float(double(pos)); }
+    }
+    if (shutter <= 0.0) return m;
+    const Property pc(Application().GetActiveProject().GetProperties().GetItem(L"Play Control"));
+    if (!pc.IsValid()) return m;
+    const CValue now = pc.GetParameterValue(L"current");
+    m.on = !now.IsEmpty();
+    m.frame = m.on ? double(now) : 1.0;
+    m.later = shutter / 2.0;   // blurred around the frame; the one-sided difference to here, doubled, is the whole shutter
+    m.strength = float(number(L"MotionStrength", 1.0));
+    m.longest = float(number(L"MotionLongest", 96.0));
+    m.samples = int(number(L"MotionSamples", 16));
+    return m;
+}
+
+bool SameMatrix(const float a[16], const float b[16]) {
+    for (int i = 0; i < 16; ++i) if (std::fabs(a[i] - b[i]) > 1e-5f * (1.0f + std::fabs(a[i]))) return false;
+    return true;
+}
+}  // namespace
+
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
+    g_motion = ReadMotion();
     const auto t0 = std::chrono::steady_clock::now();
     g_released = false;
     if (g_reset) {
@@ -2566,10 +2612,14 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_volumeItems.clear();
     long vertices = 0, triangles = 0;
     size_t meshes = 0;
-    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix) {
+    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const X3DObject* mover = nullptr) {
         DrawItem d{};
         d.mesh = id;
         Columns(matrix, d.model);
+        if (g_motion.on && mover) {   // where the object will be a little later
+            Columns(mover->GetKinematics().GetGlobal().GetTransform(CTime(g_motion.frame + g_motion.later)).GetMatrix4(), d.modelLater);
+            d.moving = !SameMatrix(d.model, d.modelLater);
+        }
         bool volumeKept = false;
         for (size_t p = 0; p < e.parts.size(); ++p) {
             const Part& part = e.parts[p];
@@ -2607,7 +2657,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     };
     for (auto& m : g_meshes) {
         const Entry& e = m.second;
-        if (e.visible && e.uploaded && e.object.IsValid() && !g_leftOut.count(m.first)) add(m.first, e, e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4());
+        if (e.visible && e.uploaded && e.object.IsValid() && !g_leftOut.count(m.first)) add(m.first, e, e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), std::addressof(e.object));
     }
     // what the instances show: the same meshes, each at the place its instance gives it
     for (const auto& i : g_instances) {
@@ -3199,6 +3249,28 @@ void MirrorEffects(ViewFrame& frame) {
     frame.refraction = on(L"Refraction", true) ? 1 : 0;
     frame.refractionRays = on(L"RayRefraction", true) ? int(number(L"RefractionRays", 4)) : 0;
     MirrorPostEffects(frame.post);
+    // motion blur: the view a little later is the scene camera's own, when this view looks through one
+    frame.motionBlur = 0.0f;
+    std::memcpy(frame.viewLater, frame.view, sizeof frame.view);
+    if (!g_motion.on) return;
+    frame.motionBlur = (std::max)(g_motion.strength, 0.0f) * 2.0f;
+    frame.motionLongest = g_motion.longest;
+    frame.motionSamples = g_motion.samples;
+    frame.motionPosition = g_motion.position;
+    const CRefArray cameras = Application().GetActiveSceneRoot().FindChildren2(L"", L"camera", CStringArray(), true);
+    for (LONG i = 0; i < cameras.GetCount(); ++i) {
+        const X3DObject cam(cameras[i]);
+        if (!cam.IsValid()) continue;
+        MATH::CMatrix4 now = cam.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), inverse;
+        inverse.Invert(now);
+        float view[16];
+        Columns(inverse, view);
+        if (!SameMatrix(view, frame.view)) continue;
+        MATH::CMatrix4 later = cam.GetKinematics().GetGlobal().GetTransform(CTime(g_motion.frame + g_motion.later)).GetMatrix4(), back;
+        back.Invert(later);
+        Columns(back, frame.viewLater);
+        break;
+    }
 }
 
 CRefArray MirrorOverlayObjects() {
