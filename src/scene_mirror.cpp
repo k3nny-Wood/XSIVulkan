@@ -3,6 +3,13 @@
 #include <xsi_bitarray.h>
 #include <xsi_clusterproperty.h>
 #include <xsi_geometry.h>
+#include <xsi_iceattribute.h>
+#include <xsi_iceattributedataarray.h>
+#include <xsi_shape.h>
+#include <xsi_vector3f.h>
+#include <xsi_rotationf.h>
+#include <xsi_quaternionf.h>
+#include <xsi_color4f.h>
 #include <xsi_color.h>
 #include <xsi_image.h>
 #include <xsi_imageclip.h>
@@ -42,6 +49,7 @@
 #include <xsi_vector3.h>
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
+#include "particle_mesh.h"
 #include "fx_tree.h"
 #include "instance_place.h"
 #include "environment.h"
@@ -107,6 +115,7 @@ struct Entry {
     std::string splitKey;       // what the processor's split was made for
     uint32_t splitCamera = 0;   // ... and with which of the cameras
     float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};   // the points' bounds (a volume's box)
+    std::string cloudNote;      // what the last read of a point cloud found (XsiVkStale tells)
     bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
 };
 
@@ -130,7 +139,9 @@ bool g_cardFailed = false;   // the graphics card could not displace a mesh: the
 std::map<uint32_t, Entry> g_meshes;   // by object id
 // A NURBS surface is drawn as the triangles XSI tessellates it into.
 bool IsSurface(const X3DObject& o) { return o.GetType() == L"surfmsh"; }
-bool IsMeshObject(const X3DObject& o) { return o.GetType() == siPolyMeshType || IsSurface(o); }
+// An ICE point cloud is drawn as a mesh of its particles' shapes (particle_mesh.h).
+bool IsCloud(const X3DObject& o) { return o.GetType() == L"pointcloud"; }
+bool IsMeshObject(const X3DObject& o) { return o.GetType() == siPolyMeshType || IsSurface(o) || IsCloud(o); }
 
 std::wstring g_environmentFile;       // the panorama that is loaded (or failed to load)
 std::set<uint32_t> g_unknown;         // selected objects that already asked for a new list and were not in it
@@ -1957,7 +1968,75 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
 // nor, with `watchUvs`, any UV.
+// The particles of a point cloud: each one's place, size, turn, colour and shape from the ICE attributes, made into one mesh.
+bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
+    const Geometry geom(e.object.GetActivePrimitive().GetGeometry());
+    if (!geom.IsValid()) { e.cloudNote = "no geometry"; return true; }
+    const ICEAttribute positions = geom.GetICEAttributeFromName(L"PointPosition");
+    CICEAttributeDataArrayVector3f where;
+    if (!positions.IsValid() || !positions.IsDefined() || positions.GetDataArray(where) != CStatus::OK) { e.cloudNote = "no PointPosition"; return true; }
+    const ULONG count = where.GetCount();
+    auto attribute = [&](const wchar_t* name) { const ICEAttribute a = geom.GetICEAttributeFromName(name); return a.IsValid() && a.IsDefined() ? a : ICEAttribute(); };
+    const ICEAttribute sizeAttr = attribute(L"Size"), scaleAttr = attribute(L"Scale"), turnAttr = attribute(L"Orientation"), colourAttr = attribute(L"Color"), shapeAttr = attribute(L"Shape");
+    CICEAttributeDataArrayFloat sizes; CICEAttributeDataArrayVector3f scales; CICEAttributeDataArrayRotationf turns; CICEAttributeDataArrayColor4f colours; CICEAttributeDataArrayShape shapes;
+    const bool hasSize = sizeAttr.IsValid() && sizeAttr.GetDataArray(sizes) == CStatus::OK, hasScale = scaleAttr.IsValid() && scaleAttr.GetDataArray(scales) == CStatus::OK,
+               hasTurn = turnAttr.IsValid() && turnAttr.GetDataArray(turns) == CStatus::OK, hasColour = colourAttr.IsValid() && colourAttr.GetDataArray(colours) == CStatus::OK,
+               hasShape = shapeAttr.IsValid() && shapeAttr.GetDataArray(shapes) == CStatus::OK;
+    std::vector<particles::Particle> list(count);
+    unsigned long long hash = 1469598103934665603ull;
+    auto mix = [&](const void* data, size_t bytes) {
+        const unsigned char* b = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < bytes; ++i) { hash ^= b[i]; hash *= 1099511628211ull; }
+    };
+    for (ULONG i = 0; i < count; ++i) {
+        particles::Particle& q = list[i];
+        const MATH::CVector3f& at = where[i];
+        q.position[0] = at.GetX(); q.position[1] = at.GetY(); q.position[2] = at.GetZ();
+        const float size = hasSize ? sizes[i] : 0.1f;
+        q.size[0] = q.size[1] = q.size[2] = size;
+        if (hasScale) { const MATH::CVector3f sc = scales[i]; q.size[0] *= sc.GetX(); q.size[1] *= sc.GetY(); q.size[2] *= sc.GetZ(); }
+        if (hasTurn) { const MATH::CQuaternionf r = MATH::CRotationf(turns[i]).GetQuaternion(); q.rotation[0] = r.GetW(); q.rotation[1] = r.GetX(); q.rotation[2] = r.GetY(); q.rotation[3] = r.GetZ(); }
+        if (hasColour) {
+            MATH::CColor4f c = colours[i];
+            auto byte = [](float v) { return uint8_t((std::min)((std::max)(v, 0.0f), 1.0f) * 255.0f + 0.5f); };
+            q.colour[0] = byte(c.GetR()); q.colour[1] = byte(c.GetG()); q.colour[2] = byte(c.GetB()); q.colour[3] = byte(c.GetA());
+        }
+        q.shape = hasShape ? int(MATH::CShape(shapes[i]).GetType()) : int(particles::kPoint);
+        if (q.shape >= 128) q.shape = particles::kSphere;   // an instance or a reference: its own geometry is not drawn yet
+        mix(&q, sizeof q);
+    }
+    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) return true;
+
+    particles::Built built;
+    particles::Build(list, 3000000u, built);
+    e.parts.clear();
+    e.cloudNote = std::to_string(count) + " particles, " + std::to_string(built.used) + " drawn";
+    if (built.used == 0) {
+        if (e.uploaded) InteropRemoveMesh(id);
+        e.uploaded = false; e.positionsHash = hash; e.vertexCount = long(count);
+        return true;
+    }
+    Part part;
+    part.count = uint32_t(built.indices.size());
+    const Material material(e.object.GetMaterial());
+    if (material.IsValid()) {
+        part.material = uint32_t(material.GetObjectID());
+        part.source = material.GetRef();
+        part.uvName = MaterialOf(material).uvName;
+    }
+    e.parts.push_back(part);
+    e.split.reset(); e.input.reset();
+    const uint32_t nodes = uint32_t(built.vertices.size() / 8);
+    if (!InteropSetMesh(id, built.vertices.data(), nodes, built.indices.data(), uint32_t(built.indices.size()), err)) { e.uploaded = false; return false; }
+    if (!InteropSetMeshColours(id, g_vertexColours && hasColour ? built.colours.data() : nullptr, nodes, err)) { e.uploaded = false; return false; }
+    if (built.dropped) Report("particles: " + std::to_string(built.dropped) + " of " + std::to_string(count) + " left out to stay within the vertex budget\n", true);
+    e.nodeVertex.assign(nodes, 0); e.nodeUvSet.assign(nodes, 0);
+    e.vertexCount = long(count); e.triangleCount = long(built.indices.size() / 3); e.nodeCount = long(nodes); e.positionsHash = hash; e.uploaded = true;
+    return true;
+}
+
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false, bool watchUvs = false) {
+    if (IsCloud(e.object)) return UploadCloud(id, e, topology, err, onlyIfMoved);
     if (IsSurface(e.object)) return UploadSurface(id, e, topology, err, onlyIfMoved);
     const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
     if (!mesh.IsValid()) return true;
@@ -2356,6 +2435,7 @@ std::string MirrorStaleReport() {
     std::string names;
     for (auto& m : g_meshes) {
         Entry& e = m.second;
+        if (IsCloud(e.object)) { names += " [" + std::string(e.object.GetName().GetAsciiString()) + ": " + (e.uploaded ? "uploaded, " : "not uploaded, ") + (e.visible ? "visible, " : "hidden, ") + (e.cloudNote.empty() ? "never read" : e.cloudNote) + "]"; continue; }
         if (!(e.visible || e.instanced) || !e.object.IsValid()) continue;
         const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
         if (!mesh.IsValid()) continue;

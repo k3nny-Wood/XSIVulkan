@@ -296,6 +296,15 @@ correction come after, unless *Tone map and color correction after the tree* is 
 - Not done: the keyers, Shape Paste / Cutter, Comp / Chroma Adjust, Peel, the parser and expression operators, time, tracking, Morpher and
   Warper. An operator the viewport cannot run is passed over (its first input goes through) and the add-on logs which ones.
 
+## ICE particles
+
+Point clouds are drawn with their particles' shapes: each particle's `PointPosition`, `Size` (times `Scale`), `Orientation`,
+`Color` and `Shape` place a copy of a small shape, and a cloud's copies are one mesh with the cloud's material (the colour
+multiplies it, like vertex colours). Shapes: sphere, box, cylinder, capsule, cone, disc, rectangle and blob; points and
+segments are small octahedra; instance and reference shapes show as spheres for now. The shapes get coarser as a cloud grows,
+and a cloud stops at 3 million vertices (the report says how many particles were left out). `Application.XsiVkStale()` lists
+each cloud with what was read. Not drawn yet: strands, instanced geometry, the capsule's length is a guess.
+
 ## Model instances
 
 Instances are drawn shaded, lit and shadowed like any mesh, reusing the model's geometry, so many of them cost little

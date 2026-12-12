@@ -3,6 +3,7 @@
 //   interop_test.exe [--frames N]
 #include "gl_api.h"
 #include "interop.h"
+#include "particle_mesh.h"
 #include "fx_graph.h"
 #include "color_lut.h"
 #include "match_cycles.h"
@@ -1462,6 +1463,28 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
             draw({box});
             Check(at(0.16f, 0.0f).c[0] > before.c[0] + 25, "a moving camera blurs a still object");
             f.motionBlur = 0.0f; reset();
+        }
+        {   // ICE particles: a red sphere and a green box, made into one mesh with a colour a vertex
+            reset();
+            std::vector<particles::Particle> list(2);
+            list[0].position[0] = -0.6f; list[0].size[0] = list[0].size[1] = list[0].size[2] = 0.4f; list[0].shape = particles::kSphere; list[0].colour[1] = list[0].colour[2] = 0;
+            list[1].position[0] = 0.6f; list[1].size[0] = list[1].size[1] = list[1].size[2] = 0.3f; list[1].shape = particles::kBox; list[1].colour[0] = list[1].colour[2] = 0;
+            particles::Built built;
+            particles::Build(list, 1000000u, built);
+            Check(built.used == 2 && built.dropped == 0 && !built.indices.empty(), "two particles are built");
+            Check(InteropSetMesh(86, built.vertices.data(), uint32_t(built.vertices.size() / 8), built.indices.data(), uint32_t(built.indices.size()), err) &&
+                  InteropSetMeshColours(86, built.colours.data(), uint32_t(built.vertices.size() / 8), err), "the particle mesh uploads");
+            DrawItem cloud = Item(86, 255, 255, 255);
+            draw({cloud});
+            const float k = focal / 3.0f * 9.0f / 16.0f;
+            const Px red = at(-0.6f * k, 0.0f), green = at(0.6f * k, 0.0f), none = at(0.0f, 0.0f);
+            Check(red.c[0] > 40 && red.c[1] < 20 && red.c[2] < 20, "a sphere particle shows in its colour");
+            Check(green.c[1] > 40 && green.c[0] < 20 && green.c[2] < 20, "and a box particle in its own");
+            Check(same(none, 51, 76, 102), "and the space between is left alone");
+            std::vector<particles::Particle> many(5000);
+            for (size_t i = 0; i < many.size(); ++i) { many[i].shape = particles::kSphere; many[i].position[0] = float(i); }
+            particles::Build(many, 100000u, built);
+            Check(built.used > 0 && built.used < many.size() && built.vertices.size() / 8 <= 100000u && built.dropped == many.size() - built.used, "a vertex budget holds the cloud back");
         }
         f = keep; reset();
     }
