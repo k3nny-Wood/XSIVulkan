@@ -311,8 +311,15 @@ during the shutter, with sharp objects in front not smearing over those behind. 
 (`film_motion_shutter`, `film_motion_position`) from the Cycles film; otherwise set **MotionShutter** (frames) and **MotionPosition**
 (0 opens at the frame, 1 centred, 2 closes at the frame: a trail behind, the default). Deforming meshes (envelopes, shapes, deformers)
 blur along the movement of their points: once a mesh's points have moved at a frame change, they are also read at the shutter time
-(one more evaluation of that mesh per frame). Not blurred: instances, ICE particles' own movement, displaced meshes, NURBS surfaces,
-the sky, see-through surfaces and orthographic views.
+(one more evaluation of that mesh per frame). Hair, ICE strands and ICE particles cannot be read at another time, so with
+**MotionStrands** (on by default, under the other motion blur settings) they blur along their own movement worked out at the frame:
+particles by their `PointVelocity` (per second, at the scene's frame rate); without one, and for hair and strands, by how each point
+moved since the read at the frame before (particles matched by `ID` when they have one, otherwise when their count is unchanged;
+strands when their layout is unchanged, else an ICE strand goes with its particle's `PointVelocity`). Each shape or tube ring keeps
+its size and turn and moves with its particle or point. So after a jump of more than 4 frames, or at the first frame after switching
+the blur on, they are sharp until the next frame step; things that stand still cost nothing. The later points take one more vertex
+buffer of the mesh's size, and the last two reads of the points are kept on the processor. Not blurred: instances (ICE instances
+of objects too), displaced meshes, NURBS surfaces, the sky, see-through surfaces and orthographic views.
 
 ### FX Tree over the viewport
 

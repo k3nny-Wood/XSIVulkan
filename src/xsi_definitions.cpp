@@ -440,6 +440,7 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {
     real(L"MotionStrength", L"Strength", 1.0, 0.0, 4.0);
     property.AddParameter(L"MotionSamples", CValue::siInt4, saved, L"Samples along the streak", L"", 16l, 4l, 48l, 4l, 48l, p);
     real(L"MotionLongest", L"Longest streak (pixels)", 96.0, 8.0, 512.0);
+    flag(L"MotionStrands", L"Hair, ICE strands and particles (by their velocity or how they moved since the frame before)", true);
     flag(L"Vignette", L"Vignette", false);
     real(L"VignetteStrength", L"Strength", 0.5, 0.0, 1.0);
     real(L"VignetteSize", L"Size", 0.45, 0.0, 0.95);
@@ -482,7 +483,7 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_DefineLayout(CRef& in_context) {
     layout.AddTab(L"Camera");
     group(L"Depth of field (perspective views)", {L"DepthOfField", L"DofStrength", L"FocusDistance"});
     group(L"Bokeh (uses the depth of field strength)", {L"Bokeh", L"BokehBlades", L"BokehHighlights"});
-    group(L"Motion blur (animated objects and cameras)", {L"MotionBlur", L"MotionMatchCycles", L"MotionPosition", L"MotionShutter", L"MotionStrength", L"MotionSamples", L"MotionLongest"});
+    group(L"Motion blur (animated objects and cameras)", {L"MotionBlur", L"MotionMatchCycles", L"MotionPosition", L"MotionShutter", L"MotionStrength", L"MotionSamples", L"MotionLongest", L"MotionStrands"});
     group(L"Vignette", {L"Vignette", L"VignetteStrength", L"VignetteSize"});
     group(L"Chromatic aberration", {L"ChromaticAberration", L"ChromaStrength"});
     layout.AddTab(L"Color");

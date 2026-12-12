@@ -1518,6 +1518,84 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
             strands::Build(lots, 2000000u, built);
             Check(built.vertices.size() / 8 <= 2000000u && built.used >= 50000 && built.used < 100000 && built.used + built.dropped == 100000, "a vertex budget thins the strands out");
         }
+        {   // motion blur of particles and strands: their vertices a little later, built in step with the vertices themselves
+            std::vector<particles::Particle> two(2);
+            two[0].position[0] = -0.6f; two[0].size[0] = two[0].size[1] = two[0].size[2] = 0.4f; two[0].shape = particles::kSphere;
+            two[1].position[0] = 0.6f; two[1].size[0] = two[1].size[1] = two[1].size[2] = 0.3f; two[1].shape = particles::kBox;
+            const float turn = 0.38268343f; two[1].rotation[0] = 0.92387953f; two[1].rotation[2] = turn;
+            const std::vector<float> ahead = {-0.1f, 0.0f, 0.0f, 0.6f, -0.25f, 0.0f};   // the sphere goes right by 0.5, the box down by 0.25
+            particles::Built built, plain;
+            particles::Build(two, 1000000u, built, &ahead);
+            particles::Build(two, 1000000u, plain);
+            const size_t sphere = particles::MakeShape(particles::kSphere, 2).data.size() / 6;
+            bool step = built.later.size() / 3 == built.vertices.size() / 8 && built.vertices == plain.vertices && plain.later.empty();
+            for (size_t v = 0; step && v < built.vertices.size() / 8; ++v) {
+                const float want[3] = {v < sphere ? 0.5f : 0.0f, v < sphere ? 0.0f : -0.25f, 0.0f};
+                for (int k = 0; k < 3; ++k) step = step && std::fabs(built.later[v * 3 + k] - built.vertices[v * 8 + k] - want[k]) < 1e-5f;
+            }
+            Check(step, "a particle's later vertices are its shape moved with it (the same size and turn)");
+            std::vector<particles::Particle> many(5000);
+            std::vector<float> manyAhead(many.size() * 3, 0.0f);
+            for (size_t i = 0; i < many.size(); ++i) { many[i].shape = particles::kSphere; many[i].position[0] = float(i); manyAhead[i * 3] = float(i) + 1.0f; }
+            particles::Build(many, 100000u, built, &manyAhead);
+            Check(built.used < many.size() && built.later.size() / 3 == built.vertices.size() / 8, "and as many as the vertices when the budget holds the cloud back");
+            // strands: every point of a bent strand goes up by 1, the tube with it
+            strands::Input in;
+            in.points = {0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 2, 0, 5, 5, 5};
+            in.radius = {0.1f, 0.1f, 0.1f, 0.05f, 0.1f};
+            in.starts = {0, 4, 5};
+            std::vector<float> up(in.points);
+            for (size_t p = 0; p < up.size(); p += 3) up[p + 2] += 1.0f;
+            strands::Build(in, 1000000u, plain);
+            strands::Build(in, 1000000u, built, &up);
+            step = built.later.size() / 3 == built.vertices.size() / 8 && built.vertices == plain.vertices && built.indices == plain.indices;
+            for (size_t v = 0; step && v < built.vertices.size() / 8; ++v)
+                for (int k = 0; k < 3; ++k) step = step && std::fabs(built.later[v * 3 + k] - built.vertices[v * 8 + k] - (k == 2 ? 1.0f : 0.0f)) < 1e-5f;
+            Check(step, "a strand's later vertices are its tube moved with its points");
+            strands::Input lots;
+            for (uint32_t s = 0; s < 100000; ++s) {
+                for (int k = 0; k < 10; ++k) { lots.points.insert(lots.points.end(), {float(s), float(k), 0}); lots.radius.push_back(0.01f); }
+                lots.starts.push_back(uint32_t(lots.points.size() / 3));
+            }
+            up = lots.points;
+            strands::Build(lots, 2000000u, built, &up);
+            Check(built.used < 100000 && built.later.size() / 3 == built.vertices.size() / 8, "and as many as the vertices when the budget thins the strands out");
+            // where points will be, from how they moved: a quarter of a frame on
+            particles::Motion motion;
+            std::vector<float> later, points = {0, 0, 0, 1, 0, 0};
+            const std::vector<uint32_t> layout = {0, 2};
+            Check(!motion.Later(points, layout, false, 1.0, 0.25, later) && later.empty(), "the first read cannot tell any movement");
+            points[0] = 1.0f;   // the first point goes 1 along x in a frame, the second stands
+            Check(motion.Later(points, layout, false, 2.0, 0.25, later) && later.size() == 6 && later[0] == 1.25f && later[3] == 1.0f && later[1] == 0.0f, "the next frame's read goes on as they moved");
+            points[0] = 1.5f;   // read again at the same frame (a colour changed, say): still from the frame before
+            Check(motion.Later(points, layout, false, 2.0, 0.25, later) && later.size() == 6 && std::fabs(later[0] - 1.875f) < 1e-6f, "a read again at the same frame measures from the frame before");
+            motion.Stood(3.0);   // the same points at the next frame
+            Check(motion.Later(points, layout, false, 3.0, 0.25, later) && later.empty(), "points that stood still have no later places");
+            points[3] = 3.0f;
+            Check(motion.Later(points, layout, false, 4.0, 0.5, later) && later.size() == 6 && later[3] == 4.0f && later[0] == 1.5f, "and move on from there");
+            Check(!motion.Later(points, {0, 1, 2}, false, 5.0, 0.25, later) && later.empty(), "another layout cannot tell any movement");
+            Check(!motion.Later(points, {0, 1, 2}, false, 15.0, 0.25, later), "nor can a read many frames back");
+            Check(motion.Later(points, {0, 1, 2}, false, 14.0, 0.25, later) && later.empty(), "a read back in time works too (nothing moved)");
+            particles::Motion ids;
+            std::vector<float> was = {0, 0, 0, 10, 0, 0}, now = {2, 0, 0, 7, 0, 0, 9, 0, 0};   // (by ID) 8 went 2 on, 5 is new, 9 went 1 back
+            ids.Later(was, {8, 9}, true, 1.0, 0.5, later);
+            Check(ids.Later(now, {8, 5, 9}, true, 2.0, 0.5, later) && later.size() == 9 && later[0] == 3.0f && later[3] == 7.0f && later[6] == 8.5f, "particles are matched by their IDs when some come or go");
+            // and drawn: the sphere's later vertices streak it along its movement in the motion blur
+            reset();
+            particles::Build(two, 1000000u, built, &ahead);
+            Check(InteropSetMesh(86, built.vertices.data(), uint32_t(built.vertices.size() / 8), built.indices.data(), uint32_t(built.indices.size()), err) &&
+                  InteropSetMeshColours(86, built.colours.data(), uint32_t(built.vertices.size() / 8), err), "the particle mesh uploads again");
+            const float k = focal / 3.0f * 9.0f / 16.0f;
+            f.motionBlur = 2.0f; f.motionLongest = 400.0f; f.motionSamples = 24; f.motionPosition = 1.0f;
+            std::memcpy(f.viewLater, f.view, sizeof f.viewLater);
+            draw({Item(86, 255, 255, 255)});
+            const Px sharp = at(-0.1f * k, 0.0f);   // just right of the sphere: it passes over here for 40% of the shutter
+            Check(InteropSetMeshLater(86, built.later.data(), uint32_t(built.later.size() / 3), err), "and its later vertices");
+            draw({Item(86, 255, 255, 255)});
+            Check(at(-0.1f * k, 0.0f).c[0] > sharp.c[0] + 20, "a moving particle streaks along its movement");
+            InteropSetMeshLater(86, nullptr, 0, err);
+            f.motionBlur = 0.0f; reset();
+        }
         f = keep; reset();
     }
     InteropClearMeshes();
