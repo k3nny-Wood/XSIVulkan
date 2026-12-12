@@ -385,6 +385,10 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
     .\build.bat
     build\interop_test.exe
 
+When the Vulkan SDK's validation layer is installed, `interop_test` runs with it and with synchronization validation, and fails on any
+warning or error it reports (`--no-validation` turns it off). In Softimage, `XSIVK_VALIDATE=1` turns the layer on and writes what it says
+to the report.
+
 After editing a shader: `python tools/mkshaders.py`.
 
 ## Layout

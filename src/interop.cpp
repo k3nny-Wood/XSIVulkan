@@ -17,6 +17,7 @@
 #include <numeric>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <vector>
 #include <initializer_list>
@@ -38,7 +39,7 @@ namespace {
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
     X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR)
 #define VK_RAY(X) \
     X(vkGetBufferDeviceAddress) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
@@ -55,6 +56,33 @@ void (*g_trace)(const std::string&) = nullptr;
 std::string g_pinnedNote;
 void Trace(const std::string& line) { if (g_trace) g_trace(line); }
 bool UseHostCopy();
+
+// XSIVK_VALIDATE=1 (or InteropRequestValidation): the Khronos validation layer, with synchronization validation, when it is installed.
+// Its warnings and errors are counted, and the first ones kept and written to the trace. Outside State: it outlives a shutdown.
+struct Validation {
+    bool asked = false, on = false;
+    std::string note = "validation off";
+    int count = 0;
+    std::vector<std::string> first;
+    std::mutex lock;   // the layer may report from the driver's threads
+    VkDebugUtilsMessengerEXT messenger{};
+    PFN_vkDestroyDebugUtilsMessengerEXT destroy = nullptr;
+} g_validation;
+
+VKAPI_ATTR VkBool32 VKAPI_CALL OnValidation(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+                                            const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
+    if (severity < VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) return VK_FALSE;
+    const std::string line = std::string(severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "validation error: " : "validation warning: ") +
+                             (data && data->pMessage ? data->pMessage : "");
+    bool kept = false;
+    {
+        std::lock_guard<std::mutex> hold(g_validation.lock);
+        ++g_validation.count;
+        if (g_validation.first.size() < 20) { g_validation.first.push_back(line); kept = true; }
+    }
+    if (kept) Trace(line);   // the first ones only: the same complaint can come every frame
+    return VK_FALSE;   // the call goes on as it would without the layer
+}
 
 struct Push { float mvp[16]; float normal[3][4]; float color[4]; };   // 128 bytes: the size every device guarantees
 const VkFormat kFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT};   // colour, depth
@@ -235,6 +263,11 @@ struct State {
     std::vector<std::unique_ptr<Target>> targets;
     std::vector<std::pair<HGLRC, GLuint>> programs;   // composite program per GL context
     unsigned long long frame = 0;
+    // images made since the last frame's commands began: their first use may be a read, so the next frame clears them and puts them in the
+    // layout they are read in (a pass that writes one starts from an undefined layout anyway); none are added while a frame is being recorded
+    struct Unwritten { VkImage image; bool depth; uint32_t layers; };
+    std::vector<Unwritten> unwritten;
+    bool recording = false;
 } S;
 
 #define VKCHECK(call) do { const VkResult r_ = (call); if (r_ != VK_SUCCESS) { err = std::string(#call) + " failed (" + std::to_string(r_) + ")"; return false; } } while (0)
@@ -346,12 +379,58 @@ bool InitVulkan(std::string& err) {
     app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+    const char* validate = std::getenv("XSIVK_VALIDATE");
+    if (validate && validate[0] && validate[0] != '0') g_validation.asked = true;
+    const char* layer = "VK_LAYER_KHRONOS_validation";
+    std::vector<const char*> instanceExtensions;
+    VkDebugUtilsMessengerCreateInfoEXT messenger{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    const VkValidationFeatureEnableEXT syncValidation = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+    VkValidationFeaturesEXT checks{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    if (g_validation.asked) {
+        auto layers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(vkGetInstanceProcAddr_(nullptr, "vkEnumerateInstanceLayerProperties"));
+        auto extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(vkGetInstanceProcAddr_(nullptr, "vkEnumerateInstanceExtensionProperties"));
+        uint32_t n = 0;
+        std::vector<VkLayerProperties> found;
+        if (layers && layers(&n, nullptr) == VK_SUCCESS) { found.resize(n); if (layers(&n, found.data()) != VK_SUCCESS) found.clear(); found.resize(n); }
+        bool there = false;
+        for (const VkLayerProperties& l : found) there = there || !std::strcmp(l.layerName, layer);
+        std::vector<VkExtensionProperties> offered;
+        n = 0;
+        if (there && extensions && extensions(layer, &n, nullptr) == VK_SUCCESS) { offered.resize(n); if (extensions(layer, &n, offered.data()) != VK_SUCCESS) offered.clear(); offered.resize(n); }
+        auto offers = [&](const char* name) { for (const VkExtensionProperties& e : offered) if (!std::strcmp(e.extensionName, name)) return true; return false; };
+        if (!there) g_validation.note = "validation asked for, but VK_LAYER_KHRONOS_validation is not installed (it comes with the Vulkan SDK)";
+        else if (!offers(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) g_validation.note = "validation asked for, but the layer has no VK_EXT_debug_utils";
+        else {
+            g_validation.on = true;
+            ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer;
+            instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            messenger.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+            messenger.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+            messenger.pfnUserCallback = OnValidation;
+            ici.pNext = &messenger;   // also hears instance creation and destruction
+            g_validation.note = "validation on (VK_LAYER_KHRONOS_validation)";
+            if (offers(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+                instanceExtensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+                checks.enabledValidationFeatureCount = 1; checks.pEnabledValidationFeatures = &syncValidation;
+                messenger.pNext = &checks;
+                g_validation.note = "validation on (VK_LAYER_KHRONOS_validation, with synchronization validation)";
+            }
+            ici.enabledExtensionCount = uint32_t(instanceExtensions.size()); ici.ppEnabledExtensionNames = instanceExtensions.data();
+        }
+        Trace(g_validation.note);
+    }
     if (vkCreateInstance(&ici, nullptr, &S.instance) != VK_SUCCESS) {
         app.apiVersion = VK_API_VERSION_1_1;
         VKCHECK(vkCreateInstance(&ici, nullptr, &S.instance));
     }
 #define VK_LOADI(n) n = reinterpret_cast<PFN_##n>(vkGetInstanceProcAddr_(S.instance, #n)); if (!n) { err = std::string(#n) + " is missing"; return false; }
     VK_INSTANCE(VK_LOADI)
+    if (g_validation.on) {
+        auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr_(S.instance, "vkCreateDebugUtilsMessengerEXT"));
+        g_validation.destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr_(S.instance, "vkDestroyDebugUtilsMessengerEXT"));
+        messenger.pNext = nullptr;
+        if (!create || create(S.instance, &messenger, nullptr, &g_validation.messenger) != VK_SUCCESS) g_validation.messenger = VK_NULL_HANDLE;
+    }
 
     uint32_t count = 0;
     VKCHECK(vkEnumeratePhysicalDevices(S.instance, &count, nullptr));
@@ -729,7 +808,7 @@ bool MakeImage(Shared& s, uint32_t w, uint32_t h, uint32_t layers, VkFormat form
     VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ic.imageType = VK_IMAGE_TYPE_2D; ic.format = format; ic.extent = {w, h, 1}; ic.mipLevels = 1; ic.arrayLayers = layers;
     ic.samples = VK_SAMPLE_COUNT_1_BIT; ic.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     VKCHECK(vkCreateImage(S.device, &ic, nullptr, &s.image));
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(S.device, s.image, &req);
@@ -742,10 +821,47 @@ bool MakeImage(Shared& s, uint32_t w, uint32_t h, uint32_t layers, VkFormat form
     vc.image = s.image; vc.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D; vc.format = format;
     vc.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, layers};
     VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &s.view));
+    if (!S.recording) S.unwritten.push_back({s.image, depth, layers});
     return true;
 }
 
+// The image was written before anything reads it (or is going away): it needs no clearing.
+void Written(VkImage image) {
+    for (size_t i = 0; i < S.unwritten.size(); ++i)
+        if (S.unwritten[i].image == image) { S.unwritten.erase(S.unwritten.begin() + i); return; }
+}
+
+// Clears the new images (colour 0, depth 1) and leaves them readable; returns the images it recorded, to be let go once the commands are submitted.
+std::vector<VkImage> ClearNewImages(VkCommandBuffer c) {
+    std::vector<VkImage> done;
+    if (S.unwritten.empty()) return done;
+    std::vector<VkImageMemoryBarrier> toClear, toRead;
+    for (const State::Unwritten& u : S.unwritten) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = u.image;
+        b.subresourceRange = {VkImageAspectFlags(u.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, u.layers};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toClear.push_back(b);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.newLayout = u.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        toRead.push_back(b);
+        done.push_back(u.image);
+    }
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, uint32_t(toClear.size()), toClear.data());
+    const VkClearColorValue black{};
+    VkClearDepthStencilValue far_{};
+    far_.depth = 1.0f;
+    for (const VkImageMemoryBarrier& b : toClear) {
+        if (b.subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) vkCmdClearDepthStencilImage(c, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_, 1, &b.subresourceRange);
+        else vkCmdClearColorImage(c, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &b.subresourceRange);
+    }
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, uint32_t(toRead.size()), toRead.data());
+    return done;
+}
+
 void DestroyImage(Shared& s) {
+    if (s.image) Written(s.image);
     if (s.view) vkDestroyImageView(S.device, s.view, nullptr);
     if (s.image) vkDestroyImage(S.device, s.image, nullptr);
     if (s.memory) vkFreeMemory(S.device, s.memory, nullptr);
@@ -787,6 +903,7 @@ bool BuildShadowMaps(std::string& err) {
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, VK_NULL_HANDLE));
     VKCHECK(vkQueueWaitIdle(S.queue));
     vkFreeCommandBuffers(S.device, S.pool, 1, &c);
+    Written(S.shadowMaps.image);   // every layer was just cleared by its pass
     return true;
 }
 
@@ -2149,6 +2266,19 @@ void FxDestroy(Target& t) {
 }
 
 // Runs the graph on the finished picture; returns the view of the result (the picture itself when something is wrong).
+// The FX programs' buffer, binding 9 of the view's light set. Made before the frame's commands begin: the shading pass has bound the
+// light set by the time the FX tree runs, and a set must not change while a command buffer that bound it is being recorded.
+bool EnsureFxProgram(Target& t, std::string& err) {
+    if (t.fxProgram.mapped) return true;
+    std::vector<float> zero(4 * FxState::kProgramVec4, 0.0f);
+    if (!Fill(t.fxProgram, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zero.data(), zero.size() * sizeof(float), err)) return false;
+    const VkDescriptorBufferInfo info{t.fxProgram.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = t.lightSet; write.dstBinding = 9; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
+    return true;
+}
+
 VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
     displayReferred = false;
     if (t.fx && (t.fx->w != t.w || t.fx->h != t.h)) FxDestroy(t);
@@ -2163,15 +2293,7 @@ VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
         n.evaluator.reset(new fx::Evaluator(n));
     }
     FxState& s = *t.fx;
-    if (!t.fxProgram.mapped) {
-        std::vector<float> zero(4 * FxState::kProgramVec4, 0.0f);
-        std::string e;
-        if (!Fill(t.fxProgram, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zero.data(), zero.size() * sizeof(float), e)) return t.hdr.view;
-        const VkDescriptorBufferInfo info{t.fxProgram.buffer, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = t.lightSet; write.dstBinding = 9; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &info;
-        vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
-    }
+    if (!t.fxProgram.mapped) return t.hdr.view;   // EnsureFxProgram failed before the frame began
     s.runCursor = 0; s.programAt = 0;
     if (p.fxGraph) {       // the caller's graph (the FX Tree): compiled again when its version moves
         if (s.fromGraph != p.fxGraph || s.version != p.fxVersion) {
@@ -2340,6 +2462,7 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
 }
 
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
+    S.recording = false;
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
     FreeRetired(false);   // (before the reset: this target's fence still says its last frame is over)
     VKCHECK(vkResetFences(S.device, 1, &t.fence));
@@ -2464,6 +2587,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     SetGlassInputs(t, scatters ? t.scatteredSet : t.postSet, glass);
     if (post) {
         if (!EnsurePost(t, err)) return false;
+        if ((f.post.fxTest || f.post.fxGraph) && !EnsureFxProgram(t, err)) return false;
         if (motion && !EnsureMotion(t, err)) return false;
         SetInput(t.compositeSet, 2, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         if (glass) SetInput(t.compositeSet, 3, S.pointSampler, t.glassDepth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
@@ -2478,6 +2602,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));
+    const std::vector<VkImage> cleared = ClearNewImages(t.cmd);
+    S.recording = true;   // images made from here on (the FX tree's, a still view's average) are written by this frame before they are read
     const uint32_t w = uint32_t(t.w), h = uint32_t(t.h);
     VkClearValue far_{};
     far_.depthStencil.depth = 1.0f;
@@ -2690,6 +2816,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     }
+    S.recording = false;
     VKCHECK(vkEndCommandBuffer(t.cmd));
     // OpenGL reads both shared images (colour and depth) until it signals; the depth is written by an early pass (fragment tests), well before
     // colour output, so a wait at colour output alone let Vulkan start overwriting the depth while OpenGL still sampled the last frame's.
@@ -2702,6 +2829,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     t.lastSubmit = ++S.submits;
     t.glSignalled = false;
     S.inFlight = true;
+    for (VkImage image : cleared) Written(image);   // (a frame given up before its submit leaves them to the next one)
     return true;
 }
 
@@ -3005,6 +3133,13 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
 std::string InteropDeviceName() { return S.deviceName; }
 void InteropSetTrace(void (*trace)(const std::string&)) { g_trace = trace; }
 std::string InteropPinnedNote() { return g_pinnedNote; }
+void InteropRequestValidation() { g_validation.asked = true; }
+std::string InteropValidationNote() { return g_validation.note; }
+int InteropValidationCount(std::vector<std::string>* first) {
+    std::lock_guard<std::mutex> hold(g_validation.lock);
+    if (first) *first = g_validation.first;
+    return g_validation.count;
+}
 std::string InteropSyncMode() { UseGlSemaphores(); return g_semaphoreWhy; }
 bool InteropHasRayTracing() { return S.rays; }
 
@@ -3062,6 +3197,8 @@ void InteropShutdown() {
         vkDestroyDevice(S.device, nullptr);
     }
     for (auto& p : S.programs) if (wglGetCurrentContext() == p.first) glDeleteProgram(p.second);
+    if (S.instance && g_validation.messenger && g_validation.destroy) g_validation.destroy(S.instance, g_validation.messenger, nullptr);
+    g_validation.messenger = VK_NULL_HANDLE;
     if (S.instance) vkDestroyInstance(S.instance, nullptr);
     if (S.loader) FreeLibrary(S.loader);
     S = State{};

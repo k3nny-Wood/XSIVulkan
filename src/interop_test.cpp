@@ -1866,7 +1866,10 @@ static void MatchChecks(unsigned fbo, BindFn bindF) {
 
 int main(int argc, char** argv) {
     int frames = 300;
+    bool validate = true;   // the Khronos layer with synchronization validation, where the Vulkan SDK installed it (--no-validation: off)
     for (int i = 1; i + 1 < argc; ++i) if (!strcmp(argv[i], "--frames")) frames = atoi(argv[i + 1]);
+    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--no-validation")) validate = false;
+    if (validate) InteropRequestValidation();
 
     WNDCLASSA wc{}; wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(nullptr); wc.lpszClassName = "xsivk_test"; wc.style = CS_OWNDC;
     RegisterClassA(&wc);
@@ -1953,6 +1956,13 @@ int main(int argc, char** argv) {
     VertexColourChecks(fbo[0], bindF);
     VolumeChecks(fbo[0], bindF);
     InteropShutdown();
+    printf("%s\n", InteropValidationNote().c_str());
+    std::vector<std::string> said;
+    const int complaints = InteropValidationCount(&said);
+    for (const std::string& line : said) printf("  %s\n", line.c_str());
+    if (complaints > int(said.size())) printf("  ... %d more\n", complaints - int(said.size()));
+    printf("validation warnings and errors  %d\n", complaints);
+    Check(!complaints, "the validation layer has nothing to say (warnings and errors, synchronization included)");
     wglMakeCurrent(nullptr, nullptr); wglDeleteContext(rc); ReleaseDC(wnd, dc); DestroyWindow(wnd);
     printf(g_failures ? "interop test FAILED\n" : "interop test OK\n");
     return g_failures ? 1 : 0;

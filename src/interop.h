@@ -200,6 +200,10 @@ typedef bool (*FxPictureLoader)(const std::wstring& path, std::vector<uint8_t>& 
 void InteropSetPictureLoader(FxPictureLoader loader);
 void InteropSetTrace(void (*trace)(const std::string&));   // one-line notes of the risky first steps (written to the report before they run)
 std::string InteropPinnedNote();   // host copy mode: whether pinned memory is used, and why not
+// The Khronos validation layer with synchronization validation (when installed): XSIVK_VALIDATE=1, or this call before Vulkan starts.
+void InteropRequestValidation();
+std::string InteropValidationNote();   // whether validation is on, and why not
+int InteropValidationCount(std::vector<std::string>* first = nullptr);   // its warnings and errors so far (the first ones in `first`); kept after a shutdown
 bool InteropRender(const ViewFrame& frame, const std::vector<DrawItem>& items, std::string& err);
 void InteropShutdown();
 // After a render: how many frames the view's average holds (0 without refinement), and whether more would add to it.
