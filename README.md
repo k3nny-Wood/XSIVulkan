@@ -201,6 +201,16 @@ ground shadow.
 - **Ambient occlusion:** screen space.
 - **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
   includes occlusion and the colour reflected by nearby surfaces.
+- **Denoise** (bounce light settings, on by default): the bounce light and the shadows from the HDR settle while the
+  camera or objects move, instead of crawling with grain until the view stops. Each frame's traced light is added to
+  what the view kept from its last frames, each point looked for where it was a frame ago (a point that was hidden, off
+  the screen or on another surface there starts again), and the result is filtered across the picture in four passes
+  that stay on each surface and filter less where the light has settled (after SVGF). Light that changes, as when a lamp
+  or an object moves, follows within a few frames, with a short trail. When the view stops and is refined, the average
+  takes over over its first eight frames, so the finished still picture is the same as without the denoiser. Off: the
+  bounce light is traced and blurred as before. It costs a little time while the bounce light or the HDR's shadows are
+  on, and about 24 MB of graphics memory for each view (1920 x 1080). Ray traced reflections are not denoised (their
+  smoothing is separate).
 - **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
 - **Smooth rough reflections** (on by default): traced reflections on rough surfaces are blended with neighbouring
   pixels on the same surface, wider the rougher it is, which takes out their grain; mirrors stay sharp. Rough

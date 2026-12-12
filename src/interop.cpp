@@ -105,6 +105,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float skyInfo[4], skyLamps[128][4];
     float contact[4], sun[4];
     float debug[4];   // x: the debug view (ViewFrame::debugView), 0 none
+    float denoise[4]; // y: the bounce light's rays turned this frame (ViewFrame::denoise)
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
@@ -132,6 +133,15 @@ struct History {
     unsigned long long signature = 0, lastUse = 0;
     int count = 0, current = 0;
     bool fresh = true;
+    // the bounce light's denoiser (ViewFrame::denoise), at half resolution: two sets of the light kept, its moments and the
+    // surfaces it was kept for, written in turn; the latest one was written by the frame with these matrices and settings
+    Shared kept[2][3];
+    VkFramebuffer fbKept[2] = {};
+    int keptLatest = 0;
+    bool keptValid = false;           // the latest set holds this view's last frame
+    unsigned long long keptKey = 0;
+    unsigned keptFrames = 0;
+    float keptViewProjection[16] = {}, keptDepthRow[4] = {};
 };
 
 // everything tied to one viewport size in one GL context
@@ -173,6 +183,12 @@ struct Target {
     Buffer extras;
     VkFramebuffer fbBounce{}, fbBounceTemp{};
     VkDescriptorSet blurSet[2] = {};   // post sets whose second image is bounce, bounceTemp
+    // the bounce light's denoiser, made the first time a view denoises: the variance going through the filter passes beside
+    // bounceTemp and bounce (fbSpread: bounceTemp with spread[0], bounce with spread[1]); the sets of its passes (over time,
+    // the first pass across the picture, the passes reading bounceTemp and bounce), pointed at the view's history each frame
+    Shared spread[2];
+    VkFramebuffer fbSpread[2] = {};
+    VkDescriptorSet denoiseSet[4] = {};
     // traced reflections on their way through the filter, made the first time a view smooths them
     Shared mirrored[2];
     VkFramebuffer fbMirrored[2] = {};
@@ -237,6 +253,8 @@ struct State {
     VkPipeline accumulatePipeline{}, resolvePipeline{};
     VkRenderPass velocityPass{};
     VkPipeline velocityPipeline{}, motionPipeline{};   // motion blur
+    VkRenderPass denoiseTimePass{}, denoiseSpacePass{};   // the bounce light's denoiser
+    VkPipeline denoiseTimePipeline{}, denoiseSpacePipeline{};
     unsigned long long content = 1;   // moves on when anything handed to the renderer changes
     int refined = 0;
     bool wantsMore = false;
@@ -612,11 +630,12 @@ bool InitVulkan(std::string& err) {
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sl.bindingCount = kPostSlots;   // depth, raw occlusion, lit, reflect, normals, host depth; six of the see-through surfaces
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.postLayout));
-    std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 2400 + 16 * kRayTextures}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
+    std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 2400 + 16 * kRayTextures + 32 * kFxInputs}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
     poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64});
     if (S.rays) poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16});
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 256; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
+    // (+ 32 sets: the bounce light denoiser's four of each of up to 8 targets)
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 256 + 32; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
     VKCHECK(vkCreateDescriptorPool(S.device, &dp, nullptr, &S.descriptors));
     if (S.rays) {
         const VkDescriptorSetLayoutBinding raySlots[3] = {{0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -715,6 +734,11 @@ bool InitVulkan(std::string& err) {
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_accumulate_frag), S.fxPipelineLayout, S.accumulatePass, false, 2, DepthNone, false, &S.accumulatePipeline}, err) ||
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_resolve_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.resolvePipeline}, err) ||
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_motion_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.motionPipeline}, err)) return false;
+        // the bounce light's denoiser: over time (the light kept, its moments, the surfaces), then across the picture (light, variance)
+        const VkFormat light = VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (S.rays && (!MakePass({{light, read}, {light, read}, {light, read}}, {}, S.denoiseTimePass, err) || !MakePass({{light, read}, {light, read}}, {}, S.denoiseSpacePass, err) ||
+                       !BuildPipeline({Code(k_fullscreen_vert), Code(k_denoise_time_frag), S.fxPipelineLayout, S.denoiseTimePass, false, 3, DepthNone, false, &S.denoiseTimePipeline}, err) ||
+                       !BuildPipeline({Code(k_fullscreen_vert), Code(k_denoise_space_frag), S.fxPipelineLayout, S.denoiseSpacePass, false, 2, DepthNone, false, &S.denoiseSpacePipeline}, err))) return false;
     }
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -752,6 +776,8 @@ void DestroyHistory(History& h) {
         if (h.fb[k]) vkDestroyFramebuffer(S.device, h.fb[k], nullptr);
         for (VkDescriptorSet* set : {&h.add[k], &h.resolve[k]}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
         for (Shared& s : h.image[k]) DestroyImage(s);
+        if (h.fbKept[k]) vkDestroyFramebuffer(S.device, h.fbKept[k], nullptr);
+        for (Shared& s : h.kept[k]) DestroyImage(s);
     }
     h = History{};
 }
@@ -834,6 +860,8 @@ void DestroyTarget(Target& t) {
     for (VkDescriptorSet* set : {&t.blurSet[0], &t.blurSet[1], &t.raySet, &t.scatterSet, &t.scatteredSet}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
     for (VkFramebuffer f : {t.fbBounce, t.fbBounceTemp}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     DestroyImage(t.bounce); DestroyImage(t.bounceTemp);
+    for (int i = 0; i < 2; ++i) { if (t.fbSpread[i]) vkDestroyFramebuffer(S.device, t.fbSpread[i], nullptr); DestroyImage(t.spread[i]); }
+    for (VkDescriptorSet& set : t.denoiseSet) if (set) vkFreeDescriptorSets(S.device, S.descriptors, 1, &set);
     for (int i = 0; i < 2; ++i) {
         if (t.mirroredSet[i]) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.mirroredSet[i]);
         if (t.fbMirrored[i]) vkDestroyFramebuffer(S.device, t.fbMirrored[i], nullptr);
@@ -1819,6 +1847,36 @@ bool EnsureHistory(Target& t, History& h, std::string& err) {
     return true;
 }
 
+// The bounce light denoiser's images and sets: the target's (made the first time one of its views denoises) and the view's.
+// Made before a frame is recorded, so they start cleared and readable.
+bool EnsureDenoise(Target& t, History& h, std::string& err) {
+    const uint32_t hw = (std::max)(uint32_t(t.w) / 2, 1u), hh = (std::max)(uint32_t(t.h) / 2, 1u);
+    const VkFormat light = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (!t.denoiseSet[3]) {
+        for (int k = 0; k < 2; ++k)
+            if (!MakeImage(t.spread[k], hw, hh, 1, light, err) || !MakeFramebuffer(S.denoiseSpacePass, {(k ? t.bounce : t.bounceTemp).view, t.spread[k].view}, hw, hh, t.fbSpread[k], err)) return false;
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.fxLayout;
+        for (VkDescriptorSet& set : t.denoiseSet) {
+            VKCHECK(vkAllocateDescriptorSets(S.device, &da, &set));
+            for (uint32_t i = 0; i < kFxInputs; ++i) SetInput(set, i, S.pointSampler, S.textures[0].view);
+        }
+        const VkImageLayout depthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        SetInput(t.denoiseSet[0], 0, S.pointSampler, t.bounce.view);   // the traced light
+        SetInput(t.denoiseSet[0], 1, S.pointSampler, t.depth.view, depthRead);
+        for (int k = 1; k < 4; ++k) SetInput(t.denoiseSet[k], 3, S.pointSampler, t.depth.view, depthRead);
+        SetInput(t.denoiseSet[1], 4, S.pointSampler, t.bounce.view);
+        for (int k = 0; k < 2; ++k) { SetInput(t.denoiseSet[2 + k], 0, S.pointSampler, (k ? t.bounce : t.bounceTemp).view); SetInput(t.denoiseSet[2 + k], 1, S.pointSampler, t.spread[k].view); }
+    }
+    if (h.fbKept[1]) return true;
+    for (int k = 0; k < 2; ++k) {
+        for (Shared& s : h.kept[k]) if (!MakeImage(s, hw, hh, 1, light, err)) return false;
+        if (!MakeFramebuffer(S.denoiseTimePass, {h.kept[k][0].view, h.kept[k][1].view, h.kept[k][2].view}, hw, hh, h.fbKept[k], err)) return false;
+    }
+    h.keptValid = false;
+    return true;
+}
+
 // What a frame is made from: when this is what it was, the picture is still.
 unsigned long long Signature(const ViewFrame& f, const std::vector<DrawItem>& items) {
     unsigned long long h = 1469598103934665603ull;
@@ -2653,6 +2711,18 @@ void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebu
     vkCmdEndRenderPass(c);
 }
 
+// One pass of the bounce light's denoiser, at the traced light's half resolution, with the post effects' layout and values.
+void DenoisePass(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebuffer framebuffer, uint32_t colours, VkPipeline pipeline, VkDescriptorSet inputs, const FxValues& values) {
+    const VkClearValue clear[3] = {};
+    BeginPass(c, pass, framebuffer, uint32_t((std::max)(t.w / 2, 1)), uint32_t((std::max)(t.h / 2, 1)), clear, colours);
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkDescriptorSet sets[2] = {inputs, t.lightSet};
+    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.fxPipelineLayout, 0, 2, sets, 0, nullptr);
+    vkCmdPushConstants(c, S.fxPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof values, &values);
+    vkCmdDraw(c, 3, 1, 0, 0);
+    vkCmdEndRenderPass(c);
+}
+
 // ---- volumes: the boxes (binding 10, rebuilt for each frame as the view moves) and their density grids (binding 11) ----
 constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 11;
 
@@ -2754,10 +2824,12 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     // a still view takes a new sample each frame: its rays turn, and the picture moves by a part of a pixel
     ViewFrame f = asked;
     const bool refining = asked.refineSamples > 1 && !items.empty();
+    // (the bounce light's denoiser keeps what it averaged in the view's history too)
+    const bool denoising = asked.denoise && S.rays && !items.empty() && (asked.bounceRays > 0 || asked.skyShadows > 0);
     History* history = nullptr;
     unsigned long long signature = 0;
     int sample = 0;
-    if (refining) {
+    if (refining || denoising) {
         while (t.histories.size() >= 8 && !t.histories.count(asked.viewKey)) {   // views come and go
             auto old = t.histories.begin();
             for (auto it = t.histories.begin(); it != t.histories.end(); ++it) if (it->second.lastUse < old->second.lastUse) old = it;
@@ -2767,6 +2839,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         }
         history = &t.histories[asked.viewKey];
         history->lastUse = t.lastUse;
+    }
+    if (refining) {
         signature = Signature(asked, items);
         if (signature != history->signature) history->count = 0;
         sample = (std::min)(history->count, asked.refineSamples - 1);
@@ -2841,6 +2915,29 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const bool smoothed = mirrors && f.smoothReflections;
     if (smoothed && !EnsureMirrored(t, err)) return false;
     lights.skyInfo[2] = smoothed ? 1.0f : 0.0f;
+    // the bounce light's denoiser: each frame's traced light is added to what the view kept (written into its set after the
+    // latest), then filtered across the picture. While a still view is refined its average takes over: from the view's second
+    // still frame on, the denoised light gives way to the traced light blurred as it is without the denoiser, all of it by
+    // the eighth, so the finished average is the same as without the denoiser (`handover`: how far that has gone).
+    const bool denoised = denoising && around;
+    const float handover = refining ? (std::min)(float(sample) / 8.0f, 1.0f) : 0.0f;
+    unsigned long long denoiseKey = 1469598103934665603ull;
+    bool continues = false;
+    if (denoised) {
+        if (!EnsureDenoise(t, *history, err)) return false;
+        // what the kept light was traced with; when that changes it starts again (a moved light or object is followed instead)
+        const float traced[6] = {f.bounceStrength, f.environmentIntensity, f.environmentRotation, bounce ? 1.0f : 0.0f, skyShadows ? float(S.skyLampCount) : 0.0f, lights.info[3]};
+        for (float v : traced) { uint32_t b; std::memcpy(&b, &v, 4); denoiseKey = (denoiseKey ^ b) * 1099511628211ull; }
+        continues = history->keptValid && history->keptKey == denoiseKey;
+        // the rays turn from frame to frame (a refined still view's frames turn them already, see noise() in scene.glsl)
+        lights.denoise[1] = sample > 0 ? 0.0f : std::fmod(float(history->keptFrames % 4096u) * 0.7548777f, 1.0f);
+        const int latest = history->keptLatest, next = 1 - latest;
+        for (uint32_t i = 0; i < 3; ++i) {
+            SetInput(t.denoiseSet[0], 2 + i, S.pointSampler, history->kept[latest][i].view);
+            SetInput(t.denoiseSet[1], i, S.pointSampler, history->kept[next][i].view);
+        }
+        for (int k = 2; k < 4; ++k) SetInput(t.denoiseSet[k], 2, S.pointSampler, history->kept[next][2].view);
+    }
     std::memcpy(t.lightBuffer.mapped, &lights, sizeof lights);   // the GPU has finished with this view's last frame
     const bool sky = S.environmentLevels > 0;
     const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -3030,11 +3127,46 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         FullScreen(t.cmd, t, S.occlusionPass, t.fbBlur, S.blurPipeline);
         stamp("ambient occlusion, contact shadows");
     }
-    if (rays && around) {
+    if (rays && around && !denoised) {
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.bouncePipeline, VK_NULL_HANDLE, true);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounceTemp, S.blurPipeline1, t.blurSet[0]);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.blurPipeline2, t.blurSet[1]);
         stamp("bounce light, sky shadows (rays)");
+    }
+    if (rays && denoised) {   // traced into bounce; over time into the view's next set; across the picture back into bounce
+        FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.bouncePipeline, VK_NULL_HANDLE, true);
+        stamp("bounce light, sky shadows (rays)");
+        const bool kept = handover < 1.0f;   // (once a still view's average has taken over, what the view kept stays as it is)
+        if (kept) {
+            FxValues before{};   // the matrices of the frame that wrote the latest set
+            std::memcpy(before.p, history->keptViewProjection, sizeof history->keptViewProjection);
+            std::memcpy(before.p[4], history->keptDepthRow, sizeof history->keptDepthRow);
+            before.p[5][0] = continues ? 1.0f : 0.0f;
+            const int next = 1 - history->keptLatest;
+            DenoisePass(t.cmd, t, S.denoiseTimePass, history->fbKept[next], 3, S.denoiseTimePipeline, t.denoiseSet[0], before);
+            history->keptLatest = next;
+            history->keptValid = true;
+            history->keptKey = denoiseKey;
+            ++history->keptFrames;
+            std::memcpy(history->keptViewProjection, viewProjection, sizeof viewProjection);
+            for (int c = 0; c < 4; ++c) history->keptDepthRow[c] = f.view[c * 4 + 2];
+        }
+        if (handover > 0.0f) {   // the traced light blurred as without the denoiser, what the average takes over to
+            FullScreen(t.cmd, t, S.bouncePass, t.fbBounceTemp, S.blurPipeline1, t.blurSet[0]);
+            FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.blurPipeline2, t.blurSet[1]);
+        }
+        if (kept) {   // steps of 1, 2, 4 and 8 pixels: the kept light (with the blurred one mixed in) -> bounceTemp -> bounce -> bounceTemp -> bounce
+            const struct { int set, out; float step, traced, share; } passes[4] = {{1, 0, 1.0f, handover, 1.0f}, {2, 1, 2.0f, 0.0f, 0.0f}, {3, 0, 4.0f, 0.0f, 0.0f}, {2, 1, 8.0f, 0.0f, 0.0f}};
+            for (const auto& p : passes) {
+                const FxValues values{{{p.step, p.traced, 1.0f - handover, p.share}}};
+                DenoisePass(t.cmd, t, S.denoiseSpacePass, t.fbSpread[p.out], 2, S.denoiseSpacePipeline, t.denoiseSet[p.set], values);
+            }
+        }
+        stamp("bounce light denoiser");
+    }
+    if (!(rays && denoised)) {   // a frame of this view without the denoiser: what it kept is out of date
+        const auto found = t.histories.find(asked.viewKey);
+        if (found != t.histories.end()) found->second.keptValid = false;
     }
     VkClearValue clear[8] = {};
     clear[3].color.float32[0] = 1.0f;   // far depth for the host
@@ -3639,6 +3771,8 @@ void InteropShutdown() {
         if (S.scatterPass) vkDestroyRenderPass(S.device, S.scatterPass, nullptr);
         for (VkPipeline p : {S.bouncePipeline, S.blurPipeline1, S.blurPipeline2, S.tracedFinalPipeline, S.reflectPipeline, S.smoothPipeline[0], S.smoothPipeline[1], S.smoothPipeline[2]}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         if (S.bouncePass) vkDestroyRenderPass(S.device, S.bouncePass, nullptr);
+        for (VkPipeline p : {S.denoiseTimePipeline, S.denoiseSpacePipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkRenderPass p : {S.denoiseTimePass, S.denoiseSpacePass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         if (S.rayPipelineLayout) vkDestroyPipelineLayout(S.device, S.rayPipelineLayout, nullptr);
         if (S.rayLayout) vkDestroyDescriptorSetLayout(S.device, S.rayLayout, nullptr);
         if (S.postLayout) vkDestroyDescriptorSetLayout(S.device, S.postLayout, nullptr);

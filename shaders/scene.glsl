@@ -26,6 +26,7 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     vec4 contact;       // contact shadows on, the two scene lights that get them (-1: none)
     vec4 sun;           // the sky's sun, if it has one: direction in the panorama, its share of the bright parts' light
     vec4 debug;         // x: the debug view, 0 none (mesh.frag: debugView)
+    vec4 denoise;       // y: how far the bounce light's rays turn this frame while they are denoised (0..1)
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
 layout(set = 1, binding = 2) uniform sampler2D panorama;         // full resolution

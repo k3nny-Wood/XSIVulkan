@@ -354,6 +354,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"BounceLight", L"Ray traced bounce light", true);
     whole(L"BounceRays", L"Rays per pixel", 8, 1, 64);
     real(L"BounceStrength", L"Strength", 1.0, 0.0, 4.0);
+    flag(L"BounceDenoise", L"Denoise (settles it and the HDR's shadows while the view moves)", true);
     flag(L"SkyShadows", L"Shadows from the HDR", true);
     whole(L"SkyShadowLights", L"Lights made of its bright parts", 32, 8, 64);
     flag(L"RayReflections", L"Ray traced reflections", true);
@@ -395,7 +396,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Still views: frames are averaged while nothing changes, which clears grain and smooths edges", {L"Refine", L"RefineSamples"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"ContactShadows", L"GroundShadow", L"GroundHeight"});
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
-    group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength"});
+    group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength", L"BounceDenoise"});
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
     group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});

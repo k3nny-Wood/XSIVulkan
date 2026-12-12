@@ -3833,6 +3833,7 @@ void MirrorEffects(ViewFrame& frame) {
     frame.bounceRays = on(L"BounceLight", true) ? int(number(L"BounceRays", 8)) : 0;
     frame.bounceStrength = float(number(L"BounceStrength", 1.0));
     frame.skyShadows = on(L"SkyShadows", true) ? int(number(L"SkyShadowLights", 32)) : 0;
+    frame.denoise = on(L"BounceDenoise", true) ? 1 : 0;
     frame.refraction = on(L"Refraction", true) ? 1 : 0;
     frame.refractionRays = on(L"RayRefraction", true) ? int(number(L"RefractionRays", 4)) : 0;
     frame.debugView = int(number(L"DebugView", 0.0));

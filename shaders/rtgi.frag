@@ -28,7 +28,8 @@ void main() {
     const float lift = scene.info.w > 0.5 ? scene.sizes.x * 0.003 : min(scene.sizes.x * 0.003, max(length(p) * 0.0015, scene.sizes.x * 2e-5));
     const vec3 wn = toWorld(n), from = (scene.inverseView * vec4(p, 1.0)).xyz + wn * lift;
     const int rays = max(int(scene.trace.z), 1);
-    const float turn = noise(gl_FragCoord.xy);
+    // (denoised, the rays turn from frame to frame even while the view moves, so that the frames averaged differ)
+    const float turn = fract(noise(gl_FragCoord.xy) + scene.denoise.y);
     // The share of the sky's bright parts that is in sight: a shadow ray towards each light made of them, aimed at a
     // different place within it from pixel to pixel (the filter after this pass evens that out).
     float share = 1.0;
