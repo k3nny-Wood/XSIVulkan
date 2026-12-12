@@ -56,7 +56,7 @@
 #pragma comment(lib, "shell32.lib")
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
-constexpr const char* const kBuildLabel = "1.3";   // the release; tools/package.py names the package after it
+constexpr const char* const kBuildLabel = "1.4";   // the release; tools/package.py names the package after it
 void Report(const std::string& text, bool append);   // defined below; shared with scene_timing.cpp
 
 namespace {
@@ -192,7 +192,7 @@ void StopRepaints() {
 PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.PutAuthor(L"XsiVulkanViewport");
     reg.PutName(L"XsiVulkanViewport");
-    reg.PutVersion(1, 3);   // (Softimage keeps only major.minor; kBuildLabel below names the release and goes into the report and the package name)
+    reg.PutVersion(1, 4);   // (Softimage keeps only major.minor; kBuildLabel below names the release and goes into the report and the package name)
     InteropSetPictureLoader([](const std::wstring& path, std::vector<uint8_t>& rgba, int& w, int& h) {      // the picture files of FX Tree image clips
         const bool ok = ImageFileRead(path, rgba, w, h);
         Log(std::string(ok ? "FX Tree image clip read: " : "FX Tree image clip NOT read (only JPEG, PNG and BMP files are): ") + XSI::CString(path.c_str()).GetAsciiString());
