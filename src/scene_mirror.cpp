@@ -100,7 +100,8 @@ struct DisplaceInput {
 
 // ICE instances: a particle whose shape refers to an object shows that object's meshes (with the object's children when
 // the reference is a branch one), placed by the particle (Sycles' way: see UploadCloud and MirrorSync's draw list)
-struct ParticleMaster { X3DObject root; std::vector<uint32_t> members; };
+// (rootGlobal: the root's KinematicState, kept so that its place can be asked for the frame being drawn, as for any object)
+struct ParticleMaster { X3DObject root; KinematicState rootGlobal; std::vector<uint32_t> members; };
 struct ParticleCopy { uint32_t master = 0; MATH::CMatrix4 local; };   // the particle's place in the cloud
 
 struct Entry {
@@ -3204,9 +3205,12 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         if (!e.global.IsValid()) e.global = e.object.GetKinematics().GetGlobal();
         const MATH::CMatrix4 cloud = haveFrame ? e.global.GetTransform(CTime(frameNow)).GetMatrix4() : e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
         std::map<uint32_t, std::vector<std::pair<uint32_t, MATH::CMatrix4>>> relative;   // by master: its meshes, placed relative to it
-        for (const auto& master : e.masters) {
+        for (auto& master : e.masters) {
             if (!master.second.root.IsValid()) continue;
-            MATH::CMatrix4 rootInverse = master.second.root.GetKinematics().GetGlobal().GetTransform().GetMatrix4();   // (asked anew: the current place)
+            // the root at the same frame as its members and the cloud (asked without a time it can still give the frame before)
+            KinematicState& rootGlobal = master.second.rootGlobal;
+            if (!rootGlobal.IsValid()) rootGlobal = master.second.root.GetKinematics().GetGlobal();
+            MATH::CMatrix4 rootInverse = haveFrame ? rootGlobal.GetTransform(CTime(frameNow)).GetMatrix4() : master.second.root.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
             if (!rootInverse.InvertInPlace()) continue;
             auto& list = relative[master.first];
             for (uint32_t member : master.second.members) {
