@@ -78,7 +78,26 @@ struct FrameExport {
     float view[16] = {}, projection[16] = {};
     std::wstring file;
 } g_export;
-struct ExportTarget { GLuint framebuffer = 0, buffers[2] = {0, 0}; int width = 0, height = 0; } g_exportTarget;
+// the framebuffer the export draws into, one per OpenGL context: framebuffer objects are not shared between contexts, so
+// one made while another view's context was current means nothing (or something else) in this one
+struct ExportTarget { HGLRC context{}; GLuint framebuffer = 0, buffers[2] = {0, 0}; int width = 0, height = 0; };
+std::vector<ExportTarget> g_exportTargets;
+ExportTarget& ExportTargetFor(HGLRC context) {
+    for (ExportTarget& t : g_exportTargets) if (t.context == context) return t;
+    g_exportTargets.push_back({});
+    g_exportTargets.back().context = context;
+    return g_exportTargets.back();
+}
+// deletes the export framebuffers of the current context (those of other contexts cannot be deleted from here: they are let go)
+void ReleaseExportTargets() {
+    const HGLRC current = wglGetCurrentContext();
+    for (ExportTarget& t : g_exportTargets)
+        if (current && t.context == current && t.framebuffer && glDeleteFramebuffers && glDeleteRenderbuffers) {
+            glDeleteFramebuffers(1, &t.framebuffer);
+            glDeleteRenderbuffers(2, t.buffers);
+        }
+    g_exportTargets.clear();
+}
 
 // XsiVkStats: where the time of each redraw goes, and how often redraws really happen.
 struct Bucket { int redraws = 0; double sync = 0, render = 0, overlay = 0; };
@@ -247,6 +266,7 @@ PLUGIN_EXPORT XSI::CStatus XSIUnloadPlugin(const XSI::PluginRegistrar&) {
     MegascansStopLink();
     RenderStallRemove();
     MirrorReset();
+    ReleaseExportTargets();
     InteropShutdown();
     return XSI::CStatus::OK;
 }
@@ -457,7 +477,7 @@ void RenderExport(const std::vector<DrawItem>& items) {
     glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);   // (the view's background)
     glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
     const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-    ExportTarget& t = g_exportTarget;
+    ExportTarget& t = ExportTargetFor(wglGetCurrentContext());
     if (!t.framebuffer || t.width != w || t.height != h) {
         if (t.framebuffer) { glDeleteFramebuffers(1, &t.framebuffer); glDeleteRenderbuffers(2, t.buffers); }
         glGenFramebuffers(1, &t.framebuffer);
