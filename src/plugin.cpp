@@ -28,6 +28,7 @@
 #include <xsi_progressbar.h>
 #include <xsi_matrix4.h>
 #include <xsi_transformation.h>
+#include <xsi_time.h>
 #include <shlobj.h>
 #include <cmath>
 #include "gl_api.h"
@@ -862,14 +863,15 @@ XSI::CValue ValueOf(const wchar_t* name) {
     return p.IsValid() ? p.GetValue() : XSI::CValue();
 }
 
-// the camera's view and projection (OpenGL, column major) for a picture of width x height, as Softimage renders it
-bool CameraMatrices(const XSI::X3DObject& camera, int width, int height, float view[16], float projection[16]) {
+// the camera's view and projection (OpenGL, column major) for a picture of width x height, as Softimage renders it at
+// `frame` (asked for that frame: right after the frame is set in a command, the current place can still be the frame before)
+bool CameraMatrices(const XSI::X3DObject& camera, double frame, int width, int height, float view[16], float projection[16]) {
     const XSI::Primitive lens = camera.GetActivePrimitive();
     if (!lens.IsValid()) return false;
-    XSI::MATH::CMatrix4 place = camera.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), inverse;
+    XSI::MATH::CMatrix4 place = camera.GetKinematics().GetGlobal().GetTransform(XSI::CTime(frame)).GetMatrix4(), inverse;
     if (!inverse.Invert(place)) return false;
     for (short r = 0; r < 4; ++r) for (short c = 0; c < 4; ++c) view[r * 4 + c] = float(inverse.GetValue(r, c));
-    auto number = [&](const wchar_t* name, double fallback) { const XSI::CValue v = lens.GetParameterValue(name); return v.IsEmpty() ? fallback : double(v); };
+    auto number = [&](const wchar_t* name, double fallback) { const XSI::CValue v = lens.GetParameterValue(name, frame); return v.IsEmpty() ? fallback : double(v); };
     const double aspect = double(width) / double(height), nearest = number(L"near", 0.1), farthest = number(L"far", 32768.0);
     std::fill(projection, projection + 16, 0.0f);
     if (LONG(number(L"proj", 1.0)) == 0) {   // orthographic: Ortho Height is the picture's height
@@ -966,7 +968,7 @@ PLUGIN_EXPORT XSI::CStatus XsiVkRenderFrames_Execute(XSI::CRef&) {
         g_export = FrameExport{};
         g_export.width = width; g_export.height = height; g_export.samples = samples;
         g_export.file = folder + L"\\" + name + number;
-        if (!CameraMatrices(camera, width, height, g_export.view, g_export.projection)) { failure = "the camera's place could not be read"; break; }
+        if (!CameraMatrices(camera, double(frame), width, height, g_export.view, g_export.projection)) { failure = "the camera's place could not be read"; break; }
         // (Softimage tells of the frame change only after this command: the view is told here)
         MirrorSceneChanged(frame == first ? MirrorChange(kTimeChanged | kValueChanged | kListChanged) : kTimeChanged);
         g_export.armed = true;
