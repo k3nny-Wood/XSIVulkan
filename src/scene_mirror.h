@@ -43,6 +43,10 @@ bool MirrorCamera(const float viewMatrix[16], const float projection[16], int he
 // and the 16 numbers of its place.
 std::string MirrorInstanceReport();
 
+// XsiVkStats: time the parts of reading the scene, and tell the averages
+void MirrorPhasesOn(bool on);
+std::string MirrorPhaseText();
+
 // Diagnostic: while on, each redraw whose selection or mesh state differs from the one before is written to the report.
 void MirrorTraceToggle();
 

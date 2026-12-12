@@ -1,5 +1,8 @@
 #include <windows.h>
+#include <oleauto.h>
+#pragma comment(lib, "oleaut32.lib")   // (VariantInit and the like: ShapeFollowsTime)
 #include <xsi_application.h>
+#include <xsi_comapihandler.h>
 #include <xsi_bitarray.h>
 #include <xsi_clusterproperty.h>
 #include <xsi_geometry.h>
@@ -119,6 +122,21 @@ struct Entry {
     bool deforming = false;     // its points moved at the last frame change (skin, envelope, shapes...): motion blur reads them a little later too
     bool hasLater = false;      // the renderer has those later points
     bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
+    // nothing makes its shape change with time (ShapeFollowsTime): a frame change reads it only now and then, in case
+    bool timeFixed = false;
+    bool classify = true;       // ... to be asked again at its next read
+};
+
+// XsiVkStats: where the time of reading the scene goes (milliseconds summed over the syncs counted)
+enum Phase { kSettings, kListCheck, kMaterials, kMeshes, kGeometry, kPositions, kMeshRest, kIsolation, kDrawList, kPhases };
+const char* const kPhaseNames[kPhases] = {"settings", "list check", "materials", "meshes (all)", "  geometry", "  points", "  rest", "isolation", "draw list"};
+struct PhaseTimes { bool on = false; int syncs = 0; long meshesRead = 0; double ms[kPhases] = {}; } g_phases;
+double PhaseNow() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+struct PhaseTimer {   // adds the time from here to the end of the scope (or to the next Lap) to a phase
+    Phase phase; double start;
+    explicit PhaseTimer(Phase p) : phase(p), start(g_phases.on ? PhaseNow() : 0.0) {}
+    void Lap(Phase next) { if (g_phases.on) { const double now = PhaseNow(); g_phases.ms[phase] += now - start; start = now; } phase = next; }
+    ~PhaseTimer() { if (g_phases.on) g_phases.ms[phase] += PhaseNow() - start; }
 };
 
 // what true displacement is allowed: the viewport's settings, and Cycles' own displacement method
@@ -2038,6 +2056,106 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
 }
 
 // Motion blur of a deforming mesh: where its points will be at the shutter time the camera and objects are read at (MirrorSync).
+// --- whether a mesh's shape can change with time alone ---
+// The C++ ConstructionHistory class is not implemented: the operators are listed through the object model, with plain
+// COM calls (each reference released here).
+struct Dispatch {
+    IDispatch* p = nullptr;
+    Dispatch() = default;
+    explicit Dispatch(IDispatch* q) : p(q) {}
+    Dispatch(const Dispatch&) = delete;
+    Dispatch& operator=(const Dispatch&) = delete;
+    ~Dispatch() { if (p) p->Release(); }
+    // a property or a method with at most one argument; false if it failed
+    bool Get(const wchar_t* name, VARIANT& out, const VARIANT* argument = nullptr) const {
+        VariantInit(&out);
+        if (!p) return false;
+        DISPID id = 0;
+        LPOLESTR n = const_cast<LPOLESTR>(name);
+        if (FAILED(p->GetIDsOfNames(IID_NULL, &n, 1, LOCALE_USER_DEFAULT, &id))) return false;
+        VARIANT arg;
+        if (argument) arg = *argument;
+        DISPPARAMS params{argument ? &arg : nullptr, nullptr, argument ? 1u : 0u, 0};
+        return SUCCEEDED(p->Invoke(id, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET | DISPATCH_METHOD, &params, &out, nullptr, nullptr));
+    }
+    Dispatch* Object(const wchar_t* name, const VARIANT* argument = nullptr) const {   // (new, owned by the caller; null if none)
+        VARIANT v;
+        if (!Get(name, v, argument)) return nullptr;
+        IDispatch* d = nullptr;
+        if (v.vt == VT_DISPATCH && v.pdispVal) { d = v.pdispVal; d->AddRef(); }
+        VariantClear(&v);
+        return d ? new Dispatch(d) : nullptr;
+    }
+    std::wstring Text(const wchar_t* name) const {
+        VARIANT v;
+        std::wstring s;
+        if (Get(name, v) && SUCCEEDED(VariantChangeType(&v, &v, 0, VT_BSTR)) && v.bstrVal) s = v.bstrVal;
+        VariantClear(&v);
+        return s;
+    }
+    long Number(const wchar_t* name, long fallback) const {
+        VARIANT v;
+        long n = fallback;
+        if (Get(name, v) && SUCCEEDED(VariantChangeType(&v, &v, 0, VT_I4))) n = v.lVal;
+        VariantClear(&v);
+        return n;
+    }
+};
+
+// One operator of the stack: whether its result can change with time when nothing of it is animated. Markers and the
+// primitive's own generator cannot; an ICE tree can (it may read the time), and so can any operator reading something
+// that is not part of the mesh: a deformer, a bone (an envelope), a simulation, the object's own transform (bend, twist...).
+bool OperatorFollowsTime(const Dispatch& op, const std::wstring& own) {
+    const std::wstring type = op.Text(L"Type");
+    if (type == L"geom" || (type.size() > 6 && type.compare(type.size() - 6, 6, L"marker") == 0)) return false;
+    if (type.empty() || type == L"ICETree") return true;
+    std::unique_ptr<Dispatch> ports(op.Object(L"InputPorts"));
+    if (!ports) return true;
+    const long count = ports->Number(L"Count", -1);
+    if (count < 0) return true;
+    for (long i = 0; i < count; ++i) {
+        VARIANT index; VariantInit(&index); index.vt = VT_I4; index.lVal = i;
+        std::unique_ptr<Dispatch> port(ports->Object(L"Item", &index));
+        if (!port) return true;
+        std::unique_ptr<Dispatch> target(port->Object(L"Target2"));
+        if (!target) return true;
+        const std::wstring name = target->Text(L"FullName");
+        if (name.compare(0, own.size(), own) != 0 || name.find(L".kine.") != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+bool ShapeFollowsTime(const X3DObject& o) {
+    const Primitive prim = o.GetActivePrimitive();
+    if (!prim.IsValid() || prim.IsAnimated(siAnySource, false)) return true;   // (its operators' parameters count too)
+    const CComAPIHandler primCom(prim.GetRef());
+    const CComAPIHandler history(primCom.GetProperty(L"ConstructionHistory"));
+    const Dispatch stack((IDispatch*)(CValue::siPtrType)history.GetRef());   // (the pointer given is counted: released here)
+    if (!stack.p) return true;
+    VARIANT result;
+    if (!stack.Get(L"_NewEnum", result)) {   // (the enumerator has no name in some type libraries: its number then)
+        VariantInit(&result);
+        DISPPARAMS none{};
+        if (FAILED(stack.p->Invoke(DISPID_NEWENUM, IID_NULL, LOCALE_USER_DEFAULT, DISPATCH_PROPERTYGET | DISPATCH_METHOD, &none, &result, nullptr, nullptr))) return true;
+    }
+    IEnumVARIANT* items = nullptr;
+    const bool enumerable = (result.vt == VT_UNKNOWN || result.vt == VT_DISPATCH) && result.punkVal && SUCCEEDED(result.punkVal->QueryInterface(IID_IEnumVARIANT, (void**)&items));
+    VariantClear(&result);
+    if (!enumerable || !items) return true;
+    const std::wstring own = std::wstring(o.GetFullName().GetWideString()) + L".";
+    bool follows = false;
+    for (int guard = 0; !follows && guard < 1000; ++guard) {
+        VARIANT item; VariantInit(&item);
+        ULONG got = 0;
+        if (items->Next(1, &item, &got) != S_OK || got != 1) break;
+        if (item.vt == VT_DISPATCH && item.pdispVal) { item.pdispVal->AddRef(); follows = OperatorFollowsTime(Dispatch(item.pdispVal), own); }
+        else follows = true;
+        VariantClear(&item);
+    }
+    items->Release();
+    return follows;
+}
+
 bool MotionLaterTime(double& when);
 bool ReadLater(uint32_t id, Entry& e, long vertices, long nodes, std::string& err) {
     double when = 0.0;
@@ -2067,6 +2185,8 @@ bool ForgetLater(uint32_t id, Entry& e, std::string& err) {
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false, bool watchUvs = false) {
     if (IsCloud(e.object)) return UploadCloud(id, e, topology, err, onlyIfMoved);
     if (IsSurface(e.object)) return UploadSurface(id, e, topology, err, onlyIfMoved);
+    if (g_phases.on) ++g_phases.meshesRead;
+    PhaseTimer timer(kGeometry);
     const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
     if (!mesh.IsValid()) return true;
     if (topology || !e.uploaded) e.subdivision = SubdivisionOf(e.object);   // a change of the level arrives as a value change
@@ -2075,6 +2195,7 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
     const long vertices = acc.GetVertexCount(), triangles = acc.GetTriangleCount(), nodes = acc.GetNodeCount();
     if (!e.uploaded || vertices != e.vertexCount || triangles != e.triangleCount || nodes != e.nodeCount) topology = true;
 
+    timer.Lap(kPositions);
     CDoubleArray positions;
     acc.GetVertexPositions(positions);
     const unsigned long long hash = Hash(positions);
@@ -2083,8 +2204,15 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         for (LONG i = 3; i + 2 < positions.GetCount(); i += 3)
             for (int k = 0; k < 3; ++k) { const float v = float(positions[i + k]); e.low[k] = (std::min)(e.low[k], v); e.high[k] = (std::max)(e.high[k], v); }
     }
+    timer.Lap(kMeshRest);
     CRefArray uvSets = acc.GetUVs();
     const bool pointsMoved = e.uploaded && !topology && hash != e.positionsHash;
+    if (e.classify || !e.uploaded) { e.classify = false; e.timeFixed = !ShapeFollowsTime(e.object); }
+    else if (pointsMoved && onlyIfMoved && e.timeFixed) {   // one of the checks in turn: something moves it after all
+        e.timeFixed = false;
+        static int told = 0;
+        if (told < 10) { ++told; Report(std::string("mesh ") + e.object.GetName().GetAsciiString() + " changes shape with time though nothing seemed to animate it: it is read at every frame now\n", true); }
+    }
     if (onlyIfMoved && !topology && hash == e.positionsHash) {
         if (e.deforming) { e.deforming = false; if (!ForgetLater(id, e, err)) return false; }   // it stands still now
         if (!watchUvs) return true;
@@ -2352,6 +2480,7 @@ bool Rescan(std::string& err) {
         e.visibility = VisibilityOf(o);
         e.hideMaster = HideMasterOf(o);
         e.name = std::wstring(o.GetFullName().GetWideString()) + L".";
+        e.classify = true;   // (a new object may deform it: a bone for an envelope, say)
     }
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
         if (present.count(it->first)) { ++it; continue; }
@@ -2389,6 +2518,11 @@ bool Update(int what, std::string& err) {
     const bool value = (what & kValueChanged) != 0;
     if (value) g_materials.clear();
     MarkInstanced();
+    // a frame change reads a mesh whose shape nothing animates only once in kCheckEvery frames (each frame other ones)
+    constexpr unsigned kCheckEvery = 16;
+    static unsigned turn = 0;
+    ++turn;
+    unsigned index = 0;
     for (auto& m : g_meshes) {
         Entry& e = m.second;
         if (!e.object.IsValid()) continue;
@@ -2396,7 +2530,9 @@ bool Update(int what, std::string& err) {
         if (!e.visible && !e.instanced) continue;
         // a parameter change may have rewired triangles, UVs or materials; a frame change only moves points
         const bool everything = value || e.changed;
+        if (e.changed) e.classify = true;   // (an operator may have come or gone, or its parameters been animated)
         e.changed = false;
+        if (!everything && e.timeFixed && e.uploaded && (index++ + turn) % kCheckEvery != 0) continue;
         if (!Upload(m.first, e, everything, err, !everything)) return false;
     }
     return true;
@@ -2644,6 +2780,8 @@ bool SameMatrix(const float a[16], const float b[16]) {
 }  // namespace
 
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
+    if (g_phases.on) ++g_phases.syncs;
+    PhaseTimer timer(kSettings);
     g_motion = ReadMotion();
     const auto t0 = std::chrono::steady_clock::now();
     g_released = false;
@@ -2654,7 +2792,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         g_reset = false;
         g_cardFailed = false;
     }
+    timer.Lap(kListCheck);
     if (!(g_pending & kListChanged) && ListIsStale()) g_pending |= kListChanged;
+    timer.Lap(kSettings);
     {
         const DisplaceSettings now = ReadDisplace();
         bool colours = true;
@@ -2689,10 +2829,13 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_pending = 0;
     // whatever way this ends, the pictures asked for here are in place before anything is drawn or cleared
     struct Pictures { ~Pictures() { FinishPictures(); } } pictures;
+    timer.Lap(kMaterials);
     if (CurvesChanged()) g_materialsChanged = true;
     if (g_materialsChanged && !(what & (kListChanged | kValueChanged))) RefreshMaterials();
     g_materialsChanged = false;
     MarkChanged();
+    timer.Lap(kMeshes);
+    const double meshesStart = g_phases.on ? PhaseNow() : 0.0;
     const bool full = (what & kListChanged) != 0;
     if (full) {
         *work = "rescan";
@@ -2718,6 +2861,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             if (!SplitMesh(m.first, e, false, err)) return false;
         }
     FinishPictures();
+    // (the sub-phases inside were counted twice: "meshes" is the whole, the indented ones its parts)
+    if (g_phases.on) { g_phases.ms[kMeshes] += PhaseNow() - meshesStart; timer.start = PhaseNow(); }
+    timer.phase = kIsolation;
     if (g_trace) Trace(what != 0);
     g_leftOut.clear();
     if (leftOut) {
@@ -2731,6 +2877,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         }
         g_leftOut = leftOut(candidates);
     }
+    timer.Lap(kDrawList);
     items.clear();
     g_volumeItems.clear();
     long vertices = 0, triangles = 0;
@@ -2801,6 +2948,22 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         Report(line, true);
     }
     return true;
+}
+
+void MirrorPhasesOn(bool on) { g_phases = PhaseTimes{}; g_phases.on = on; }
+
+std::string MirrorPhaseText() {
+    if (!g_phases.syncs) return std::string();
+    size_t fixed = 0;
+    for (const auto& m : g_meshes) fixed += m.second.timeFixed ? 1 : 0;
+    std::string text = "reading the scene, average ms per redraw (" + std::to_string(g_phases.meshesRead / g_phases.syncs) + " meshes read each; " + std::to_string(fixed) + " of " +
+                       std::to_string(g_meshes.size()) + " meshes do not change shape with time, and are read at a frame change only now and then):\n";
+    for (int p = 0; p < kPhases; ++p) {
+        char line[96];
+        snprintf(line, sizeof line, "  %-14s %8.2f\n", kPhaseNames[p], g_phases.ms[p] / g_phases.syncs);
+        text += line;
+    }
+    return text;
 }
 
 std::string MirrorInstanceReport() {

@@ -650,13 +650,16 @@ PLUGIN_EXPORT XSI::CStatus XsiVkStats_Execute(XSI::CRef&) {
     if (!g_stats.on) {
         g_stats = Stats{}; g_stats.on = true;
         InteropSetGpuTiming(true);   // the GPU time of each pass, from timestamps, over the same frames
+        MirrorPhasesOn(true);
         Report("redraw statistics ON: use the XsiVulkan view, then run XsiVkStats again\n", true);
     }
     else {
         g_stats.on = false;
         const std::string gpu = InteropGpuTimes();
         InteropSetGpuTiming(false);
-        Report(StatsText() + gpu, true);
+        const std::string phases = MirrorPhaseText();
+        MirrorPhasesOn(false);
+        Report(StatsText() + phases + gpu, true);
     }
     return XSI::CStatus::OK;
 }
