@@ -1148,27 +1148,72 @@ bool BuildImage(Target& t, int i, std::string& err) {
 // The AMD OpenGL driver (seen in a crash dump: atio6axx.dll, a worker thread writing to address 0 while the render thread sat in
 // glWaitSemaphoreEXT) does not survive the Vulkan <-> OpenGL semaphores. There the two sides are ordered on the CPU instead:
 // Vulkan's frame is waited for after its submit, and OpenGL finishes with the pictures (glFinish) before Vulkan may overwrite them.
-// XSIVK_GL_SEMAPHORES=1 forces the semaphores on, =0 forces them off (decided once, with a current OpenGL context).
+// XSIVK_INTEROP=semaphores|cpu|copy forces a mode (XSIVK_GL_SEMAPHORES=1/0, the older switch, still works).
+// Which GPU it is comes from the Vulkan device that matched the OpenGL context's UUID (PCI vendor 0x1002 is AMD), not from a substring of
+// GL_VENDOR: "ati" is inside "NVIDIA Corporation" and "Intel Corporation", which sent both down the host copy. The decision is kept once
+// that device is known; before it (the report's first line) the OpenGL vendor, matched by whole words, gives a provisional answer.
 int g_skipped = 0;
 int g_semaphoreMode = -1;   // -1 not decided; 0 CPU ordering (shared memory, no semaphores); 1 shared memory + semaphores; 2 host copy (no sharing at all)
 std::string g_semaphoreWhy;
-void DecideInterop() {
-    if (g_semaphoreMode >= 0) return;
+constexpr uint32_t kAmdVendorId = 0x1002;
+
+std::string Hex(uint32_t v) {
+    const char* digits = "0123456789abcdef";
+    std::string s;
+    do { s.insert(s.begin(), digits[v & 15]); v >>= 4; } while (v);
+    return "0x" + s;
+}
+
+// whole words only: "ATI Technologies Inc.", "AMD", "Advanced Micro Devices, Inc."
+bool AmdGlVendor(std::string v) {
+    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (v.rfind("ati technologies", 0) == 0 || v.find("advanced micro devices") != std::string::npos) return true;
+    for (size_t p = v.find("amd"); p != std::string::npos; p = v.find("amd", p + 1)) {
+        const bool before = p == 0 || !std::isalnum(static_cast<unsigned char>(v[p - 1]));
+        const bool after = p + 3 >= v.size() || !std::isalnum(static_cast<unsigned char>(v[p + 3]));
+        if (before && after) return true;
+    }
+    return false;
+}
+
+// the device picked in InitVulkan: its PCI vendor, and the driver when the device is Vulkan 1.2 (VkPhysicalDeviceDriverProperties)
+bool AmdVulkanDevice(std::string& what) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(S.physical, &props);
+    what = std::string(props.deviceName) + ", vendor " + Hex(props.vendorID);
+    bool amdDriver = false;
+    if (props.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(S.physical, &p2);
+        what += std::string(", driver ") + driver.driverName + " (id " + std::to_string(int(driver.driverID)) + ")";
+        amdDriver = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+    }
+    return props.vendorID == kAmdVendorId || amdDriver;
+}
+
+int InteropMode() {
+    if (g_semaphoreMode >= 0) return g_semaphoreMode;
     const char* forced = std::getenv("XSIVK_INTEROP");           // semaphores | cpu | copy
     const char* old = std::getenv("XSIVK_GL_SEMAPHORES");        // 1 | 0 (the first experimental build)
+    const std::string f = forced ? forced : (old ? (old[0] == '1' ? "semaphores" : "cpu") : "");
+    if (f == "semaphores") { g_semaphoreWhy = "shared memory with OpenGL semaphores (forced)"; return g_semaphoreMode = 1; }
+    if (f == "cpu") { g_semaphoreWhy = "shared memory, ordered on the CPU, no OpenGL semaphores (forced)"; return g_semaphoreMode = 0; }
+    if (f == "copy") { g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (forced)"; return g_semaphoreMode = 2; }
     const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
-    std::string v = vendor ? vendor : "";
-    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
-    const bool amd = v.find("ati") != std::string::npos || v.find("amd") != std::string::npos || v.find("advanced micro") != std::string::npos;
-    std::string f = forced ? forced : (old ? (old[0] == '1' ? "semaphores" : "cpu") : "");
-    if (f == "semaphores") { g_semaphoreMode = 1; g_semaphoreWhy = "shared memory with OpenGL semaphores (forced)"; }
-    else if (f == "cpu") { g_semaphoreMode = 0; g_semaphoreWhy = "shared memory, ordered on the CPU, no OpenGL semaphores (forced)"; }
-    else if (f == "copy") { g_semaphoreMode = 2; g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (forced)"; }
-    else if (amd) { g_semaphoreMode = 2; g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (AMD OpenGL driver: " + std::string(vendor ? vendor : "") + "); an unchanged picture is not redrawn"; }
-    else { g_semaphoreMode = 1; g_semaphoreWhy = "shared memory with OpenGL semaphores"; }
+    const std::string glVendor = vendor ? vendor : "(none: no current OpenGL context)";
+    std::string device;
+    const bool known = S.physical != VK_NULL_HANDLE;
+    const bool amd = known ? AmdVulkanDevice(device) : AmdGlVendor(glVendor);
+    const std::string seen = known ? device + "; OpenGL " + glVendor : "OpenGL " + glVendor + ", provisional until the Vulkan device is picked";
+    const int mode = amd ? 2 : 1;
+    g_semaphoreWhy = amd ? "host copy: the picture goes through system memory, nothing is shared with OpenGL (AMD: " + seen + "); an unchanged picture is not redrawn"
+                         : "shared memory with OpenGL semaphores (" + seen + ")";
+    if (known) g_semaphoreMode = mode;
+    return mode;
 }
-bool UseGlSemaphores() { DecideInterop(); return g_semaphoreMode == 1; }
-bool UseHostCopy() { DecideInterop(); return g_semaphoreMode == 2; }
+bool UseGlSemaphores() { return InteropMode() == 1; }
+bool UseHostCopy() { return InteropMode() == 2; }
 // XSIVK_COPY_LAG=1: a frame shows the picture of the one before (no waiting for Vulkan inside the frame; one frame late while the view moves)
 bool CopyLag() { static const bool lag = [] { const char* v = std::getenv("XSIVK_COPY_LAG"); return v && v[0] == '1'; }(); return lag; }
 

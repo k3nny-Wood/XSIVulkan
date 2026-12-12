@@ -387,6 +387,8 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         static bool syncReported = false;
         if (ok && !syncReported) { syncReported = true; Report(std::string("--- first frame about to start ---\nbuild          ") + kBuildLabel + "\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
         ok = ok && InteropRender(f, items, err);
+        static bool syncConfirmed = false;   // the line above may be provisional (no Vulkan device yet): this one is what the device decided
+        if (ok && !syncConfirmed) { syncConfirmed = true; Report("sync (device)  " + InteropSyncMode() + "\n", true); }
         // the first further frame waits a moment, so that a view in motion is left alone
         if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
         // a volume's density comes from nodes whose sliders Softimage reports only when they are let go: while a button is held the view is read again
