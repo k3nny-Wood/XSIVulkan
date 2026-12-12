@@ -125,11 +125,12 @@ struct Entry {
     // nothing makes its shape change with time (ShapeFollowsTime): a frame change reads it only now and then, in case
     bool timeFixed = false;
     bool classify = true;       // ... to be asked again at its next read
+    KinematicState global;      // where it is in the scene (kept, and asked for the current frame: see MirrorSync)
 };
 
 // XsiVkStats: where the time of reading the scene goes (milliseconds summed over the syncs counted)
-enum Phase { kSettings, kListCheck, kMaterials, kMeshes, kGeometry, kPositions, kMeshRest, kIsolation, kDrawList, kPhases };
-const char* const kPhaseNames[kPhases] = {"settings", "list check", "materials", "meshes (all)", "  geometry", "  points", "  rest", "isolation", "draw list"};
+enum Phase { kSettings, kListCheck, kMaterials, kMeshes, kGeometry, kPositions, kMeshRest, kIsolation, kDrawList, kTransforms, kPhases };
+const char* const kPhaseNames[kPhases] = {"settings", "list check", "materials", "meshes (all)", "  geometry", "  points", "  rest", "isolation", "draw list (all)", "  transforms"};
 struct PhaseTimes { bool on = false; int syncs = 0; long meshesRead = 0; double ms[kPhases] = {}; } g_phases;
 double PhaseNow() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 struct PhaseTimer {   // adds the time from here to the end of the scope (or to the next Lap) to a phase
@@ -2481,6 +2482,7 @@ bool Rescan(std::string& err) {
         e.hideMaster = HideMasterOf(o);
         e.name = std::wstring(o.GetFullName().GetWideString()) + L".";
         e.classify = true;   // (a new object may deform it: a bone for an envelope, say)
+        e.global = KinematicState();   // (asked for again at the next draw)
     }
     for (auto it = g_meshes.begin(); it != g_meshes.end();) {
         if (present.count(it->first)) { ++it; continue; }
@@ -2782,6 +2784,15 @@ bool SameMatrix(const float a[16], const float b[16]) {
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating, const MirrorFilter& leftOut) {
     if (g_phases.on) ++g_phases.syncs;
     PhaseTimer timer(kSettings);
+    // the current frame: objects' places are asked for it (the parameter is kept: looking it up is slow)
+    static Parameter current;
+    if (!current.IsValid()) {
+        const Property pc(Application().GetActiveProject().GetProperties().GetItem(L"Play Control"));
+        if (pc.IsValid()) current = pc.GetParameters().GetItem(L"current");
+    }
+    const CValue nowValue = current.IsValid() ? current.GetValue() : CValue();
+    const bool haveFrame = !nowValue.IsEmpty();
+    const double frameNow = haveFrame ? double(nowValue) : 1.0;
     g_motion = ReadMotion();
     const auto t0 = std::chrono::steady_clock::now();
     g_released = false;
@@ -2882,12 +2893,12 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_volumeItems.clear();
     long vertices = 0, triangles = 0;
     size_t meshes = 0;
-    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const X3DObject* mover = nullptr) {
+    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const KinematicState* mover = nullptr) {
         DrawItem d{};
         d.mesh = id;
         Columns(matrix, d.model);
         if (g_motion.on && mover) {   // where the object will be a little later
-            Columns(mover->GetKinematics().GetGlobal().GetTransform(CTime(g_motion.frame + g_motion.later)).GetMatrix4(), d.modelLater);
+            Columns(mover->GetTransform(CTime(g_motion.frame + g_motion.later)).GetMatrix4(), d.modelLater);
             d.moving = !SameMatrix(d.model, d.modelLater);
         }
         bool volumeKept = false;
@@ -2926,8 +2937,18 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         vertices += e.vertexCount; triangles += e.triangleCount;
     };
     for (auto& m : g_meshes) {
-        const Entry& e = m.second;
-        if (e.visible && e.uploaded && e.object.IsValid() && !g_leftOut.count(m.first)) add(m.first, e, e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), std::addressof(e.object));
+        Entry& e = m.second;
+        if (!e.visible || !e.uploaded || !e.object.IsValid() || g_leftOut.count(m.first)) continue;
+        MATH::CMatrix4 matrix;
+        {
+            PhaseTimer transform(kTransforms);   // (a part of "draw list")
+            // A KinematicState kept from an earlier frame still gives the place of then, unless asked for a time; asked for
+            // the current frame it gives what XSI shows (an animated object moved without a key too). Asking anew for
+            // the state each frame is ten times slower.
+            if (!e.global.IsValid()) e.global = e.object.GetKinematics().GetGlobal();
+            matrix = haveFrame ? e.global.GetTransform(CTime(frameNow)).GetMatrix4() : e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+        }
+        add(m.first, e, matrix, std::addressof(e.global));
     }
     // what the instances show: the same meshes, each at the place its instance gives it
     for (const auto& i : g_instances) {
