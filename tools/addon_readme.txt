@@ -16,7 +16,8 @@ INSTALL
 USE
   In a view's display mode menu choose Realtime Shaders > XsiVulkan. Meshes are drawn by the add-on; Softimage still
   draws the grid, selection wireframe, manipulators, nulls, curves, bones and cameras. The add-on's menu
-  (Vulkan View Options) opens the environment, post effect and effect settings. The full feature list is in the
+  (Vulkan View Options) opens the environment, post effect and effect settings, and renders animation frames to
+  PNG files and an MP4 (the video needs ffmpeg on PATH). The full feature list is in the
   README at the address below.
 
   If nothing shows, look at %TEMP%\XSI_Temp_<process id>\xsivk_report.txt (it is also logged in the Script Editor).
@@ -28,7 +29,8 @@ REMOVE
 GOOD TO KNOW
   - No Softimage file is changed. Scenes keep their settings in properties on the scene root (XsiVk...); a scene
     opened without the add-on simply ignores them.
-  - Only polygon meshes and NURBS surfaces are drawn by the add-on. Everything else is drawn by Softimage on top.
+  - The add-on draws polygon meshes, NURBS surfaces, hair, ICE particles, ICE strands, ICE instances and model
+    instances. Everything else is drawn by Softimage on top.
   - Provided as is, without warranty. Please report what looks wrong.
 
 Source: https://github.com/k3nny-Wood/XSIVulkan

@@ -90,7 +90,16 @@ typedef struct __GLsync* GLsync;
     X(glDeleteBuffers, void, (GLsizei, const GLuint*)) \
     X(glFenceSync, GLsync, (GLenum, GLuint)) \
     X(glClientWaitSync, GLenum, (GLsync, GLuint, GLuint64)) \
-    X(glDeleteSync, void, (GLsync))
+    X(glDeleteSync, void, (GLsync)) \
+    X(glGenFramebuffers, void, (GLsizei, GLuint*)) \
+    X(glDeleteFramebuffers, void, (GLsizei, const GLuint*)) \
+    X(glBindFramebuffer, void, (GLenum, GLuint)) \
+    X(glCheckFramebufferStatus, GLenum, (GLenum)) \
+    X(glGenRenderbuffers, void, (GLsizei, GLuint*)) \
+    X(glDeleteRenderbuffers, void, (GLsizei, const GLuint*)) \
+    X(glBindRenderbuffer, void, (GLenum, GLuint)) \
+    X(glRenderbufferStorage, void, (GLenum, GLenum, GLsizei, GLsizei)) \
+    X(glFramebufferRenderbuffer, void, (GLenum, GLenum, GLenum, GLuint))
 
 #define GL_API_DECL(name, ret, args) typedef ret(APIENTRY* name##_fn) args; extern name##_fn name;
 GL_API_LIST(GL_API_DECL)

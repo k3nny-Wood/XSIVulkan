@@ -506,6 +506,56 @@ PLUGIN_EXPORT CStatus XsiVkPostEffects_DefineLayout(CRef& in_context) {
 PLUGIN_EXPORT CStatus XsiVkPostSettings_Init(CRef&) { return CStatus::OK; }
 PLUGIN_EXPORT CStatus XsiVkPostSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkPostEffects", L"MotionPosition"); }
 
+// ---- rendering the Vulkan view to files (XsiVkRenderFrames), kept on the scene root and saved with the scene ----
+PLUGIN_EXPORT CStatus XsiVkRenderFrames_Define(CRef& in_context) {
+    Context context(in_context);
+    CustomProperty property(context.GetSource());
+    Parameter p;
+    CRef from;
+    LONG start = 1, end = 100;
+    if (from.Set(L"Passes.RenderOptions.FrameStart") == CStatus::OK) start = LONG(Parameter(from).GetValue());
+    if (from.Set(L"Passes.RenderOptions.FrameEnd") == CStatus::OK) end = LONG(Parameter(from).GetValue());
+    property.AddParameter(L"Start", CValue::siInt4, siPersistable, L"First frame", L"", start, -100000, 100000, 0, 200, p);
+    property.AddParameter(L"End", CValue::siInt4, siPersistable, L"Last frame", L"", end, -100000, 100000, 0, 200, p);
+    property.AddParameter(L"Step", CValue::siInt4, siPersistable, L"Step", L"", LONG(1), LONG(1), LONG(1000), LONG(1), LONG(10), p);
+    property.AddParameter(L"Samples", CValue::siInt4, siPersistable, L"Passes averaged a frame", L"More: smoother ray traced effects, slower", LONG(64), LONG(1), LONG(1024), LONG(1), LONG(256), p);
+    property.AddParameter(L"Folder", CValue::siString, siPersistable, L"Folder", L"Empty: the project's Render_Pictures", L"", p);
+    property.AddParameter(L"FileName", CValue::siString, siPersistable, L"File name", L"Empty: the scene's name and _vulkan", L"", p);
+    property.AddParameter(L"Video", CValue::siBool, siPersistable, L"Make an MP4 (ffmpeg)", L"", true, p);
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkRenderFrames_DefineLayout(CRef& in_context) {
+    Context context(in_context);
+    PPGLayout layout = context.GetSource();
+    layout.Clear();
+    layout.AddGroup(L"Frames (the pass camera, at the pass's picture size)");
+    layout.AddItem(L"Start", L"First frame");
+    layout.AddItem(L"End", L"Last frame");
+    layout.AddItem(L"Step");
+    layout.AddItem(L"Samples", L"Passes averaged a frame");
+    layout.EndGroup();
+    layout.AddGroup(L"Files");
+    layout.AddItem(L"Folder", L"Folder", siControlFolder);
+    layout.AddItem(L"FileName", L"File name");
+    layout.AddItem(L"Video", L"Make an MP4 (ffmpeg)");
+    layout.EndGroup();
+    layout.AddButton(L"Render", L"Render frames");
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkRenderFrames_PPGEvent(CRef& in_context) {
+    PPGEventContext context(in_context);
+    if (context.GetEventID() == PPGEventContext::siButtonClicked && CString(context.GetAttribute(L"Button")) == L"Render") {
+        CValue unused;
+        Application().ExecuteCommand(L"XsiVkRenderFrames", CValueArray(), unused);
+    }
+    return CStatus::OK;
+}
+
+PLUGIN_EXPORT CStatus XsiVkRenderFramesSettings_Init(CRef&) { return CStatus::OK; }
+PLUGIN_EXPORT CStatus XsiVkRenderFramesSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkRenderFrames"); }
+
 PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Init(CRef&) { return CStatus::OK; }
 
 PLUGIN_EXPORT CStatus XsiVkEnvironmentSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEnvironment"); }

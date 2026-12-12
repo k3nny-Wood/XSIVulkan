@@ -381,6 +381,18 @@ Assets exported from Quixel Bridge arrive in Softimage (after ISX's importer; ne
   linear render subdivision so that Cycles has points to move. Materials imported by earlier versions have it on the
   Displacement port, where it does nothing: drag it to the bump map port and add the property, or import again.
 
+## Render frames to files
+
+Vulkan View Options > **Render frames to files (PNG, MP4)...** opens the settings: first and last frame (from the
+render options' frame range), step, passes per frame, folder (default: the project's `Render_Pictures`), file name
+(default: scene name + `_vulkan`) and *Make an MP4 (ffmpeg)*. **Render** draws each frame as the Vulkan view would, through
+the current pass's camera, at the pass's picture size (the pass's own size when it overrides the format, else the
+render options' size). Each frame is settled first: it is rendered again until its passes (soft shadows, occlusion,
+anti-aliasing) are done, up to the set number. The pictures are `name.0001.png` and so on; with step 1 and two frames
+or more, `ffmpeg` (if on `PATH`) also makes `name.mp4` (H.264, CRF 18) at the scene's frame rate. A Vulkan view must
+be open; the progress bar can cancel. Scripting: `Application.XsiVkRenderFrames()` uses the `XsiVkRenderFrames`
+property on the scene root (created by the menu entry).
+
 ## Softimage freeze during imports
 
 Softimage 2015's render core can start a second render thread on the same object. The two then lock each other up, or,
