@@ -63,9 +63,6 @@ bool MirrorBackgroundValues(std::wstring& file, double& strength, double& rotati
 
 // Shadows, occlusion, reflections and bounce light, from the scene root's XsiVkEffects property (defaults without it).
 void MirrorEffects(ViewFrame& frame);
-// The effects settings for a moving view: 0 when the picture stays whole while the view moves, otherwise the share of
-// the resolution (percent, 25..100); `noRays`: ray tracing and refinement are left out too.
-int MirrorMovingQuality(bool& noRays);
 
 // Match Cycles (XsiVkEffects, on unless switched off; only when the scene renders with Cycles): called last, sets the
 // exposure and view transform of the render's colour management. MirrorLights and MirrorEnvironment follow it too.

@@ -371,9 +371,8 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
     whole(L"DebugView", L"Debug view", 0, 0, 6);   // interop.h: DebugView
-    flag(L"MovingQuality", L"Lower quality while the view moves", false);
-    whole(L"MovingResolution", L"Resolution while moving (percent)", 50, 25, 100);
-    flag(L"MovingNoRays", L"No ray tracing while moving", true);
+    // (the "lower quality while the view moves" settings were removed: the view could fail with them; a scene saved
+    // with them keeps the three parameters, which nothing reads and the layout does not show)
     return CStatus::OK;
 }
 
@@ -392,7 +391,6 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     for (LONG i = 0; i < 7; ++i) { views[2 * i] = names[i]; views[2 * i + 1] = i; }
     layout.AddEnumControl(L"DebugView", views, L"Show", siControlCombo);
     layout.EndGroup();
-    group(L"While the view moves: a lighter picture, the whole one once the camera stops", {L"MovingQuality", L"MovingResolution", L"MovingNoRays"});
     group(L"Cycles renderer: its lights, world, exposure and view transform", {L"MatchCycles"});
     group(L"Still views: frames are averaged while nothing changes, which clears grain and smooths edges", {L"Refine", L"RefineSamples"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"ContactShadows", L"GroundShadow", L"GroundHeight"});
@@ -408,7 +406,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
 }
 
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"MovingNoRays"); }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"DebugView"); }
 
 // ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
 PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {

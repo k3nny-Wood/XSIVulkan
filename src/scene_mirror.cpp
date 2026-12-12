@@ -3524,16 +3524,6 @@ void MirrorPostEffects(PostEffects& post) {
 
 }  // namespace
 
-int MirrorMovingQuality(bool& noRays) {
-    const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
-    noRays = true;
-    if (!settings.IsValid()) return 0;   // off unless switched on (the default of the setting)
-    const CValue on = settings.GetParameterValue(L"MovingQuality"), percent = settings.GetParameterValue(L"MovingResolution"), rays = settings.GetParameterValue(L"MovingNoRays");
-    if (on.IsEmpty() || !bool(on)) return 0;
-    if (!rays.IsEmpty()) noRays = bool(rays);
-    return percent.IsEmpty() ? 50 : (std::min)((std::max)(int(std::lround(double(percent))), 25), 100);
-}
-
 void MirrorEffects(ViewFrame& frame) {
     const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
     auto number = [&](const wchar_t* name, double fallback) {

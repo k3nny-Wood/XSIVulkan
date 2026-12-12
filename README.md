@@ -214,17 +214,6 @@ ground shadow.
   maps and the half size traced shadows miss. They reach 48 pixels and only know what the view sees. How much they show
   depends on the light: a low or side light shows them clearly, a high sun on rounded shapes hardly at all.
 
-## While the view moves
-
-When switched on, while the camera moves (orbit, pan, zoom), each frame is rendered at a lower resolution and stretched over the view,
-and ray tracing (bounce light, sky shadows, traced reflections and refraction) and refinement are left out. A moment
-after the camera stops, the view redraws by itself at full quality. The settings are in their own group of the effects
-settings (`Application.XsiVkEffectsSettings()`):
-
-- **Lower quality while the view moves:** off by default (every frame whole); on makes moving frames lighter.
-- **Resolution while moving:** 25 to 100 percent of the width and height (50 by default, a quarter of the pixels).
-- **No ray tracing while moving:** on by default; off keeps the rays and only lowers the resolution.
-
 ## Debug views
 
 **Debug view** at the top of the effects settings (`Application.XsiVkEffectsSettings()`) shows what the surfaces are made

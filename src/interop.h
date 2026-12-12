@@ -220,9 +220,6 @@ bool InteropWantsMore();
 int InteropSkippedFrames();   // host copy mode: frames that were not rendered because the picture had not changed
 std::string InteropDeviceName();
 std::string InteropFaultReport();   // after a lost device: the last passes the GPU reached (NVIDIA checkpoints)
-// A lighter frame while the view moves: `percent` of the width and height (the picture is stretched over the view) and,
-// with `noRays`, no ray tracing (bounce light, sky shadows, traced reflections and refraction) and no refinement.
-void InteropLowerForMotion(ViewFrame& f, int percent, bool noRays);
 // GPU time of each pass (timestamp queries after each one), added up while on; switching on starts over. InteropGpuTimes:
 // one line per pass, average milliseconds of the frames that were rendered since.
 void InteropSetGpuTiming(bool on);

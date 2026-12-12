@@ -3510,16 +3510,6 @@ bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, s
     return true;
 }
 
-void InteropLowerForMotion(ViewFrame& f, int percent, bool noRays) {
-    percent = (std::min)((std::max)(percent, 25), 100);
-    f.width = (std::max)(1, (f.width * percent + 50) / 100);
-    f.height = (std::max)(1, (f.height * percent + 50) / 100);
-    if (!noRays) return;
-    f.bounceRays = f.reflectionRays = f.refractionRays = f.skyShadows = 0;
-    f.smoothReflections = 0;
-    f.refineSamples = 0;
-}
-
 void InteropSetGpuTiming(bool on) {
     S.timing = on;
     S.passTimes.clear();
