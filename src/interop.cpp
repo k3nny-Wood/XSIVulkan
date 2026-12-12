@@ -38,7 +38,7 @@ namespace {
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
     X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR)
 #define VK_RAY(X) \
     X(vkGetBufferDeviceAddress) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
@@ -84,7 +84,7 @@ struct Shared { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; GL
 
 struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; };
 
-struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; };
+struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; unsigned long long lastUse = 0; };   // lastUse: S.frame of the last frame that traced it
 
 // a still view's average: two pairs of images (light; colours shown as they are), written in turn
 struct History {
@@ -145,6 +145,7 @@ struct Target {
     VkFramebuffer framebuffer{};   // the last pass, into the shared images
     VkCommandBuffer cmd{};
     VkFence fence{};
+    uint64_t lastSubmit = 0;   // S.submits when this target last submitted with its fence
     VkSemaphore vkDone{}, glDone{};
     GLuint glVkDone = 0, glGlDone = 0;
     bool glSignalled = false;   // GL has signalled glDone, so the next Vulkan submit waits for it
@@ -199,6 +200,9 @@ struct State {
     int refined = 0;
     bool wantsMore = false;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, Structure> parts;   // by mesh, first index, index count
+    // structures no longer used, freed once no frame submitted before they were let go can still be running (another view's included)
+    std::vector<std::pair<uint64_t, Structure>> retired;   // (S.submits when let go, the structure)
+    uint64_t submits = 0;   // fenced frame submits so far
     uint64_t meshVersion = 0;
     Shared shadowMaps;   // an array of depth layers; its view covers all of them
     VkImageView shadowLayer[kShadowLayers] = {};
@@ -798,9 +802,11 @@ bool EnsureWhite(uint32_t vertices, std::string& err) {
 }
 VkBuffer VertexColours(const Mesh& m) { return m.coloured && m.colourCount == m.vertexCount ? m.colours.buffer : S.white.buffer; }
 
+void FreeRetired(bool everything);
 // Waits until the GPU has finished reading mesh buffers, so they can be changed or freed.
 void Idle() {
     if (S.inFlight) { vkQueueWaitIdle(S.queue); S.inFlight = false; }
+    FreeRetired(true);   // (nothing is running now)
 }
 
 // Copies data into a host-visible buffer, growing it when needed. Mesh geometry is read many times in every frame, so
@@ -2262,6 +2268,7 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
 
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
+    FreeRetired(false);   // (before the reset: this target's fence still says its last frame is over)
     VKCHECK(vkResetFences(S.device, 1, &t.fence));
     // a still view takes a new sample each frame: its rays turn, and the picture moves by a part of a pixel
     ViewFrame f = asked;
@@ -2619,6 +2626,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     if (semaphores && t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
     si.commandBufferCount = 1; si.pCommandBuffers = &t.cmd; si.signalSemaphoreCount = semaphores ? 1 : 0; si.pSignalSemaphores = &t.vkDone;
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
+    t.lastSubmit = ++S.submits;
     t.glSignalled = false;
     S.inFlight = true;
     return true;
@@ -2634,6 +2642,7 @@ bool SkipVulkan(Target& t, std::string& err) {
     if (t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &t.vkDone;
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
+    t.lastSubmit = ++S.submits;
     t.glSignalled = false;
     S.inFlight = true;
     return true;
@@ -2931,6 +2940,7 @@ void InteropShutdown() {
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
         ReleaseGlLeftovers();
+        FreeRetired(true);
         InteropClearMeshes();
         DestroyBuffer(S.white);
         DestroyBuffer(S.volumeData);

@@ -42,6 +42,46 @@ void DestroyStructure(Structure& a) {
     a = Structure{};
 }
 
+// A structure that a frame still in flight may trace through (another view's TLAS points at it) is not destroyed at once: it waits in
+// S.retired until every frame submitted before it was let go has finished. Each target waits only for its own fence, so without this a
+// view growing a shared structure freed it under another view's running frame.
+void RetireStructure(Structure& a) {
+    if (a.handle || a.storage.buffer || a.scratch.buffer) S.retired.emplace_back(S.submits, a);
+    a = Structure{};
+}
+
+// Frees what no running frame can use: a structure let go at serial r is safe when no target has a frame pending that was submitted at
+// or before r (a target records only after its previous frame is over, so at most its last submit is pending). `everything`: the queue
+// is known to be idle.
+void FreeRetired(bool everything) {
+    if (S.retired.empty()) return;
+    uint64_t pendingFrom = UINT64_MAX;   // the earliest submit that may still be running
+    if (!everything)
+        for (const auto& t : S.targets)
+            if (t->fence && t->lastSubmit && vkGetFenceStatus(S.device, t->fence) != VK_SUCCESS) pendingFrom = (std::min)(pendingFrom, t->lastSubmit);
+    size_t kept = 0;
+    for (auto& r : S.retired) {
+        if (everything || r.first < pendingFrom) DestroyStructure(r.second);
+        else S.retired[kept++] = r;
+    }
+    S.retired.resize(kept);
+}
+
+// Lets go of the mesh parts no view traces any more: a part whose mesh is gone, one left behind by a change of the mesh (a part is
+// rebuilt before any use once its version is old, so after a round of the views, `views` frames, nobody needed it: a re-split or new
+// clusters moved the ranges), and one not traced for a long while.
+void PruneParts(size_t views) {
+    const unsigned long long round = views ? views : 1, forgotten = 1000;
+    for (auto it = S.parts.begin(); it != S.parts.end();) {
+        const auto mesh = S.meshes.find(std::get<0>(it->first));
+        const unsigned long long idle = S.frame - it->second.lastUse;
+        const bool gone = mesh == S.meshes.end() || !mesh->second.indexCount;
+        const bool stale = !gone && it->second.version != mesh->second.version && idle > round;
+        if (gone || stale || idle > forgotten) { RetireStructure(it->second); it = S.parts.erase(it); }
+        else ++it;
+    }
+}
+
 // Records the (re)building of one structure from a geometry; the structure is made anew when it has to grow.
 bool Build(VkCommandBuffer c, Structure& a, VkAccelerationStructureTypeKHR type, const VkAccelerationStructureGeometryKHR& geometry, uint32_t primitives, uint32_t offset, std::string& err) {
     VkAccelerationStructureBuildGeometryInfoKHR info{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
@@ -50,7 +90,7 @@ bool Build(VkCommandBuffer c, Structure& a, VkAccelerationStructureTypeKHR type,
     VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     vkGetAccelerationStructureBuildSizesKHR(S.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &primitives, &sizes);
     if (!a.handle || sizes.accelerationStructureSize > a.storage.capacity || sizes.buildScratchSize + 256 > a.scratch.capacity) {
-        DestroyStructure(a);
+        RetireStructure(a);   // (another view's frame may still trace through the old one)
         if (!MakeDeviceBuffer(a.storage, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, sizes.accelerationStructureSize, err) ||
             !MakeDeviceBuffer(a.scratch, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, sizes.buildScratchSize + 256, err)) return false;
         VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
@@ -98,6 +138,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
         if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex || count < 3) continue;
         Structure& a = S.parts[std::make_tuple(d.mesh, d.firstIndex, count)];
+        a.lastUse = S.frame;
         if (a.version != m.version) {
             VkAccelerationStructureGeometryKHR g{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
             g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR; g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
@@ -126,6 +167,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         s.values[2] = d.ior < 1.0f ? 1.45f : d.ior; s.values[3] = glass ? 1.0f : 0.0f;
         surfaces.push_back(s);
     }
+    PruneParts(S.targets.size());
     if (instances.empty()) return true;
     if (!Fill(t.instances, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, instances.data(), instances.size() * sizeof instances[0], err) ||
         !Fill(t.surfaces, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, surfaces.data(), surfaces.size() * sizeof surfaces[0], err)) return false;
