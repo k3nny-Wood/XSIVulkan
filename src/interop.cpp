@@ -264,6 +264,7 @@ struct State {
     // draws over them, and the key says so)
     uint64_t shadowKey[kShadowLayers] = {};
     uint64_t shadowLayersDrawn = 0, shadowLayersKept = 0;   // since GPU timing was switched on (XsiVkStats)
+    uint64_t partsBuilt = 0, partTriangles = 0, sceneBuilds = 0, sceneInstances = 0;   // ray tracing structures made, likewise
     uint64_t viewDraws = 0, viewCulled = 0, shadowDraws = 0, shadowCulled = 0;   // and items drawn or left out as outside the view, a shadow map
     VkCommandPool pool{};
     std::string deviceName;
@@ -2914,6 +2915,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VkClearValue far_{};
     far_.depthStencil.depth = 1.0f;
     bool rays = false;
+    stamp("frame start: mesh uploads, image clears");
     if (around || mirrors || bent) {
         if (!PrepareRays(t, items, glass, rays, err)) return false;
         if (!rays) {   // nothing to trace against: the block was already written for rays, so say there are none
@@ -3516,6 +3518,7 @@ void InteropSetGpuTiming(bool on) {
     S.timedFrames = 0;
     S.timedTotal = 0.0;
     S.shadowLayersDrawn = S.shadowLayersKept = 0;
+    S.partsBuilt = S.partTriangles = S.sceneBuilds = S.sceneInstances = 0;
     S.viewDraws = S.viewCulled = S.shadowDraws = S.shadowCulled = 0;
     S.stagedBytes = 0;
     for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
@@ -3543,6 +3546,11 @@ std::string InteropGpuTimes() {
     if (S.shadowLayersDrawn + S.shadowLayersKept) {
         snprintf(line, sizeof line, "shadow map layers: %llu drawn, %llu kept from an earlier frame (nothing in them had changed)\n",
                  (unsigned long long)S.shadowLayersDrawn, (unsigned long long)S.shadowLayersKept);
+        o << line;
+    }
+    if (S.sceneBuilds) {
+        snprintf(line, sizeof line, "ray tracing structures: %llu mesh parts built (%llu triangles), the scene's %llu times (%.0f objects on average)\n",
+                 (unsigned long long)S.partsBuilt, (unsigned long long)S.partTriangles, (unsigned long long)S.sceneBuilds, double(S.sceneInstances) / double(S.sceneBuilds));
         o << line;
     }
     if (S.viewDraws + S.viewCulled) {

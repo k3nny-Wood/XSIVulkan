@@ -123,6 +123,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
             tri.maxVertex = m.vertexCount - 1; tri.indexType = VK_INDEX_TYPE_UINT32; tri.indexData.deviceAddress = AddressOf(m.indices);
             if (!Build(t.cmd, a, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, g, count / 3, d.firstIndex * uint32_t(sizeof(uint32_t)), err)) return false;
             a.version = m.version;
+            if (S.timing) { ++S.partsBuilt; S.partTriangles += count / 3; }
         }
         VkAccelerationStructureInstanceKHR i{};
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 4; ++col) i.transform.matrix[r][col] = d.model[col * 4 + r];
@@ -152,6 +153,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
     g.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     g.geometry.instances.data.deviceAddress = AddressOf(t.instances);
     if (!Build(t.cmd, t.scene, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, g, uint32_t(instances.size()), 0, err)) return false;
+    if (S.timing) { ++S.sceneBuilds; S.sceneInstances += instances.size(); }
     BuildBarrier(t.cmd, build, wrote, shade, reads);
 
     VkWriteDescriptorSetAccelerationStructureKHR as{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
