@@ -16,6 +16,8 @@
 #include <execution>
 #include <numeric>
 #include <map>
+#include <sstream>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <tuple>
@@ -40,7 +42,8 @@ namespace {
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
     X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
-    X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR)
+    X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR) \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define VK_RAY(X) \
     X(vkGetBufferDeviceAddress) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
     X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR)
@@ -187,6 +190,9 @@ struct Target {
     Shared velocity, velocityDepth, motionPic, velocityH, velocityMax;
     VkFramebuffer fbVelocityH{}, fbVelocityMax{}, fbVelocity{}, fbMotionPic{};
     VkDescriptorSet motionSet{}, motionBackSet{}, dilateSetH{}, dilateSetV{};
+    // GPU timing (InteropSetGpuTiming): timestamps written between the passes of the frame last submitted, and what ends at each
+    VkQueryPool queries{};
+    std::vector<const char*> stamped;
 };
 
 struct Mesh { Buffer vertices, indices, colours; uint32_t colourCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
@@ -269,6 +275,14 @@ struct State {
     struct Unwritten { VkImage image; bool depth; uint32_t layers; };
     std::vector<Unwritten> unwritten;
     bool recording = false;
+    // GPU timing: what a timestamp tick is in nanoseconds, how many of its bits count (0: the queue has no timestamps)
+    float timestampPeriod = 0.0f;
+    uint32_t timestampBits = 0;
+    bool timing = false;
+    struct PassTime { double ms = 0.0; int frames = 0; int order = 0; };
+    std::map<std::string, PassTime> passTimes;   // added up since timing was switched on
+    int timedFrames = 0;
+    double timedTotal = 0.0;
 } S;
 
 #define VKCHECK(call) do { const VkResult r_ = (call); if (r_ != VK_SUCCESS) { err = std::string(#call) + " failed (" + std::to_string(r_) + ")"; return false; } } while (0)
@@ -456,6 +470,12 @@ bool InitVulkan(std::string& err) {
     S.family = UINT32_MAX;
     for (uint32_t i = 0; i < count; ++i) if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { S.family = i; break; }
     if (S.family == UINT32_MAX) { err = "no graphics queue"; return false; }
+    S.timestampBits = families[S.family].timestampValidBits;
+    {
+        VkPhysicalDeviceProperties limits{};
+        vkGetPhysicalDeviceProperties(S.physical, &limits);
+        S.timestampPeriod = limits.limits.timestampPeriod;
+    }
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -791,6 +811,7 @@ void DestroyTarget(Target& t) {
     DestroyBuffer(t.fxProgram);
     DestroyBuffer(t.volumeHeader);
     if (t.cmd) vkFreeCommandBuffers(S.device, S.pool, 1, &t.cmd);
+    if (t.queries) vkDestroyQueryPool(S.device, t.queries, nullptr);
     if (t.fence) vkDestroyFence(S.device, t.fence, nullptr);
     if (t.vkDone) vkDestroySemaphore(S.device, t.vkDone, nullptr);
     if (t.glDone) vkDestroySemaphore(S.device, t.glDone, nullptr);
@@ -2463,9 +2484,39 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
     return true;
 }
 
+// ---- GPU timing (XsiVkStats): a timestamp after each pass of a frame, read once the frame's fence has passed ----
+constexpr uint32_t kTimestamps = 32;
+
+bool MakeQueries(Target& t) {
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = kTimestamps;
+    return vkCreateQueryPool(S.device, &qi, nullptr, &t.queries) == VK_SUCCESS;
+}
+
+// The target's fence has passed: the timestamps of its last frame are there to be added up.
+void CollectTimes(Target& t) {
+    if (t.stamped.empty() || !t.queries) return;
+    const uint32_t n = uint32_t(t.stamped.size()) + 1;
+    uint64_t ticks[kTimestamps] = {};
+    if (S.timing && vkGetQueryPoolResults(S.device, t.queries, 0, n, sizeof ticks, ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const uint64_t mask = S.timestampBits >= 64 ? ~0ull : (1ull << S.timestampBits) - 1;
+        const double ms = double(S.timestampPeriod) * 1e-6;
+        for (uint32_t i = 1; i < n; ++i) {
+            State::PassTime& pass = S.passTimes[t.stamped[i - 1]];
+            if (!pass.frames) pass.order = int(i);
+            pass.ms += double((ticks[i] - ticks[i - 1]) & mask) * ms;
+            ++pass.frames;
+        }
+        S.timedTotal += double((ticks[n - 1] - ticks[0]) & mask) * ms;
+        ++S.timedFrames;
+    }
+    t.stamped.clear();
+}
+
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
     S.recording = false;
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
+    CollectTimes(t);
     FreeRetired(false);   // (before the reset: this target's fence still says its last frame is over)
     VKCHECK(vkResetFences(S.device, 1, &t.fence));
     // a still view takes a new sample each frame: its rays turn, and the picture moves by a part of a pixel
@@ -2606,6 +2657,18 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));
     const std::vector<VkImage> cleared = ClearNewImages(t.cmd);
     S.recording = true;   // images made from here on (the FX tree's, a still view's average) are written by this frame before they are read
+    // GPU timing: a timestamp at the start and one after each pass below (each says what ended there)
+    const bool timed = S.timing && S.timestampBits > 0 && (t.queries || MakeQueries(t));
+    t.stamped.clear();
+    if (timed) {
+        vkCmdResetQueryPool(t.cmd, t.queries, 0, kTimestamps);
+        vkCmdWriteTimestamp(t.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, t.queries, 0);
+    }
+    auto stamp = [&](const char* pass) {
+        if (!timed || t.stamped.size() + 1 >= kTimestamps) return;
+        t.stamped.push_back(pass);
+        vkCmdWriteTimestamp(t.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.queries, uint32_t(t.stamped.size()));
+    };
     const uint32_t w = uint32_t(t.w), h = uint32_t(t.h);
     VkClearValue far_{};
     far_.depthStencil.depth = 1.0f;
@@ -2622,6 +2685,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             mapped->skyInfo[2] = 0.0f;
             for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) mapped->harmonics[i][k] = S.harmonics[i * 3 + k];
         }
+        stamp("ray tracing structures");
     }
     for (int i = 0; i < plan.layers; ++i) {
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
@@ -2631,6 +2695,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         DrawDepth(t.cmd, opaque, plan.world[i], true);
         vkCmdEndRenderPass(t.cmd);
     }
+    if (plan.layers) stamp("shadow maps");
     float viewProjection[16];
     Multiply(f.projection, f.view, viewProjection);
     auto prepass = [&](VkFramebuffer framebuffer, const std::vector<DrawItem>& list, bool farthest = false) {
@@ -2663,6 +2728,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         vkCmdEndRenderPass(t.cmd);
     };
     prepass(t.fbDepth, opaque);
+    stamp("depth");
     if (motion) {   // how far each pixel moves between now and a little later; the picture is blurred along it in RecordPost
         VkClearValue starts[2] = {};
         starts[1].depthStencil.depth = 1.0f;
@@ -2687,20 +2753,24 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             vkCmdDrawIndexed(t.cmd, count, 1, d.firstIndex, 0, 0);
         }
         vkCmdEndRenderPass(t.cmd);
+        stamp("motion vectors");
     }
     if (scatters) {   // the far side of the scattering surfaces
         std::vector<DrawItem> skins;
         for (const DrawItem& d : opaque) if (d.pbr && d.subsurface > 0.0f) skins.push_back(d);
         prepass(t.fbBack, skins, true);
+        stamp("subsurface: far side depth");
     }
     if (screen) {
         FullScreen(t.cmd, t, S.occlusionPass, t.fbOcclusion, S.occlusionPipeline);
         FullScreen(t.cmd, t, S.occlusionPass, t.fbBlur, S.blurPipeline);
+        stamp("ambient occlusion, contact shadows");
     }
     if (rays && around) {
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.bouncePipeline, VK_NULL_HANDLE, true);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounceTemp, S.blurPipeline1, t.blurSet[0]);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.blurPipeline2, t.blurSet[1]);
+        stamp("bounce light, sky shadows (rays)");
     }
     VkClearValue clear[8] = {};
     clear[3].color.float32[0] = 1.0f;   // far depth for the host
@@ -2755,7 +2825,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     }
     shade(opaque, opaqueNumber, scatters ? S.meshScatterPipeline : S.pipeline);
     vkCmdEndRenderPass(t.cmd);
-    if (scatters) FullScreen(t.cmd, t, S.scatterPass, t.fbScatter, S.scatterPipeline, t.scatterSet);
+    stamp("shading");
+    if (scatters) { FullScreen(t.cmd, t, S.scatterPass, t.fbScatter, S.scatterPipeline, t.scatterSet); stamp("subsurface scattering"); }
     if (glass) {
         prepass(t.fbGlassDepth, clear_);
         VkClearValue empty[8] = {};
@@ -2764,14 +2835,17 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         BeginPass(t.cmd, S.meshScatterPass, t.fbGlass, w, h, empty, 8);
         shade(clear_, clearNumber, S.meshScatterPipeline);
         vkCmdEndRenderPass(t.cmd);
+        stamp("see-through surfaces");
     }
     const VkDescriptorSet finished = scatters ? t.scatteredSet : VK_NULL_HANDLE;
     const bool traced = rays && (mirrors || bent);
     if (rays && smoothed) {   // traced into an image, then filtered: 0 -> 1 -> 0 -> 1
         FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[0], S.reflectPipeline, finished, true);
         for (int i = 0; i < 3; ++i) FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[(i + 1) & 1], S.smoothPipeline[i], t.mirroredSet[i & 1]);
+        stamp("traced reflections, smoothing");
     }
     FullScreen(t.cmd, t, post ? S.hdrPass : S.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : S.tracedFinalPipeline) : (post ? S.finalHdrPipeline : S.finalPipeline), finished, traced);
+    stamp(traced ? "last pass: traced reflections, refraction, background, volumes" : "last pass: reflections, background, volumes");
     if (refining) {
         if (!EnsureHistory(t, *history, err)) return false;
         const VkClearValue empty[2] = {};
@@ -2797,10 +2871,11 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         history->current = next;
         history->count = sample + 1;
         history->signature = signature;
+        stamp("refinement (average of still frames)");
     }
     S.refined = refining ? history->count : 0;
     S.wantsMore = refining && history->count < asked.refineSamples;
-    if (post) RecordPost(t, f, glass);
+    if (post) { RecordPost(t, f, glass); stamp("post effects, motion blur, FX graph"); }
     if (UseHostCopy()) {   // the two shared images leave Vulkan through host buffers
         for (int i = 0; i < 2; ++i) {
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -2817,6 +2892,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         vkCmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+        stamp("copy for the host (AMD)");
     }
     S.recording = false;
     VKCHECK(vkEndCommandBuffer(t.cmd));
@@ -3152,6 +3228,36 @@ bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, s
     const GLenum e = glGetError();
     if (e != GL_NO_ERROR) { err = "OpenGL error " + std::to_string(e) + " while compositing"; return false; }
     return true;
+}
+
+void InteropSetGpuTiming(bool on) {
+    S.timing = on;
+    S.passTimes.clear();
+    S.timedFrames = 0;
+    S.timedTotal = 0.0;
+    for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
+}
+
+bool InteropGpuTiming() { return S.timing; }
+
+std::string InteropGpuTimes() {
+    std::ostringstream o;
+    if (!S.device) return "GPU time per pass: the renderer has not started\n";
+    if (!S.timestampBits) return "GPU time per pass: this GPU's queue has no timestamps\n";
+    if (!S.timedFrames) return "GPU time per pass: no frame was rendered (unchanged frames are not rendered)\n";
+    char line[200];
+    snprintf(line, sizeof line, "GPU time per pass, average ms over %d rendered frames (all passes: %.2f ms):\n", S.timedFrames, S.timedTotal / S.timedFrames);
+    o << line;
+    std::vector<std::pair<std::string, State::PassTime>> passes(S.passTimes.begin(), S.passTimes.end());
+    std::stable_sort(passes.begin(), passes.end(), [](const auto& a, const auto& b) { return a.second.order < b.second.order; });
+    for (const auto& p : passes) {
+        // averaged over the frames that had the pass; a pass in only some frames says in how many
+        snprintf(line, sizeof line, "  %8.3f  %s", p.second.ms / p.second.frames, p.first.c_str());
+        o << line;
+        if (p.second.frames != S.timedFrames) o << "  (" << p.second.frames << " of the frames)";
+        o << "\n";
+    }
+    return o.str();
 }
 
 std::string InteropDeviceName() { return S.deviceName; }

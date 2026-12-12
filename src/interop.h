@@ -216,5 +216,10 @@ int InteropRefined();
 bool InteropWantsMore();
 int InteropSkippedFrames();   // host copy mode: frames that were not rendered because the picture had not changed
 std::string InteropDeviceName();
+// GPU time of each pass (timestamp queries after each one), added up while on; switching on starts over. InteropGpuTimes:
+// one line per pass, average milliseconds of the frames that were rendered since.
+void InteropSetGpuTiming(bool on);
+bool InteropGpuTiming();
+std::string InteropGpuTimes();
 std::string InteropSyncMode();   // how Vulkan and OpenGL are ordered (needs a current OpenGL context)
 bool InteropHasRayTracing();   // meaningful after the first call that started Vulkan
