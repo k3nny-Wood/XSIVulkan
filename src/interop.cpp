@@ -54,6 +54,9 @@ VK_GLOBAL(VK_DECL) VK_INSTANCE(VK_DECL) VK_DEVICE(VK_DECL) VK_RAY(VK_DECL)
 PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2_ = nullptr;
 PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties_ = nullptr;
 PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT_ = nullptr;
+// NVIDIA's diagnostic checkpoints: each pass leaves a marker in the command stream, and after a lost device the queue says which ones it reached
+PFN_vkCmdSetCheckpointNV vkCmdSetCheckpointNV_ = nullptr;
+PFN_vkGetQueueCheckpointDataNV vkGetQueueCheckpointDataNV_ = nullptr;
 VkDeviceSize g_hostAlign = 0;       // VK_EXT_external_memory_host: the alignment of memory the card may take over (0: the extension is not there)
 void (*g_trace)(const std::string&) = nullptr;
 std::string g_pinnedNote;
@@ -198,7 +201,7 @@ struct Target {
     std::vector<const char*> stamped;
 };
 
-struct Mesh { Buffer vertices, indices, colours; uint32_t colourCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
+struct Mesh { Buffer vertices, indices, colours, later; uint32_t colourCount = 0, laterCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
 
 struct Texture { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; };
 
@@ -347,7 +350,7 @@ bool MakePass(const std::vector<ColourAttachment>& colours, const DepthAttachmen
 struct ShaderCode { const uint32_t* words = nullptr; size_t bytes = 0; };
 template <size_t N> ShaderCode Code(const uint32_t (&words)[N]) { return {words, sizeof words}; }
 enum DepthUse { DepthNone, DepthWrite, DepthTest, DepthFarthest };
-struct PipelineSpec { ShaderCode vertex, fragment; VkPipelineLayout layout; VkRenderPass pass; bool vertices; uint32_t colours; DepthUse depth; bool bias; VkPipeline* out; };
+struct PipelineSpec { ShaderCode vertex, fragment; VkPipelineLayout layout; VkRenderPass pass; bool vertices; uint32_t colours; DepthUse depth; bool bias; VkPipeline* out; bool laterPositions = false; };   // laterPositions: binding 1 holds whole vertices too, read for their position (motion blur of deforming meshes)
 
 bool BuildPipeline(const PipelineSpec& spec, std::string& err) {
     VkShaderModule mod[2] = {};
@@ -364,6 +367,9 @@ bool BuildPipeline(const PipelineSpec& spec, std::string& err) {
     const VkVertexInputAttributeDescription attributes[4] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)}, {2, 0, VK_FORMAT_R32G32_SFLOAT, 6 * sizeof(float)}, {3, 1, VK_FORMAT_R8G8B8A8_UNORM, 0}};
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     if (spec.vertices) { vi.vertexBindingDescriptionCount = 2; vi.pVertexBindingDescriptions = binding; vi.vertexAttributeDescriptionCount = 4; vi.pVertexAttributeDescriptions = attributes; }
+    const VkVertexInputBindingDescription laterBinding[2] = {{0, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX}, {1, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX}};
+    const VkVertexInputAttributeDescription laterAttributes[2] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {3, 1, VK_FORMAT_R32G32B32_SFLOAT, 0}};
+    if (spec.vertices && spec.laterPositions) { vi.pVertexBindingDescriptions = laterBinding; vi.vertexAttributeDescriptionCount = 2; vi.pVertexAttributeDescriptions = laterAttributes; }
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     depth.depthTestEnable = spec.depth != DepthNone; depth.depthWriteEnable = spec.depth == DepthWrite || spec.depth == DepthFarthest; depth.depthCompareOp = spec.depth == DepthFarthest ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS_OR_EQUAL;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -541,6 +547,15 @@ bool InitVulkan(std::string& err) {
             g_hostAlign = hostProps.minImportedHostPointerAlignment;
         }
     }
+    bool checkpoints = false;
+    if (vkEnumerateDeviceExtensionProperties_) {
+        uint32_t n = 0;
+        vkEnumerateDeviceExtensionProperties_(S.physical, nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> have(n);
+        vkEnumerateDeviceExtensionProperties_(S.physical, nullptr, &n, have.data());
+        for (const auto& e : have) if (!std::strcmp(e.extensionName, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) checkpoints = true;
+        if (checkpoints) exts.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+    }
     // only what is used is switched on
     VkPhysicalDeviceRayQueryFeaturesKHR useQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     useQuery.rayQuery = VK_TRUE;
@@ -557,6 +572,10 @@ bool InitVulkan(std::string& err) {
     vkGetDeviceQueue(S.device, S.family, 0, &S.queue);
     if (hostPointer) vkGetMemoryHostPointerPropertiesEXT_ = reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(vkGetDeviceProcAddr(S.device, "vkGetMemoryHostPointerPropertiesEXT"));
     if (!vkGetMemoryHostPointerPropertiesEXT_) g_hostAlign = 0;
+    if (checkpoints) {
+        vkCmdSetCheckpointNV_ = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(vkGetDeviceProcAddr(S.device, "vkCmdSetCheckpointNV"));
+        vkGetQueueCheckpointDataNV_ = reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(S.device, "vkGetQueueCheckpointDataNV"));
+    }
 
     // the passes: shadow maps and a depth prepass; ambient occlusion and its blur; the meshes; the finishing pass
     const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
@@ -648,7 +667,7 @@ bool InitVulkan(std::string& err) {
         {Code(k_fullscreen_vert), Code(k_aoblur_frag), S.postPipelineLayout, S.occlusionPass, false, 1, DepthNone,  false, &S.blurPipeline},
         {Code(k_fullscreen_vert), Code(k_final_frag),  S.postPipelineLayout, S.pass,          false, 2, DepthNone,  false, &S.finalPipeline}};
     for (const PipelineSpec& spec : specs) if (!BuildPipeline(spec, err)) return false;
-    if (!BuildPipeline({Code(k_velocity_vert), Code(k_velocity_frag), S.layout, S.velocityPass, true, 1, DepthWrite, false, &S.velocityPipeline}, err)) return false;
+    if (!BuildPipeline({Code(k_velocity_vert), Code(k_velocity_frag), S.layout, S.velocityPass, true, 1, DepthWrite, false, &S.velocityPipeline, true}, err)) return false;
     if (S.rays) {
         const PipelineSpec traced[8] = {
             {Code(k_fullscreen_vert), Code(k_rtgi_frag),     S.rayPipelineLayout,  S.bouncePass, false, 1, DepthNone, false, &S.bouncePipeline},
@@ -2884,7 +2903,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         vkCmdResetQueryPool(t.cmd, t.queries, 0, kTimestamps);
         vkCmdWriteTimestamp(t.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, t.queries, 0);
     }
+    if (vkCmdSetCheckpointNV_) vkCmdSetCheckpointNV_(t.cmd, "frame start (mesh uploads, image clears)");
     auto stamp = [&](const char* pass) {
+        if (vkCmdSetCheckpointNV_) vkCmdSetCheckpointNV_(t.cmd, pass);   // (pass names are literals: the pointer stays valid)
         if (!timed || t.stamped.size() + 1 >= kTimestamps) return;
         t.stamped.push_back(pass);
         vkCmdWriteTimestamp(t.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.queries, uint32_t(t.stamped.size()));
@@ -2986,7 +3007,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             Multiply(f.viewLater, d.moving ? d.modelLater : d.model, modelView);
             Multiply(f.projection, modelView, pc + 16);
             vkCmdPushConstants(t.cmd, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
-            const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
+            // a deforming mesh has its points a little later too; any other mesh gives its own points again (they do not move in it)
+            const VkBuffer both[2] = {m.vertices.buffer, m.laterCount == m.vertexCount && m.later.buffer ? m.later.buffer : m.vertices.buffer};
             const VkDeviceSize zeros[2] = {0, 0};
             vkCmdBindVertexBuffers(t.cmd, 0, 2, both, zeros);
             vkCmdBindIndexBuffer(t.cmd, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -3232,6 +3254,20 @@ bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCoun
     return true;
 }
 
+bool InteropSetMeshLater(uint32_t id, const float* positions, uint32_t vertexCount, std::string& err) {
+    const auto found = S.meshes.find(id);
+    if (found == S.meshes.end()) return true;
+    Mesh& m = found->second;
+    if (!positions || !vertexCount) { if (!m.laterCount) return true; ++S.content; m.laterCount = 0; return true; }
+    if (!InitVulkan(err)) return false;
+    ++S.content;
+    std::vector<float> whole(size_t(vertexCount) * 8, 0.0f);   // the same layout as the vertices: the velocity pass reads either
+    for (uint32_t i = 0; i < vertexCount; ++i) std::memcpy(&whole[size_t(i) * 8], positions + size_t(i) * 3, 3 * sizeof(float));
+    if (!Refill(m.later, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, whole.data(), VkDeviceSize(whole.size() * sizeof(float)), err)) { m.laterCount = 0; return false; }
+    m.laterCount = vertexCount;
+    return true;
+}
+
 bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour, const float* emission) {
     if (nx < 1 || ny < 1 || nz < 1 || !density) { err = "a volume grid needs values"; return false; }
     if (!InitVulkan(err)) return false;
@@ -3272,6 +3308,7 @@ void InteropRemoveMesh(uint32_t id) {
     RetireBuffer(found->second.vertices);
     RetireBuffer(found->second.indices);
     RetireBuffer(found->second.colours);
+    RetireBuffer(found->second.later);
     for (auto it = S.parts.begin(); it != S.parts.end();) {
         if (std::get<0>(it->first) != id) { ++it; continue; }
         RetireStructure(it->second);
@@ -3536,6 +3573,22 @@ std::string InteropGpuTimes() {
 }
 
 std::string InteropDeviceName() { return S.deviceName; }
+
+std::string InteropFaultReport() {
+    if (!S.queue || !vkGetQueueCheckpointDataNV_) return "no checkpoints (VK_NV_device_diagnostic_checkpoints is not there)";
+    uint32_t n = 0;
+    vkGetQueueCheckpointDataNV_(S.queue, &n, nullptr);
+    std::vector<VkCheckpointDataNV> data(n, VkCheckpointDataNV{VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV});
+    if (n) vkGetQueueCheckpointDataNV_(S.queue, &n, data.data());
+    std::string out = "checkpoints the GPU reached (a pass named here had ended):";
+    if (!n) out += " none";
+    for (const VkCheckpointDataNV& c : data) {
+        char line[200];
+        snprintf(line, sizeof line, "\n  stage 0x%x: %s", unsigned(c.stage), c.pCheckpointMarker ? static_cast<const char*>(c.pCheckpointMarker) : "?");
+        out += line;
+    }
+    return out;
+}
 void InteropSetTrace(void (*trace)(const std::string&)) { g_trace = trace; }
 std::string InteropPinnedNote() { return g_pinnedNote; }
 void InteropRequestValidation() { g_validation.asked = true; }
@@ -3610,4 +3663,5 @@ void InteropShutdown() {
     if (S.instance) vkDestroyInstance(S.instance, nullptr);
     if (S.loader) FreeLibrary(S.loader);
     S = State{};
+    vkCmdSetCheckpointNV_ = nullptr; vkGetQueueCheckpointDataNV_ = nullptr;
 }

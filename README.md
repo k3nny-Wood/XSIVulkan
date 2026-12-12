@@ -216,12 +216,12 @@ ground shadow.
 
 ## While the view moves
 
-While the camera moves (orbit, pan, zoom), each frame is rendered at a lower resolution and stretched over the view,
+When switched on, while the camera moves (orbit, pan, zoom), each frame is rendered at a lower resolution and stretched over the view,
 and ray tracing (bounce light, sky shadows, traced reflections and refraction) and refinement are left out. A moment
 after the camera stops, the view redraws by itself at full quality. The settings are in their own group of the effects
 settings (`Application.XsiVkEffectsSettings()`):
 
-- **Lower quality while the view moves:** on by default; off keeps every frame whole.
+- **Lower quality while the view moves:** off by default (every frame whole); on makes moving frames lighter.
 - **Resolution while moving:** 25 to 100 percent of the width and height (50 by default, a quarter of the pixels).
 - **No ray tracing while moving:** on by default; off keeps the rays and only lowers the resolution.
 
@@ -293,8 +293,10 @@ after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**,
 Tick **MotionBlur** on the Camera tab of the post effects. Moving objects and a moving scene camera are blurred along their movement
 during the shutter, with sharp objects in front not smearing over those behind. **MotionMatchCycles** takes the shutter and its position
 (`film_motion_shutter`, `film_motion_position`) from the Cycles film; otherwise set **MotionShutter** (frames) and **MotionPosition**
-(0 opens at the frame, 1 centred, 2 closes at the frame: a trail behind, the default). Rigid movement only: skinned or deforming meshes,
-instances, the sky, see-through surfaces and orthographic views are not blurred.
+(0 opens at the frame, 1 centred, 2 closes at the frame: a trail behind, the default). Deforming meshes (envelopes, shapes, deformers)
+blur along the movement of their points: once a mesh's points have moved at a frame change, they are also read at the shutter time
+(one more evaluation of that mesh per frame). Not blurred: instances, ICE particles' own movement, displaced meshes, NURBS surfaces,
+the sky, see-through surfaces and orthographic views.
 
 ### FX Tree over the viewport
 

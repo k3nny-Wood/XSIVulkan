@@ -116,6 +116,8 @@ struct Entry {
     uint32_t splitCamera = 0;   // ... and with which of the cameras
     float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};   // the points' bounds (a volume's box)
     std::string cloudNote;      // what the last read of a point cloud found (XsiVkStale tells)
+    bool deforming = false;     // its points moved at the last frame change (skin, envelope, shapes...): motion blur reads them a little later too
+    bool hasLater = false;      // the renderer has those later points
     bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
 };
 
@@ -2035,6 +2037,33 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     return true;
 }
 
+// Motion blur of a deforming mesh: where its points will be at the shutter time the camera and objects are read at (MirrorSync).
+bool MotionLaterTime(double& when);
+bool ReadLater(uint32_t id, Entry& e, long vertices, long nodes, std::string& err) {
+    double when = 0.0;
+    if (!MotionLaterTime(when) || e.nodeVertex.size() != size_t(nodes)) return true;
+    const PolygonMesh later(e.object.GetActivePrimitive().GetGeometry(when, siConstructionModeSecondaryShape));
+    if (!later.IsValid()) return true;
+    const CGeometryAccessor acc = later.GetGeometryAccessor(siConstructionModeSecondaryShape, siCatmullClark, LONG(e.subdivision));
+    CDoubleArray points;
+    acc.GetVertexPositions(points);
+    if (acc.GetVertexCount() != vertices || points.GetCount() < vertices * 3) return true;   // another shape then: no blur from it
+    std::vector<float> at(size_t(nodes) * 3);
+    for (long n = 0; n < nodes; ++n) {
+        const LONG v = LONG(e.nodeVertex[size_t(n)]);
+        for (int k = 0; k < 3; ++k) at[size_t(n) * 3 + k] = float(points[v * 3 + k]);
+    }
+    if (!InteropSetMeshLater(id, at.data(), uint32_t(nodes), err)) return false;
+    e.hasLater = true;
+    return true;
+}
+
+bool ForgetLater(uint32_t id, Entry& e, std::string& err) {
+    if (!e.hasLater) return true;
+    e.hasLater = false;
+    return InteropSetMeshLater(id, nullptr, 0, err);
+}
+
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false, bool watchUvs = false) {
     if (IsCloud(e.object)) return UploadCloud(id, e, topology, err, onlyIfMoved);
     if (IsSurface(e.object)) return UploadSurface(id, e, topology, err, onlyIfMoved);
@@ -2055,7 +2084,9 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
             for (int k = 0; k < 3; ++k) { const float v = float(positions[i + k]); e.low[k] = (std::min)(e.low[k], v); e.high[k] = (std::max)(e.high[k], v); }
     }
     CRefArray uvSets = acc.GetUVs();
+    const bool pointsMoved = e.uploaded && !topology && hash != e.positionsHash;
     if (onlyIfMoved && !topology && hash == e.positionsHash) {
+        if (e.deforming) { e.deforming = false; if (!ForgetLater(id, e, err)) return false; }   // it stands still now
         if (!watchUvs) return true;
         unsigned long long uvs = kUvSeed;
         for (LONG k = 0; k < uvSets.GetCount(); ++k) {
@@ -2220,6 +2251,12 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
             }
             if (!InteropSetMeshColours(id, rgba.empty() ? nullptr : rgba.data(), uint32_t(nodes), err)) { e.uploaded = false; return false; }
         }
+        // motion blur: a mesh whose points moved at a frame change deforms, and its points a little later are read too
+        if (onlyIfMoved) e.deforming = pointsMoved;
+        if (topology) e.deforming = false;
+        double when = 0.0;
+        if (e.deforming && MotionLaterTime(when)) { if (!ReadLater(id, e, vertices, nodes, err)) return false; }
+        else if (!ForgetLater(id, e, err)) return false;
     }
     static int levels = 0;
     if (topology && e.subdivision && levels < 10) {
@@ -2592,6 +2629,12 @@ MotionRead ReadMotion() {
     m.longest = float(number(L"MotionLongest", 96.0));
     m.samples = int(number(L"MotionSamples", 16));
     return m;
+}
+
+bool MotionLaterTime(double& when) {
+    if (!g_motion.on) return false;
+    when = g_motion.frame + g_motion.later;
+    return true;
 }
 
 bool SameMatrix(const float a[16], const float b[16]) {
@@ -3300,9 +3343,9 @@ void MirrorPostEffects(PostEffects& post) {
 int MirrorMovingQuality(bool& noRays) {
     const Property settings(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
     noRays = true;
-    if (!settings.IsValid()) return 50;   // (the defaults of the settings)
+    if (!settings.IsValid()) return 0;   // off unless switched on (the default of the setting)
     const CValue on = settings.GetParameterValue(L"MovingQuality"), percent = settings.GetParameterValue(L"MovingResolution"), rays = settings.GetParameterValue(L"MovingNoRays");
-    if (!on.IsEmpty() && !bool(on)) return 0;
+    if (on.IsEmpty() || !bool(on)) return 0;
     if (!rays.IsEmpty()) noRays = bool(rays);
     return percent.IsEmpty() ? 50 : (std::min)((std::max)(int(std::lround(double(percent))), 25), 100);
 }

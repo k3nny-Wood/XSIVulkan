@@ -371,7 +371,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
     whole(L"DebugView", L"Debug view", 0, 0, 6);   // interop.h: DebugView
-    flag(L"MovingQuality", L"Lower quality while the view moves", true);
+    flag(L"MovingQuality", L"Lower quality while the view moves", false);
     whole(L"MovingResolution", L"Resolution while moving (percent)", 50, 25, 100);
     flag(L"MovingNoRays", L"No ray tracing while moving", true);
     return CStatus::OK;

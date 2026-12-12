@@ -157,6 +157,9 @@ bool InteropDisplaceMesh(uint32_t id, const float* base, uint32_t nodes, const u
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err);
 // Vertex colours (RGBA8, one per vertex, same order as the vertices) that multiply the surface colour; null takes them away.
 bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCount, std::string& err);
+// Motion blur of a deforming mesh: where each vertex (3 floats, in the mesh's own space, same order as the vertices) will be at the
+// time ViewFrame::viewLater and DrawItem::modelLater are taken at; null takes them away (the mesh then only moves as a whole).
+bool InteropSetMeshLater(uint32_t id, const float* positions, uint32_t vertexCount, std::string& err);
 
 // Volumes (fog, clouds): a box with a density grid, ray-marched in the last pass with the scene's lights.
 struct VolumeItem {
@@ -216,6 +219,7 @@ int InteropRefined();
 bool InteropWantsMore();
 int InteropSkippedFrames();   // host copy mode: frames that were not rendered because the picture had not changed
 std::string InteropDeviceName();
+std::string InteropFaultReport();   // after a lost device: the last passes the GPU reached (NVIDIA checkpoints)
 // A lighter frame while the view moves: `percent` of the width and height (the picture is stretched over the view) and,
 // with `noRays`, no ray tracing (bounce light, sky shadows, traced reflections and refraction) and no refinement.
 void InteropLowerForMotion(ViewFrame& f, int percent, bool noRays);

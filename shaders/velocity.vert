@@ -3,9 +3,7 @@
 // push: the clip space position now (projection * view * model), and the same point a little later (the view and the model at that time).
 layout(push_constant) uniform Push { mat4 now; mat4 later; } pc;
 layout(location = 0) in vec3 inPosition;
-layout(location = 1) in vec3 inNormal;
-layout(location = 2) in vec2 inUV;
-layout(location = 3) in vec4 inColour;
+layout(location = 3) in vec3 inLater;   // the same point a little later, in the mesh's own space (a deforming mesh; else the point itself)
 layout(location = 0) out vec4 vNow;
 layout(location = 1) out vec4 vLater;
 void main() {
@@ -13,5 +11,5 @@ void main() {
     c.z = (c.z + c.w) * 0.5;   // as in mesh.vert
     gl_Position = c;
     vNow = c;
-    vLater = pc.later * vec4(inPosition, 1.0);
+    vLater = pc.later * vec4(inLater, 1.0);
 }

@@ -1462,6 +1462,15 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
             box.moving = false; f.viewLater[12] -= 0.5f;   // the camera moves instead
             draw({box});
             Check(at(0.16f, 0.0f).c[0] > before.c[0] + 25, "a moving camera blurs a still object");
+            // a deforming mesh: the object stands, its points move (skin, shapes); the camera stands again
+            f.viewLater[12] += 0.5f;
+            const float later[4][3] = {{0.35f, -0.15f, 0}, {0.65f, -0.15f, 0}, {0.65f, 0.15f, 0}, {0.35f, 0.15f, 0}};
+            Check(InteropSetMeshLater(85, &later[0][0], 4, err), "a deforming mesh's later points upload");
+            draw({box});
+            Check(at(0.16f, 0.0f).c[0] > before.c[0] + 25 && at(-0.16f, 0.0f).c[0] > before.c[0] + 25, "a deforming mesh streaks along its points' movement");
+            Check(InteropSetMeshLater(85, nullptr, 0, err), "and its later points can be taken away");
+            draw({box});
+            Check(abs(int(at(0.16f, 0.0f).c[0]) - int(before.c[0])) <= 4, "after which it stands sharp again");
             f.motionBlur = 0.0f; reset();
         }
         {   // ICE particles: a red sphere and a green box, made into one mesh with a colour a vertex

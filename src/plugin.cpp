@@ -49,6 +49,7 @@ std::map<HDC, Rect> g_wholeViews;   // each view's viewport at the start of its 
 int g_viewReports = 0;
 
 bool g_audited = false, g_failed = false, g_reported = false;
+bool g_restartDevice = false;   // XsiVkRefresh after a failure: the next redraw makes the Vulkan device anew (it needs the view's OpenGL context)
 bool g_invertNormalY = false;   // XsiVkFlipNormals
 
 // XsiVkStats: where the time of each redraw goes, and how often redraws really happen.
@@ -57,6 +58,7 @@ struct Stats { bool on = false; double first = 0, last = 0; int redraws = 0; std
 
 double NowMs() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 double g_lastDraw = 0;                    // when a view last drew with this mode (0: never)
+constexpr bool kIdleReleaseOn = false;
 constexpr double kIdleReleaseMs = 30000;  // no view drew for this long: the renderer's copies of the scene are freed
 
 void CountRedraw(const char* work, double start, double sync, double render, double overlay) {
@@ -350,6 +352,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
     g_lastDraw = start;
     double synced = start, rendered = start;
     std::unique_ptr<WholeView> whole;   // stays until XSI's overlay is drawn too
+    if (g_restartDevice && wglGetCurrentContext()) { g_restartDevice = false; InteropShutdown(); }
     if (!g_failed && wglGetCurrentContext()) {
         GLint vp[4] = {};
         GLfloat mv[16], pr[16];
@@ -407,7 +410,21 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         // a volume's density comes from nodes whose sliders Softimage reports only when they are let go: while a button is held the view is read again
         else if (ok && MirrorShowsVolumes() && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) AskRepaint(WindowFromDC(wglGetCurrentDC()), 100);
         rendered = NowMs();
-        if (!ok) { g_failed = true; Report("renderer FAILED: " + err + "\n", true); }
+        if (!ok) {
+            // a lost device (the GPU faulted or was reset) cannot be used again: everything is made anew, at most three times a minute
+            static std::vector<double> restarts;
+            restarts.erase(std::remove_if(restarts.begin(), restarts.end(), [&](double at) { return start - at > 60000.0; }), restarts.end());
+            const bool lost = err.find("(-4)") != std::string::npos;
+            Report("renderer FAILED: " + err + "\n" + (lost ? InteropFaultReport() + "\n" : std::string()), true);
+            if (lost && restarts.size() < 3) {
+                restarts.push_back(start);
+                Log("the Vulkan device was lost (GPU fault): starting it again");
+                InteropShutdown();
+                MirrorReset();
+                g_reported = false;
+                AskRepaint(WindowFromDC(wglGetCurrentDC()), 200);
+            } else g_failed = true;
+        }
         else if (!g_reported) {
             g_reported = true;
             std::ostringstream o;
@@ -510,7 +527,7 @@ PLUGIN_EXPORT XSI::CStatus XsiVkCommand_OnEvent(XSI::CRef& ref) {
 }
 
 PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Init(XSI::CRef&) { return XSI::CStatus::OK; }
-PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Execute(XSI::CRef&) { g_failed = false; MirrorReset(); return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkRefresh_Execute(XSI::CRef&) { if (g_failed) g_restartDevice = true; g_failed = false; MirrorReset(); return XSI::CStatus::OK; }
 
 // For a hotkey: puts the view under the mouse in the XsiVulkan mode. The script sets what Softimage's own SetDisplayMode
 // procedure sets (that one cannot be called from a plug-in): the mode's name on the view's camera, and its display
@@ -571,7 +588,9 @@ PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
 
 // ---- Megascans (Quixel Bridge) ----
 PLUGIN_EXPORT XSI::CStatus XsiVkIdle_OnEvent(XSI::CRef&) {
-    if (g_lastDraw > 0 && !MirrorReleased() && NowMs() - g_lastDraw > kIdleReleaseMs) {
+    // Switched off: a view that is open but has nothing new to draw does not draw either, so this freed the scene under an idle
+    // view, and the next redraw read everything again (seconds on a big scene). Kept for when views can be told apart by mode.
+    if (kIdleReleaseOn && g_lastDraw > 0 && !MirrorReleased() && NowMs() - g_lastDraw > kIdleReleaseMs) {
         MirrorRelease();
         Log("no XsiVulkan view has drawn for 30 s: the renderer's copy of the scene was freed");
     }
