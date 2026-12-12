@@ -84,7 +84,7 @@ XsiVulkan mode.
   direction) are not read. **Albedo tint** multiplies a picture on Albedo (glTF's baseColorFactor; black: none). **Alpha** (glTF alphaMode): *Alpha mode* 0 opaque, 1 mask, 2 blend; the alpha is the albedo picture's alpha
   times *Opacity*. Mask cuts out texels under *Alpha cutoff* (also from shadows and occlusion). Blend mixes the surface
   over what is behind it, in the same single layer as glass: only the nearest blended or see-through surface of a
-  pixel is shown, others behind it are not; blended surfaces cast no shadow, and ray traced reflections and bounce light
+  pixel is shown, others behind it are not; blended surfaces cast no shadow (except by rays), and ray traced reflections and bounce light
   see masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
   picture's alpha channel through its Alpha output, its grey through its Color output (so a picture of its own makes
   the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).
@@ -192,12 +192,27 @@ outline, shadows, occlusion and reflections follow the relief.
 ## Shadows, occlusion, reflections and bounce light
 
 `Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the
-ground shadow.
+ground shadow and shadows by rays.
 
 - **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
   ground shadow that darkens the background or HDR picture below the scene.
   A map is drawn again only when its light or an object that casts into it changes, so orbiting a still scene costs no
   shadow drawing.
+- **Shadows by rays** (off by default; needs ray tracing): the lights that cast shadows are shadowed by rays against
+  the scene instead of maps, per pixel in the shading pass, so a large set loses no detail and shadows stay sharp
+  where objects touch. They are soft by the light's size: an area light by its rectangle or disc, a point or spot light
+  matched to Cycles by its own size, other point, spot and infinite lights by *Size of lights without one* (degrees,
+  as seen from the point lit; 0 is sharp). Each pixel sends *Rays to each light per pixel* (1 to 16, default 1) to
+  points spread over the light, placed differently from pixel to pixel and from frame to frame, so refinement and
+  temporal anti-aliasing average them into a smooth soft edge; without either, a soft edge is grainy. Rays stop at
+  the first thing in the way. Alpha masked surfaces are cut out as in the maps, alpha blended ones let their share of
+  the light through (on average) instead of casting no shadow, and glass still casts none. These lights draw no maps,
+  so a point light no longer takes six of the eight, and get no contact shadows (the rays find those). The ground
+  shadow and volumes trace them too (one ray per light at each step through a volume). Off by default: a still
+  scene's maps are kept and cost nothing while the camera orbits, whereas the rays cost every frame (about one ray per
+  light per pixel), so it is a trade of speed for quality except where objects or lights keep moving and the maps are
+  redrawn every frame. Smooth-shaded meshes with few polygons can show a faceted dark edge where the light grazes them
+  (rays start from the flat triangles). XsiVkStats shows the shading pass as "shading, shadows by rays" while it is on.
 - **Ambient occlusion:** screen space.
 - **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
   includes occlusion and the colour reflected by nearby surfaces.
@@ -288,7 +303,7 @@ it has no effect.
 
 Measured with Sycles 2.4.1 renders: the standalone test compares lights with the formulas the renders follow, and view
 transforms with rendered pixels, each within 3 levels of 255. Not matched: shadows, bounce light, reflections and
-subsurface scattering are approximations (area light shadows come from the middle of the light, and its lighting
+subsurface scattering are approximations (area light shadows come from the middle of the light, unless they are by rays, and its lighting
 ignores the part of a light below a surface's horizon); textures on light shaders, IES and light groups are not read;
 Softimage light area shapes other than rectangle and disc are shown as point lights; only the rectangle was compared.
 

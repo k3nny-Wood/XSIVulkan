@@ -17,6 +17,9 @@ layout(set = 0, binding = 11) uniform sampler2D normalMapB;
 layout(set = 0, binding = 12) uniform sampler2D roughnessMapB;
 #include "scene.glsl"
 #include "shadow.glsl"
+#ifdef RAY_SHADOWS
+#include "rt.glsl"
+#endif
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
@@ -121,9 +124,10 @@ vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec
 }
 
 vec3 gContact = vec3(1.0);   // contact shadows at this pixel: the sky's sun, two scene lights
+vec3 gFace = vec3(0.0);      // the triangle's own normal, facing the eye: shadow rays start off it
 // a scene light's shadow, with its contact shadow
 float shadowAt(int i, vec3 p, vec3 n) {
-    const float mapped = shadowOf(i, p, n);
+    const float mapped = shadowOf(i, p, scene.lights[i].color.w < -1.5 ? gFace : n);
     const int which = i == int(floor(scene.contact.y + 0.5)) ? 1 : i == int(floor(scene.contact.z + 0.5)) ? 2 : 0;
     return which == 0 ? mapped : min(mapped, mix(1.0, gContact[which], scene.shadowing.y));
 }
@@ -321,6 +325,7 @@ void main() {
     const vec3 toEye = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-p);
     vec3 face = cross(dFdx(p), dFdy(p));   // the triangle's own normal, turned towards the eye
     if (dot(face, toEye) < 0.0) face = -face;
+    gFace = dot(face, face) > 0.0 ? normalize(face) : toEye;
     const bool front = dot(n, face) >= 0.0;   // false: the inside of a surface is seen
     seeThrough = physical && (extras[vItem].glass.x > 0.0 || extras[vItem].glass.z > 1.5);
     if (dot(n, face) < 0.0) n = -n;        // two sided

@@ -25,8 +25,9 @@ for src in sorted(glob.glob(os.path.join(root, 'shaders', '*.vert')) + glob.glob
     name = os.path.basename(src).replace('.', '_')
     spv = os.path.join(tempfile.mkdtemp(), name + '.spv')
     text = open(src, encoding='utf-8').read()
-    def expand(body):
-        return chr(10).join(expand(open(os.path.join(root, 'shaders', l.split('"')[1]), encoding='utf-8').read()) if l.startswith('#include "') else l for l in body.split(chr(10)))
+    def expand(body, top=True):   # (a whole shader included by a variant of it leaves its #version to the variant's)
+        return chr(10).join(expand(open(os.path.join(root, 'shaders', l.split('"')[1]), encoding='utf-8').read(), False) if l.startswith('#include "') else l
+                            for l in body.split(chr(10)) if top or not l.startswith('#version'))
     lines = expand(text).split(chr(10))
     full = os.path.join(tempfile.mkdtemp(), os.path.basename(src))
     open(full, 'w', encoding='utf-8').write(chr(10).join(lines))

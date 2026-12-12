@@ -8,6 +8,8 @@ struct Surface {          // one drawn item, in the order of the instances (inte
     uvec4 range;          // first index, texture slot; of the upper layer and of the mask (0: one layer)
     vec4 values;          // roughness, metallic, index of refraction, 1 for glass
     vec4 tile, tileB, tileMask;   // uv * xy + zw
+    vec4 cutout;          // for the shadow rays, cut out by the alpha of a picture: cutoff (-1: alpha blended, see shadowBlocked),
+                          // alpha factor, 1 to read the grey instead of the alpha, the picture's slot (0: not cut out)
 };
 layout(set = 2, binding = 0) uniform accelerationStructureEXT world;
 layout(set = 2, binding = 1, std430) readonly buffer Surfaces { Surface surfaces[]; };
@@ -155,4 +157,69 @@ Nearest nearestAlong(vec3 from, vec3 direction) {
     if (dot(found.normal, direction) > 0.0) found.normal = -found.normal;
     found.colour = toLinear(clamp(pictured(s, uv, 0.0) * s.color.rgb, 0.0, 1.0));
     return found;
+}
+
+// Whether anything is in the way, for the shadows of the scene's lights. Surfaces cut out by their picture's alpha (their instances
+// are not opaque) let the ray through where the alpha is under the cutoff, as in the shadow maps; an alpha blended surface stops it
+// where the alpha is over `chance` (0..1, a different one for each ray), so that the frames averaged let its share of the light through.
+bool shadowBlocked(vec3 from, vec3 direction, float farthest, float chance) {
+    rayQueryEXT query;
+    rayQueryInitializeEXT(query, world, gl_RayFlagsTerminateOnFirstHitEXT, 0x01, from, 0.0, direction, farthest);
+    while (rayQueryProceedEXT(query)) {
+        if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
+        const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)];
+        const uint first = s.range.x + 3u * uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, false));
+        const vec2 bary = rayQueryGetIntersectionBarycentricsEXT(query, false);
+        const vec3 weight = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        Floats vertices = Floats(s.vertices);
+        Indices indices = Indices(s.indices);
+        vec2 uv = vec2(0.0);
+        for (int k = 0; k < 3; ++k) {
+            const uint v = indices.i[first + uint(k)] * 8u;
+            uv += weight[k] * vec2(vertices.v[v + 6u], vertices.v[v + 7u]);
+        }
+        const vec4 t = textureLod(maps[nonuniformEXT(uint(s.cutout.w + 0.5))], uv * s.tile.xy + s.tile.zw, 0.0);
+        const float alpha = clamp(s.cutout.y * (s.cutout.z > 0.5 ? (t.r + t.g + t.b) / 3.0 : t.a), 0.0, 1.0);
+        if (alpha >= (s.cutout.x < 0.0 ? max(chance, 1e-3) : s.cutout.x)) rayQueryConfirmIntersectionEXT(query);
+    }
+    return rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Shadows by rays (scene.shadowRays): the share of light i that p (view space) sees, from rays to points spread over the light. An
+// area light is its rectangle; a point or spot light a disc of its radius facing p (matched to Cycles: its own size; else the size
+// set, seen from p); an infinite light a cone of directions that wide. The points are placed differently from pixel to pixel and
+// from frame to frame, so that the frames averaged (a still view's refinement, temporal anti-aliasing) give a smooth soft edge.
+// n (view space, or zero) lifts the rays off the surface; the parts of the light below its horizon are left out, as the light
+// arriving is worked out for a surface that sees all of the light.
+float tracedShadow(int i, vec3 p, vec3 n) {
+    const Light light = scene.lights[i];
+    if (max(light.color.r, max(light.color.g, light.color.b)) <= 0.0) return 1.0;   // no light to shadow
+    const int type = int(light.positionType.w + 0.5), rays = clamp(int(scene.shadowRays.x + 0.5), 1, 16);
+    const bool placed = type == 0 || type == 2;
+    // a little off the surface: as far as its depth may be off, which grows with the distance from the eye
+    const float lift = (scene.info.w > 0.5 ? scene.sizes.x : max(-p.z, scene.sizes.x * 0.01)) * 1e-3;
+    const vec3 from = (scene.inverseView * vec4(p + n * lift, 1.0)).xyz, to = light.positionType.xyz - p;
+    const float chance = fract(stillNoise(gl_FragCoord.yx + 17.0) + scene.skyInfo.w * 0.7548777 + scene.shadowRays.z * 0.5698403);
+    const vec2 start = vec2(fract(noise(gl_FragCoord.xy) + scene.shadowRays.z), chance);
+    // the light's middle and two directions across it, half its size each way
+    vec3 middle = placed || type == 3 ? to : -light.directionCone.xyz, across = light.axisU.xyz, down = light.axisV.xyz;
+    if (type != 3) {
+        const vec3 d = normalize(middle), side = normalize(cross(abs(d.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), d));
+        const float radius = !placed ? scene.shadowRays.y : light.shape.x > 0.5 ? light.axisU.w : length(to) * scene.shadowRays.y;
+        across = side * radius;
+        down = cross(d, side) * radius;
+    }
+    const int count = dot(across, across) + dot(down, down) > 0.0 ? rays : 1;   // a light without a size: one ray is all there is
+    float seen = 0.0, all = 0.0;
+    for (int k = 0; k < count; ++k) {
+        const vec2 s = fract(start + float(k) * vec2(0.7548777, 0.5698403));   // R2 points, moved for this pixel
+        vec2 on = s * 2.0 - 1.0;
+        if (type != 3) { const float a = 6.2831853 * s.y; on = vec2(cos(a), sin(a)) * sqrt(s.x); }   // a disc
+        const vec3 aim = middle + across * on.x + down * on.y;
+        if (dot(aim, n) <= 0.0 && dot(n, n) > 0.0) continue;   // below the horizon
+        all += 1.0;
+        const float farthest = placed || type == 3 ? length(aim) - lift : 1e30;
+        if (farthest > 0.0 && !shadowBlocked(from, normalize(mat3(scene.inverseView) * aim), farthest, fract(chance * 13.7 + float(k) * 0.618034))) seen += 1.0;
+    }
+    return all > 0.0 ? seen / all : 1.0;
 }

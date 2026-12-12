@@ -59,6 +59,12 @@ struct ViewFrame {
     // effects, all off when zero
     int shadowLights;      // how many lights cast shadows, in order (a point light takes six of the eight maps)
     float shadowSoftness, shadowStrength;   // filter radius in map texels; 0..1
+    // 1: the shadow casting lights are shadowed by rays (where the GPU has ray queries) instead of shadow maps, soft by the light's
+    // size: rays to each light per pixel, aimed at points spread over it, and the size in degrees of a light that has none of its
+    // own (an infinite light; a point or spot light not matched to Cycles), as seen from the point lit
+    int rayShadows = 0;
+    int rayShadowRays = 1;
+    float rayShadowSize = 2.0f;
     int contactShadows;    // screen space: small shadows of the sky's sun and the shadow casting lights
     int occlusion;         // screen space ambient occlusion
     float occlusionRadius, occlusionStrength, occlusionOnDirect;   // radius as a share of the scene's size

@@ -1601,6 +1601,38 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     InteropClearMeshes();
     printf("effect checks done\n");
     if (!InteropHasRayTracing()) { printf("ray tracing not available: skipped\n"); return; }
+    {   // shadows by rays: the blocker over the receiver again, seen straight on
+        Identity(f.view);
+        quad(50, receiver, 0, 0, 1); quad(51, blocker, 0, 0, 1);
+        f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+        f.shadowLights = 1; f.shadowStrength = 1.0f; f.rayShadows = 1; f.rayShadowRays = 1; f.rayShadowSize = 0.0f;
+        draw(scene);
+        Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "an infinite light's shadow by rays falls beside the blocker");
+        Check(Near(at(0.6f, 0.0f), 110, 110, 110), "and leaves the rest lit, without acne");
+        f.lights[0] = SceneLight{0, {0.5f, 0.5f, 0.5f}, {0.9f, 0, 1.5f}, {0, 0, -1}, 0};
+        draw(scene);
+        Check(Near(at(-0.5f, 0.0f), 30, 30, 30) && at(0.6f, 0.0f).c[0] > 70, "a point light's shadow by rays");
+        // a large light: the shadow's rim (x -0.675 for a point light at the light's middle) half lit
+        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+        f.rayShadowSize = 20.0f; f.rayShadowRays = 16;
+        draw(scene);
+        const Px rim = at(-0.675f, 0.0f);
+        printf("shadow by rays: rim of a 20 degree light %d (30 shadowed .. 110 lit)\n", int(rim.c[0]));
+        Check(rim.c[0] > 45 && rim.c[0] < 95, "a large light gives a soft edge");
+        Check(Near(at(-0.3f, 0.0f), 30, 30, 30) && Near(at(0.6f, 0.0f), 110, 110, 110), "inside and far outside it stays as it was");
+        // an alpha masked blocker whose picture is cut out everywhere (its corners have uv 0, 0) casts none
+        const uint8_t clear_[4] = {255, 255, 255, 0}, solid[4] = {255, 255, 255, 255};
+        Check(InteropSetTexture(90, clear_, 1, 1, err) && InteropSetTexture(91, solid, 1, 1, err), "cut out pictures upload");
+        DrawItem cut = scene[1]; cut.pbr = 1; cut.roughness = 1.0f; cut.alphaMode = 1; cut.texture = 90;
+        f.rayShadowSize = 0.0f; f.rayShadowRays = 1;
+        draw({scene[0], cut});
+        Check(Near(at(-0.5f, 0.0f), 110, 110, 110), "a cut out blocker lets the shadow rays through");
+        cut.texture = 91; draw({scene[0], cut});
+        Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "where its picture is solid it stops them");
+        f.rayShadows = 0; draw(scene);
+        Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "switched off, the shadow map's shadow is the same");
+        f.shadowLights = 0; f.rayShadowSize = 2.0f; f.lightCount = 0;
+    }
     // the looking-down view again: a grey floor with a red wall at its back, then a wall out of sight above
     Identity(f.view); f.view[5] = c; f.view[6] = c; f.view[9] = -c; f.view[10] = c;
     quad(60, floor_, 0, 1, 0); quad(61, wall, 0, 0, 1);
@@ -1790,6 +1822,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     a.subsurface = 0.0f; f.shadowLights = 0; f.occlusion = 0; f.reflections = 0; f.groundShadow = 0; f.bounceRays = 0; f.reflectionRays = 0; timed("no effects");
     a.subsurface = 0.5f; timed("+ subsurface scattering");
     f.shadowLights = 3; timed("+ shadows (3 lights)");
+    if (InteropHasRayTracing()) { f.rayShadows = 1; timed("  the same shadows by rays (1 ray a light)"); f.rayShadows = 0; }
     f.occlusion = 1; timed("+ ambient occlusion");
     f.reflections = 1; timed("+ screen space reflections");
     if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.smoothReflections = 1; timed("+ reflection smoothing"); f.refineSamples = 64; timed("+ refinement"); f.refineSamples = 0; f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }

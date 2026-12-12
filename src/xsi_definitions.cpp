@@ -346,6 +346,9 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     whole(L"ShadowLights", L"Lights casting shadows", 3, 0, 8);
     real(L"ShadowSoftness", L"Softness", 2.0, 0.0, 16.0);
     real(L"ShadowStrength", L"Strength", 1.0, 0.0, 1.0);
+    flag(L"RayShadows", L"Shadows by rays instead of shadow maps", false);
+    whole(L"RayShadowRays", L"Rays to each light per pixel", 1, 1, 16);
+    real(L"RayShadowSize", L"Size of lights without one (degrees)", 2.0, 0.0, 20.0);
     flag(L"GroundShadow", L"Ground shadow", false);
     real(L"GroundHeight", L"Ground height", 0.0, -100.0, 100.0);
     flag(L"AO", L"Ambient occlusion", true);
@@ -397,6 +400,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Still views: frames are averaged while nothing changes, which clears grain and smooths edges", {L"Refine", L"RefineSamples"});
     group(L"Moving views: each frame is shifted by a part of a pixel and blended with the ones before, which smooths edges (FXAA is left out)", {L"TemporalAA"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"ContactShadows", L"GroundShadow", L"GroundHeight"});
+    group(L"Shadows by rays (where the graphics card has ray tracing): soft by the size of each light; area lights by their shape", {L"RayShadows", L"RayShadowRays", L"RayShadowSize"});
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength", L"BounceDenoise"});
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
