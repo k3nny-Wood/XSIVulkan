@@ -55,7 +55,7 @@ normal maps and re-reading the scene.
 XsiVulkan mode.
 
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
-`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes. It also lists the GPU time of each pass (shadow maps, depth, occlusion, shading, glass, the last pass, post effects and so on), averaged over the frames rendered in between, from Vulkan timestamps; a frame that did not change is not rendered and is not counted. Below the times it says how many shadow map layers were drawn and how many were kept from an earlier frame.
+`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes. It also lists the GPU time of each pass (shadow maps, depth, occlusion, shading, glass, the last pass, post effects and so on), averaged over the frames rendered in between, from Vulkan timestamps; a frame that did not change is not rendered and is not counted. Below the times it says how many shadow map layers were drawn and how many were kept from an earlier frame. It also counts the objects drawn and those left out by frustum culling, in the views and in the shadow maps (an object whose bounds lie outside the view, or outside a light's frustum, is not drawn there; ray tracing still sees it).
 `Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
 `Application.XsiVkInstances()` returns what the view would draw for model instances, one line per mesh.
 `Application.XsiVkStale()` tells how many meshes in view differ from what Softimage has now (0 when up to date).

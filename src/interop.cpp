@@ -251,6 +251,7 @@ struct State {
     // draws over them, and the key says so)
     uint64_t shadowKey[kShadowLayers] = {};
     uint64_t shadowLayersDrawn = 0, shadowLayersKept = 0;   // since GPU timing was switched on (XsiVkStats)
+    uint64_t viewDraws = 0, viewCulled = 0, shadowDraws = 0, shadowCulled = 0;   // and items drawn or left out as outside the view, a shadow map
     VkCommandPool pool{};
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
@@ -2007,9 +2008,33 @@ uint64_t ShadowKey(const float world[16], const std::vector<uint64_t>& casters) 
     return k.h ? k.h : 1;
 }
 
+// Whether an item's mesh, placed by its model, may be seen through `clip` (a matrix from world space to clip space, as drawn: -w to w on
+// every axis, as OpenGL's, which mesh.vert turns into Vulkan's depth). Its box (the mesh's bounds) is tested against the six planes:
+// it is left out only when all eight corners lie beyond one of them, so a box that is in doubt is kept. False for an item with
+// nothing to draw (which the passes leave out anyway).
+bool MayShow(const float clip[16], const DrawItem& d) {
+    const auto found = S.meshes.find(d.mesh);
+    if (found == S.meshes.end() || !found->second.indexCount) return false;
+    const Mesh& m = found->second;
+    float to[16];
+    Multiply(clip, d.model, to);
+    int beyond[6] = {};
+    for (int corner = 0; corner < 8; ++corner) {
+        const float p[3] = {corner & 1 ? m.high[0] : m.low[0], corner & 2 ? m.high[1] : m.low[1], corner & 4 ? m.high[2] : m.low[2]};
+        float c[4];
+        for (int r = 0; r < 4; ++r) c[r] = to[r] * p[0] + to[4 + r] * p[1] + to[8 + r] * p[2] + to[12 + r];
+        beyond[0] += c[0] < -c[3]; beyond[1] += c[0] > c[3];
+        beyond[2] += c[1] < -c[3]; beyond[3] += c[1] > c[3];
+        beyond[4] += c[2] < -c[3]; beyond[5] += c[2] > c[3];
+    }
+    for (int k = 0; k < 6; ++k) if (beyond[k] == 8) return false;
+    return true;
+}
+
 // Positions only, for the depth passes: `to` takes a mesh from world space to the pass's clip space.
-void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const float to[16], bool masked = false) {
-    for (const DrawItem& d : items) {
+void DrawDepth(VkCommandBuffer c, const std::vector<const DrawItem*>& items, const float to[16], bool masked = false) {
+    for (const DrawItem* item : items) {
+        const DrawItem& d = *item;
         if (Masks(d) != masked) continue;
         const auto found = S.meshes.find(d.mesh);
         if (found == S.meshes.end() || !found->second.indexCount) continue;
@@ -2637,12 +2662,19 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const bool post = PostOn(f.post) || refining || motion;   // the average is made of the linear picture
     lights.shadowing[3] = post ? 1.0f : 0.0f;
     // see-through surfaces leave the opaque passes (and cast no shadow); they are drawn after them
-    std::vector<DrawItem> opaque, clear_;
-    std::vector<uint32_t> opaqueNumber, clearNumber;
+    // (`opaque` casts the shadows, so it holds every opaque item; the camera's passes draw those of `seen` and `seenClear`, the items
+    // that may be in view: frustum culling. Ray tracing keeps every item, as reflections and bounce light see what the view does not.)
+    std::vector<const DrawItem*> opaque, clear_, seen, seenClear;
+    std::vector<uint32_t> seenNumber, seenClearNumber;
+    float viewProjection[16];
+    Multiply(f.projection, f.view, viewProjection);
     for (size_t i = 0; i < items.size(); ++i) {
         const bool through = !f.debugView && (Blends(items[i]) || (f.refraction && Transmits(items[i])));   // (a debug view draws every surface as opaque)
-        (through ? clear_ : opaque).push_back(items[i]);
-        (through ? clearNumber : opaqueNumber).push_back(uint32_t(i));
+        (through ? clear_ : opaque).push_back(&items[i]);
+        if (!MayShow(viewProjection, items[i])) { ++S.viewCulled; continue; }
+        ++S.viewDraws;
+        (through ? seenClear : seen).push_back(&items[i]);
+        (through ? seenClearNumber : seenNumber).push_back(uint32_t(i));
     }
     const bool glass = !clear_.empty(), bent = glass && S.rays && f.refractionRays > 0;
     lights.trace2[1] = glass ? 1.0f : 0.0f; lights.trace2[2] = bent ? 1.0f : 0.0f; lights.trace2[3] = float((std::min)((std::max)(f.refractionRays, 0), 16));
@@ -2738,42 +2770,53 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     // layers drawn here are known once this frame is submitted, until then they hold nothing known
     uint64_t drawnKeys[kShadowLayers] = {};
     int drawnLayers = 0;
-    std::vector<uint64_t> casterKeys;
-    if (plan.layers) { casterKeys.reserve(opaque.size()); for (const DrawItem& d : opaque) casterKeys.push_back(CasterKey(d)); }
+    // (each layer draws only the casters inside its light's frustum, and its key is made of those alone: an object that moves
+    // outside a light's frustum leaves that light's maps as they are)
+    std::vector<uint64_t> casterKeys, layerKeys;
+    std::vector<const DrawItem*> inLight;
+    if (plan.layers) { casterKeys.reserve(opaque.size()); for (const DrawItem* d : opaque) casterKeys.push_back(CasterKey(*d)); }
     for (int i = 0; i < plan.layers; ++i) {
-        const uint64_t key = ShadowKey(plan.world[i], casterKeys);
+        inLight.clear(); layerKeys.clear();
+        for (size_t k = 0; k < opaque.size(); ++k) {
+            if (!casterKeys[k] || !MayShow(plan.world[i], *opaque[k])) continue;
+            inLight.push_back(opaque[k]);
+            layerKeys.push_back(casterKeys[k]);
+        }
+        const uint64_t key = ShadowKey(plan.world[i], layerKeys);
         if (key == S.shadowKey[i]) { ++S.shadowLayersKept; continue; }
         S.shadowKey[i] = 0;
         drawnKeys[i] = key;
         ++drawnLayers;
+        S.shadowDraws += inLight.size();
+        S.shadowCulled += opaque.size() - inLight.size();
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowPipeline);
-        DrawDepth(t.cmd, opaque, plan.world[i]);
+        DrawDepth(t.cmd, inLight, plan.world[i]);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
-        DrawDepth(t.cmd, opaque, plan.world[i], true);
+        DrawDepth(t.cmd, inLight, plan.world[i], true);
         vkCmdEndRenderPass(t.cmd);
     }
     S.shadowLayersDrawn += uint64_t(drawnLayers);
     if (drawnLayers) stamp("shadow maps");
-    float viewProjection[16];
-    Multiply(f.projection, f.view, viewProjection);
-    auto prepass = [&](VkFramebuffer framebuffer, const std::vector<DrawItem>& list, bool farthest = false) {
+    auto prepass = [&](VkFramebuffer framebuffer, const std::vector<const DrawItem*>& list, bool farthest = false) {
         VkClearValue start = far_;
         if (farthest) start.depthStencil.depth = 0.0f;
         BeginPass(t.cmd, S.depthPass, framebuffer, w, h, &start, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, farthest ? S.backPipeline : S.depthPipeline);
-        for (const DrawItem& d : list) {   // the same matrices as the shading pass, so that the depths agree exactly
+        for (const DrawItem* item : list) {   // the same matrices as the shading pass, so that the depths agree exactly
+            const DrawItem& d = *item;
             float modelView[16], whole[16];
             Multiply(f.view, d.model, modelView);
             Multiply(f.projection, modelView, whole);
             DrawItem placed = d;
             const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             std::memcpy(placed.model, identity, sizeof identity);
-            DrawDepth(t.cmd, {placed}, whole);
+            DrawDepth(t.cmd, {&placed}, whole);
         }
         if (!farthest) {   // alpha masked surfaces cut out by their picture's alpha
             vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.depthMaskPipeline);
-            for (const DrawItem& d : list) {
+            for (const DrawItem* item : list) {
+                const DrawItem& d = *item;
                 if (!Masks(d)) continue;
                 float modelView[16], whole[16];
                 Multiply(f.view, d.model, modelView);
@@ -2781,19 +2824,20 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
                 DrawItem placed = d;
                 const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
                 std::memcpy(placed.model, identity, sizeof identity);
-                DrawDepth(t.cmd, {placed}, whole, true);
+                DrawDepth(t.cmd, {&placed}, whole, true);
             }
         }
         vkCmdEndRenderPass(t.cmd);
     };
-    prepass(t.fbDepth, opaque);
+    prepass(t.fbDepth, seen);
     stamp("depth");
     if (motion) {   // how far each pixel moves between now and a little later; the picture is blurred along it in RecordPost
         VkClearValue starts[2] = {};
         starts[1].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.velocityPass, t.fbVelocity, w, h, starts, 2);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.velocityPipeline);
-        for (const DrawItem& d : opaque) {
+        for (const DrawItem* item : seen) {
+            const DrawItem& d = *item;
             const auto found = S.meshes.find(d.mesh);
             if (found == S.meshes.end() || !found->second.indexCount) continue;
             const Mesh& m = found->second;
@@ -2815,8 +2859,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         stamp("motion vectors");
     }
     if (scatters) {   // the far side of the scattering surfaces
-        std::vector<DrawItem> skins;
-        for (const DrawItem& d : opaque) if (d.pbr && d.subsurface > 0.0f) skins.push_back(d);
+        std::vector<const DrawItem*> skins;
+        for (const DrawItem* d : seen) if (d->pbr && d->subsurface > 0.0f) skins.push_back(d);
         prepass(t.fbBack, skins, true);
         stamp("subsurface: far side depth");
     }
@@ -2835,12 +2879,12 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     clear[3].color.float32[0] = 1.0f;   // far depth for the host
     clear[7].depthStencil.depth = 1.0f;
     // the meshes of a list, with their materials; `numbers` are their places among all items (for the extra values)
-    auto shade = [&](const std::vector<DrawItem>& list, const std::vector<uint32_t>& numbers, VkPipeline pipeline) {
+    auto shade = [&](const std::vector<const DrawItem*>& list, const std::vector<uint32_t>& numbers, VkPipeline pipeline) {
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 1, 1, &t.lightSet, 0, nullptr);
         for (size_t k_ = 0; k_ < list.size(); ++k_) {
             const size_t k = k_;
-            const DrawItem& d = list[k];
+            const DrawItem& d = *list[k];
             const auto found = S.meshes.find(d.mesh);
             if (found == S.meshes.end() || !found->second.indexCount) continue;
             const Mesh& m = found->second;
@@ -2882,17 +2926,17 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         clear[4].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.meshPass, t.fbMesh, w, h, clear, 5);
     }
-    shade(opaque, opaqueNumber, scatters ? S.meshScatterPipeline : S.pipeline);
+    shade(seen, seenNumber, scatters ? S.meshScatterPipeline : S.pipeline);
     vkCmdEndRenderPass(t.cmd);
     stamp("shading");
     if (scatters) { FullScreen(t.cmd, t, S.scatterPass, t.fbScatter, S.scatterPipeline, t.scatterSet); stamp("subsurface scattering"); }
     if (glass) {
-        prepass(t.fbGlassDepth, clear_);
+        prepass(t.fbGlassDepth, seenClear);
         VkClearValue empty[8] = {};
         empty[3].color.float32[0] = 1.0f;
         empty[7].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.meshScatterPass, t.fbGlass, w, h, empty, 8);
-        shade(clear_, clearNumber, S.meshScatterPipeline);
+        shade(seenClear, seenClearNumber, S.meshScatterPipeline);
         vkCmdEndRenderPass(t.cmd);
         stamp("see-through surfaces");
     }
@@ -3307,6 +3351,7 @@ void InteropSetGpuTiming(bool on) {
     S.timedFrames = 0;
     S.timedTotal = 0.0;
     S.shadowLayersDrawn = S.shadowLayersKept = 0;
+    S.viewDraws = S.viewCulled = S.shadowDraws = S.shadowCulled = 0;
     for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
 }
 
@@ -3332,6 +3377,16 @@ std::string InteropGpuTimes() {
     if (S.shadowLayersDrawn + S.shadowLayersKept) {
         snprintf(line, sizeof line, "shadow map layers: %llu drawn, %llu kept from an earlier frame (nothing in them had changed)\n",
                  (unsigned long long)S.shadowLayersDrawn, (unsigned long long)S.shadowLayersKept);
+        o << line;
+    }
+    if (S.viewDraws + S.viewCulled) {
+        snprintf(line, sizeof line, "frustum culling: %llu items drawn in the views, %llu left out as outside them\n",
+                 (unsigned long long)S.viewDraws, (unsigned long long)S.viewCulled);
+        o << line;
+    }
+    if (S.shadowDraws + S.shadowCulled) {
+        snprintf(line, sizeof line, "frustum culling: %llu items drawn in shadow map layers, %llu left out as outside the light's frustum\n",
+                 (unsigned long long)S.shadowDraws, (unsigned long long)S.shadowCulled);
         o << line;
     }
     return o.str();
