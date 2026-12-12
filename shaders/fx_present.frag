@@ -1,7 +1,8 @@
 #version 450
 // The last step: anti-aliasing (FXAA), chromatic aberration and the vignette (after ISX's).
-// p0: size, anti-aliasing on, chromatic aberration; p1: vignette strength, size
+// p0: size, anti-aliasing on, chromatic aberration; p1: vignette strength, size. Dithered by the shared image's step (dither.glsl).
 #include "fx.glsl"
+#include "dither.glsl"
 float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
 vec3 tap(vec2 uv) {
     const float apart = fx.p[0].w;
@@ -31,5 +32,5 @@ void main() {
         alpha = 1.0 - (1.0 - cover) * keep;
         colour = colour * keep * cover / max(alpha, 1e-4);
     }
-    oColor = vec4(colour, alpha);
+    oColor = dithered(vec4(colour, alpha));   // (into the shared image: dithered when that is 8 or 10 bits)
 }

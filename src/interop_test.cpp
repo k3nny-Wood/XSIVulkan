@@ -450,6 +450,49 @@ static void InstanceChecks(unsigned fbo, BindFn bindF) {
     printf("instancing checks done\n");
 }
 
+// The colour precision of the picture handed to OpenGL: a dark ramp across the view, read back from an 8-bit framebuffer. Rounded to 8 bits
+// as before it is a staircase (a change of value at each band); dithered, or finer and dithered on the OpenGL side, it changes at many
+// pixels and averages to the same ramp.
+static void PrecisionChecks(unsigned fbo, BindFn bindF) {
+    const int w = 640, h = 64;
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    std::string err;
+    const float quad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
+    const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+    const uint8_t rgba[16] = {8, 8, 8, 255,  40, 40, 40, 255,  40, 40, 40, 255,  8, 8, 8, 255};   // dark on the left, less dark on the right
+    Check(InteropSetMesh(96, quad, 4, two, 6, err) && InteropSetMeshColours(96, rgba, 4, err), "the ramp uploads");
+    DrawItem d = Item(96, 255, 255, 255);
+    d.color[3] = 0.0f;   // constant: the colour as it is
+    auto ramp = [&](int precision, int& changes, double& mean) {
+        f.colourPrecision = precision;
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, {d}, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "a ramp frame renders");
+        std::vector<unsigned char> row(size_t(w) * 4);
+        glReadPixels(0, h / 2, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, row.data());
+        changes = 0; mean = 0.0;
+        for (int x = 0; x < w; ++x) { mean += row[size_t(x) * 4]; if (x && row[size_t(x) * 4] != row[size_t(x - 1) * 4]) ++changes; }
+        mean /= w;
+        printf("colour precision %d: %d changes of value along the ramp, average %.2f; %s\n", precision, changes, mean, InteropColourNote().c_str());
+    };
+    int stairs = 0;
+    double plain = 0.0;
+    ramp(0, stairs, plain);
+    Check(InteropColourNote().find("8-bit") == 0, "8 bits as before when asked for");
+    for (int precision : {2, 3, 4, 1}) {
+        int changes = 0;
+        double mean = 0.0;
+        ramp(precision, changes, mean);
+        Check(changes > 4 * stairs, "a dithered or finer picture has no bands");
+        Check(std::fabs(mean - plain) < 0.75, "and averages to the same ramp");
+    }
+    Check(InteropColourNote().find("automatic") != std::string::npos, "the automatic choice says so");
+    InteropRemoveMesh(96);
+}
+
 // Two layers of pictures blended by a mask, and their tiling.
 static void LayerChecks(unsigned fbo, BindFn bindF) {
     const int w = 640, h = 360;
@@ -2233,6 +2276,7 @@ int main(int argc, char** argv) {
     DisplaceChecks(fbo[0], bindF);
     LayerChecks(fbo[0], bindF);
     VertexColourChecks(fbo[0], bindF);
+    PrecisionChecks(fbo[0], bindF);
     VolumeChecks(fbo[0], bindF);
     InstanceChecks(fbo[0], bindF);
     {   // XsiVkStats' GPU times: every rendered frame was timed (unless the queue has no timestamps)

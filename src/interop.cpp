@@ -93,6 +93,17 @@ VKAPI_ATTR VkBool32 VKAPI_CALL OnValidation(VkDebugUtilsMessageSeverityFlagBitsE
 struct Push { float mvp[16]; float normal[3][4]; float color[4]; };   // 128 bytes: the size every device guarantees
 const VkFormat kFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT};   // colour, depth
 const GLenum kGlFormats[2] = {GL_RGBA8, GL_R32F};
+// The finished picture handed to OpenGL (ViewFrame::colourPrecision): the format of the shared colour image and of the passes writing it,
+// how OpenGL takes it, its bytes a pixel (host copy), its bits a channel, and the dither added before it is rounded (a step of the
+// format, colour and alpha; see dither.glsl). The first is kFormats[0] as it always was. 10 bits keep only 2 bits of alpha (the coverage
+// the host blends by): four levels, which no dither helps, so its alpha is not dithered.
+enum Handoff { kHandoff8, kHandoffDither8, kHandoff10, kHandoffHalf, kHandoffs };
+struct HandoffFormat { VkFormat vk; GLenum gl, glType; uint32_t bytes; int bits; float ditherColour, ditherAlpha; const char* name; };
+const HandoffFormat kHandoffFormats[kHandoffs] = {
+    {VK_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, GL_UNSIGNED_BYTE, 4, 8, 0.0f, 0.0f, "8-bit"},
+    {VK_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, GL_UNSIGNED_BYTE, 4, 8, 1.0f / 255.0f, 1.0f / 255.0f, "8-bit, dithered"},
+    {VK_FORMAT_A2B10G10R10_UNORM_PACK32, GL_RGB10_A2, GL_UNSIGNED_INT_2_10_10_10_REV, 4, 10, 1.0f / 1023.0f, 0.0f, "10-bit (2-bit alpha)"},
+    {VK_FORMAT_R16G16B16A16_SFLOAT, GL_RGBA16F, GL_HALF_FLOAT, 8, 16, 0.0f, 0.0f, "16-bit float"}};
 struct GpuLight { float positionType[4], directionCone[4], color[4], shape[4], axisU[4], axisV[4]; };
 constexpr int kShadowLayers = 8, kShadowSize = 2048;
 struct LightBlock {   // std140, as in scene.glsl
@@ -166,6 +177,7 @@ struct Target {
     HGLRC context{};
     int w = 0, h = 0;
     Shared img[2];
+    int handoff = kHandoff8;   // the format of img[0] (kHandoffFormats), and of the passes that write it
     Buffer readback[2][2];   // host copy mode: [set][image]; the shared images arrive here instead of through shared memory (a second set when a frame may lag behind)
     int writeSet = 0, lastWritten = 0, prevWritten = 0;   // host copy: the set the next frame writes, the last one written, the one before
     bool hasPrev = false;
@@ -280,6 +292,14 @@ struct State {
     std::map<unsigned long long, unsigned long long> viewFrames;   // by view: S.frame of its last frame rendered (at any size)
     VkRenderPass denoiseTimePass{}, denoiseSpacePass{};   // the bounce light's denoiser
     VkPipeline denoiseTimePipeline{}, denoiseSpacePipeline{};
+    // the passes ending in the shared colour image, for each handoff format: the first are pass, ldrPass, presentPass and their pipelines
+    // above; the others are made the first time a view asks for them (EnsureHandoff), with the finished picture before the last step in
+    // 16-bit float and the dither of their format
+    struct HandoffPasses { VkRenderPass pass{}, ldrPass{}, presentPass{}; VkPipeline final{}, tracedFinal{}, composite{}, present{}; };
+    HandoffPasses handoff[kHandoffs];
+    int handoffSupport[kHandoffs] = {};   // whether the format can be shared or copied here: 0 not asked yet, 1 yes, -1 no (handoffWhy)
+    std::string handoffWhy[kHandoffs];
+    std::string handoffNote;   // the format the last frame was handed over in, and why (InteropColourNote)
     unsigned long long content = 1;   // moves on when anything handed to the renderer changes
     int refined = 0;
     bool wantsMore = false;
@@ -406,7 +426,8 @@ bool MakePass(const std::vector<ColourAttachment>& colours, const DepthAttachmen
 struct ShaderCode { const uint32_t* words = nullptr; size_t bytes = 0; };
 template <size_t N> ShaderCode Code(const uint32_t (&words)[N]) { return {words, sizeof words}; }
 enum DepthUse { DepthNone, DepthWrite, DepthTest, DepthFarthest };
-struct PipelineSpec { ShaderCode vertex, fragment; VkPipelineLayout layout; VkRenderPass pass; bool vertices; uint32_t colours; DepthUse depth; bool bias; VkPipeline* out; bool laterPositions = false; };   // laterPositions: binding 1 holds whole vertices too, read for their position (motion blur of deforming meshes)
+struct PipelineSpec { ShaderCode vertex, fragment; VkPipelineLayout layout; VkRenderPass pass; bool vertices; uint32_t colours; DepthUse depth; bool bias; VkPipeline* out; bool laterPositions = false;   // laterPositions: binding 1 holds whole vertices too, read for their position (motion blur of deforming meshes)
+                     const VkSpecializationInfo* fragmentConstants = nullptr; };   // the fragment shader's specialization constants (the dither, dither.glsl)
 
 bool BuildPipeline(const PipelineSpec& spec, std::string& err) {
     VkShaderModule mod[2] = {};
@@ -418,6 +439,7 @@ bool BuildPipeline(const PipelineSpec& spec, std::string& err) {
         sm.codeSize = code.bytes; sm.pCode = code.words;
         VKCHECK(vkCreateShaderModule(S.device, &sm, nullptr, &mod[i]));
         st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT; st[i].module = mod[i]; st[i].pName = "main";
+        if (i) st[i].pSpecializationInfo = spec.fragmentConstants;
     }
     const VkVertexInputBindingDescription binding[2] = {{0, 8 * sizeof(float), VK_VERTEX_INPUT_RATE_VERTEX}, {1, 4, VK_VERTEX_INPUT_RATE_VERTEX}};   // 1: the vertex colours (RGBA8)
     const VkVertexInputAttributeDescription attributes[4] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 3 * sizeof(float)}, {2, 0, VK_FORMAT_R32G32_SFLOAT, 6 * sizeof(float)}, {3, 1, VK_FORMAT_R8G8B8A8_UNORM, 0}};
@@ -791,6 +813,7 @@ bool InitVulkan(std::string& err) {
                        !BuildPipeline({Code(k_fullscreen_vert), Code(k_denoise_time_frag), S.fxPipelineLayout, S.denoiseTimePass, false, 3, DepthNone, false, &S.denoiseTimePipeline}, err) ||
                        !BuildPipeline({Code(k_fullscreen_vert), Code(k_denoise_space_frag), S.fxPipelineLayout, S.denoiseSpacePass, false, 2, DepthNone, false, &S.denoiseSpacePipeline}, err))) return false;
     }
+    S.handoff[kHandoff8] = {S.pass, S.ldrPass, S.presentPass, S.finalPipeline, S.tracedFinalPipeline, S.compositePipeline, S.presentPipeline};
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cp.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cp.queueFamilyIndex = S.family;
@@ -1520,10 +1543,10 @@ bool BuildPinned(Target& t, std::string& why) {
     const bool glPinned = extensions && std::strstr(extensions, "GL_AMD_pinned_memory");   // (checked after Vulkan has taken the memory: the Vulkan half is then also exercised where OpenGL cannot do its half)
     if (!glGenBuffers || !glBindBuffer || !glBufferData || !glDeleteBuffers || !glFenceSync || !glClientWaitSync || !glDeleteSync) { why = "OpenGL lacks buffer or sync entry points"; return false; }
     const VkDeviceSize align = (std::max)(g_hostAlign, VkDeviceSize(4096));
-    const VkDeviceSize bytes = (VkDeviceSize(t.w) * t.h * 4 + align - 1) / align * align;
     while (glGetError() != GL_NO_ERROR) {}
     for (int set = 0; set < 2; ++set)
         for (int i = 0; i < 2; ++i) {
+            const VkDeviceSize bytes = (VkDeviceSize(t.w) * t.h * (i ? 4 : kHandoffFormats[t.handoff].bytes) + align - 1) / align * align;   // (colour: 8 bytes a pixel in 16-bit float)
             Buffer& b = t.readback[set][i];
             Trace("pinned memory: set " + std::to_string(set) + " image " + std::to_string(i) + ", allocating " + std::to_string(bytes >> 10) + " KB");
             void* p = VirtualAlloc(nullptr, size_t(bytes), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -1564,10 +1587,12 @@ bool BuildPinned(Target& t, std::string& why) {
 bool BuildImage(Target& t, int i, std::string& err) {
     Shared& s = t.img[i];
     const bool hostCopy = UseHostCopy();
+    const HandoffFormat& colour = kHandoffFormats[t.handoff];
+    const VkFormat format = i ? kFormats[1] : colour.vk;
     VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
     ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
     VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, hostCopy ? nullptr : &ext};
-    ic.imageType = VK_IMAGE_TYPE_2D; ic.format = kFormats[i]; ic.extent = {uint32_t(t.w), uint32_t(t.h), 1}; ic.mipLevels = 1; ic.arrayLayers = 1;
+    ic.imageType = VK_IMAGE_TYPE_2D; ic.format = format; ic.extent = {uint32_t(t.w), uint32_t(t.h), 1}; ic.mipLevels = 1; ic.arrayLayers = 1;
     ic.samples = VK_SAMPLE_COUNT_1_BIT; ic.tiling = VK_IMAGE_TILING_OPTIMAL;
     ic.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (hostCopy ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
     VKCHECK(vkCreateImage(S.device, &ic, nullptr, &s.image));
@@ -1587,11 +1612,11 @@ bool BuildImage(Target& t, int i, std::string& err) {
     VKCHECK(vkAllocateMemory(S.device, &ai, nullptr, &s.memory));
     VKCHECK(vkBindImageMemory(S.device, s.image, s.memory, 0));
     VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vc.image = s.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = kFormats[i]; vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vc.image = s.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = format; vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &s.view));
 
     if (hostCopy) {   // a plain OpenGL texture; each frame's pixels are copied into it from a host buffer (see InteropRender)
-        const VkDeviceSize bytes = VkDeviceSize(t.w) * t.h * 4;
+        const VkDeviceSize bytes = VkDeviceSize(t.w) * t.h * (i ? 4 : colour.bytes);   // as tightly packed as the copy leaves it
         const char* pinSwitch = std::getenv("XSIVK_COPY_PINNED");
         if (i == 0) {   // both images' buffers at once
             std::string why;
@@ -1621,7 +1646,7 @@ bool BuildImage(Target& t, int i, std::string& err) {
         while (glGetError() != GL_NO_ERROR) {}
         glGenTextures(1, &s.glTexture);
         glBindTexture(GL_TEXTURE_2D, s.glTexture);
-        glTexImage2D(GL_TEXTURE_2D, 0, kGlFormats[i], t.w, t.h, 0, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, i ? kGlFormats[1] : colour.gl, t.w, t.h, 0, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : colour.glType, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1645,7 +1670,7 @@ bool BuildImage(Target& t, int i, std::string& err) {
     glGenTextures(1, &s.glTexture);
     glBindTexture(GL_TEXTURE_2D, s.glTexture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_TILING_EXT, GL_OPTIMAL_TILING_EXT);
-    glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, kGlFormats[i], t.w, t.h, s.glMemory, 0);
+    glTexStorageMem2DEXT(GL_TEXTURE_2D, 1, i ? kGlFormats[1] : colour.gl, t.w, t.h, s.glMemory, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -1834,8 +1859,9 @@ bool EnsurePost(Target& t, std::string& err) {
     const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT;
     auto level = [](uint32_t size, int i) { return (std::max)(size >> (i + 1), 1u); };
     auto made = [&](Shared& image, VkFramebuffer& fb, uint32_t iw, uint32_t ih) { return MakeImage(image, iw, ih, 1, half, err) && MakeFramebuffer(S.scatterPass, {image.view}, iw, ih, fb, err); };
-    if (!MakeImage(t.hdr, w, h, 1, half, err) || !MakeImage(t.ldr, w, h, 1, kFormats[0], err) || !made(t.half_, t.fbHalf, bw, bh) || !made(t.bright, t.fbBright, bw, bh) || !made(t.glow, t.fbGlow, bw, bh) ||
-        !MakeFramebuffer(S.hdrPass, {t.hdr.view, t.img[1].view}, w, h, t.fbHdr, err) || !MakeFramebuffer(S.ldrPass, {t.ldr.view}, w, h, t.fbLdr, err) || !MakeFramebuffer(S.presentPass, {t.img[0].view}, w, h, t.fbPresent, err)) return false;
+    const State::HandoffPasses& last = S.handoff[t.handoff];   // (deeper than 8 bits, or dithered: the picture before the last step is kept in 16-bit float)
+    if (!MakeImage(t.hdr, w, h, 1, half, err) || !MakeImage(t.ldr, w, h, 1, t.handoff == kHandoff8 ? kFormats[0] : half, err) || !made(t.half_, t.fbHalf, bw, bh) || !made(t.bright, t.fbBright, bw, bh) || !made(t.glow, t.fbGlow, bw, bh) ||
+        !MakeFramebuffer(S.hdrPass, {t.hdr.view, t.img[1].view}, w, h, t.fbHdr, err) || !MakeFramebuffer(last.ldrPass, {t.ldr.view}, w, h, t.fbLdr, err) || !MakeFramebuffer(last.presentPass, {t.img[0].view}, w, h, t.fbPresent, err)) return false;
     for (int i = 0; i < 5; ++i)
         if (!made(t.blurAcross[i], t.fbAcross[i], level(bw, i), level(bh, i)) || !made(t.blurDown[i], t.fbDown[i], level(bw, i), level(bh, i))) return false;
     auto set = [&](VkDescriptorSet& out, std::initializer_list<VkImageView> views) -> bool {
@@ -1984,10 +2010,117 @@ float Spread(int i, int base) {
     return r;
 }
 
-// One target per (context, size): several viewports of different sizes keep their images instead of rebuilding each redraw.
-Target* GetTarget(int w, int h, std::string& err) {
+void DestroyHandoff(int k) {
+    if (k == kHandoff8) return;   // (the device's own passes, which go with it)
+    State::HandoffPasses& h = S.handoff[k];
+    for (VkPipeline p : {h.final, h.tracedFinal, h.composite, h.present}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+    for (VkRenderPass p : {h.pass, h.ldrPass, h.presentPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
+    h = State::HandoffPasses{};
+}
+
+// The passes ending in the shared colour image in handoff format k, made the first time a view asks for it: the last pass (without post
+// effects), the step before the last one into a 16-bit float picture, and the last step. The last pass and the last step dither by the
+// format's step (specialization constants 0 and 1, see dither.glsl).
+bool EnsureHandoff(int k, std::string& err) {
+    State::HandoffPasses& h = S.handoff[k];
+    if (h.present) return true;
+    const HandoffFormat& f = kHandoffFormats[k];
+    const float steps[2] = {f.ditherColour, f.ditherAlpha};
+    const VkSpecializationMapEntry entries[2] = {{0, 0, sizeof(float)}, {1, sizeof(float), sizeof(float)}};
+    const VkSpecializationInfo dither{2, entries, sizeof steps, steps};
+    const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (!MakePass({{f.vk, VK_IMAGE_LAYOUT_GENERAL}, {kFormats[1], VK_IMAGE_LAYOUT_GENERAL}}, {}, h.pass, err) || !MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, readable}}, {}, h.ldrPass, err) ||
+        !MakePass({{f.vk, VK_IMAGE_LAYOUT_GENERAL}}, {}, h.presentPass, err) ||
+        !BuildPipeline({Code(k_fullscreen_vert), Code(k_final_frag), S.postPipelineLayout, h.pass, false, 2, DepthNone, false, &h.final, false, &dither}, err) ||
+        (S.rays && !BuildPipeline({Code(k_fullscreen_vert), Code(k_final_rt_frag), S.rayPipelineLayout, h.pass, false, 2, DepthNone, false, &h.tracedFinal, false, &dither}, err)) ||
+        !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_composite_frag), S.fxPipelineLayout, h.ldrPass, false, 1, DepthNone, false, &h.composite}, err) ||
+        !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_present_frag), S.fxPipelineLayout, h.presentPass, false, 1, DepthNone, false, &h.present, false, &dither}, err)) {
+        DestroyHandoff(k);
+        return false;
+    }
+    return true;
+}
+
+// Whether the shared colour image can be made in handoff format k here (8 bits always can). Vulkan draws into it, reads it and exports
+// its memory (shared memory) or copies it out (host copy); OpenGL makes a texture of that format. Asked once; a format that still
+// fails when a target is made is marked as not taken too (GetTarget).
+bool HandoffSupported(int k, std::string& why) {
+    why.clear();
+    if (k == kHandoff8 || k == kHandoffDither8) return true;
+    if (S.handoffSupport[k]) { why = S.handoffWhy[k]; return S.handoffSupport[k] > 0; }
+    const HandoffFormat& f = kHandoffFormats[k];
+    const bool hostCopy = UseHostCopy();
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | (hostCopy ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+    if (hostCopy) {
+        const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(vkGetInstanceProcAddr_(S.instance, "vkGetPhysicalDeviceImageFormatProperties"));
+        VkImageFormatProperties p{};
+        if (!get || get(S.physical, f.vk, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &p) != VK_SUCCESS) why = "Vulkan cannot draw into it and copy it out";
+    } else {
+        const auto get = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(vkGetInstanceProcAddr_(S.instance, "vkGetPhysicalDeviceImageFormatProperties2"));
+        VkPhysicalDeviceExternalImageFormatInfo external{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO};
+        external.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        VkPhysicalDeviceImageFormatInfo2 info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &external};
+        info.format = f.vk; info.type = VK_IMAGE_TYPE_2D; info.tiling = VK_IMAGE_TILING_OPTIMAL; info.usage = usage;
+        VkExternalImageFormatProperties shared{VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+        VkImageFormatProperties2 props{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &shared};
+        if (!get) why = "Vulkan cannot say whether it shares it (no vkGetPhysicalDeviceImageFormatProperties2)";
+        else if (get(S.physical, &info, &props) != VK_SUCCESS) why = "Vulkan cannot draw into it and share it";
+        else if (!(shared.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT)) why = "Vulkan cannot export its memory";
+    }
+    if (why.empty()) {   // OpenGL: 16-bit float textures from 3.0 (before it, ARB_texture_float with half floats); 10 bits from 1.1
+        while (glGetError() != GL_NO_ERROR) {}
+        GLint major = 0, minor = 0;
+        glGetIntegerv(GL_MAJOR_VERSION, &major);
+        glGetIntegerv(GL_MINOR_VERSION, &minor);
+        if (glGetError() != GL_NO_ERROR) major = minor = 0;   // (no such query before 3.0)
+        const char* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+        auto has = [&](const char* e) { return extensions && std::strstr(extensions, e); };
+        if (k == kHandoffHalf && major < 3 && !(has("GL_ARB_texture_float") && has("GL_ARB_half_float_pixel"))) why = "OpenGL has no 16-bit float textures";
+        typedef void(APIENTRY * QueryFormat)(GLenum, GLenum, GLenum, GLsizei, GLint*);   // OpenGL 4.3, ARB_internalformat_query2
+        const intptr_t entry = reinterpret_cast<intptr_t>(wglGetProcAddress("glGetInternalformativ"));
+        if (why.empty() && (major > 4 || (major == 4 && minor >= 3) || has("GL_ARB_internalformat_query2")) && (entry < -1 || entry > 3)) {
+            GLint supported = GL_TRUE;
+            reinterpret_cast<QueryFormat>(entry)(GL_TEXTURE_2D, f.gl, GL_INTERNALFORMAT_SUPPORTED, 1, &supported);
+            if (glGetError() == GL_NO_ERROR && supported == GL_FALSE) why = "OpenGL does not make textures of it";
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+    S.handoffSupport[k] = why.empty() ? 1 : -1;
+    S.handoffWhy[k] = why;
+    Trace(std::string("colour handoff: ") + f.name + (why.empty() ? " can be used" : " cannot be used, " + why));
+    return why.empty();
+}
+
+// The handoff format for a view's setting (ViewFrame::colourPrecision), and why (S.handoffNote). Automatic: 16-bit float where the picture
+// stays in video memory (a few more bytes a pixel, read and written on the card), 8-bit dithered on the host copy path (16-bit float adds
+// half again to what goes through system memory each frame, and on the host's 8-bit framebuffer it shows what the dithered 8 bits show).
+int ChooseHandoff(int setting) {
+    const bool hostCopy = UseHostCopy();
+    int k = kHandoff8;
+    std::string how;
+    if (setting == 1) { k = hostCopy ? kHandoffDither8 : kHandoffHalf; how = hostCopy ? "automatic: the host copy path, the same bytes as before" : "automatic: the picture stays in video memory"; }
+    else if (setting == 2) k = kHandoffDither8;
+    else if (setting == 3) k = kHandoff10;
+    else if (setting == 4) k = kHandoffHalf;
+    std::string why;
+    if (!HandoffSupported(k, why)) { how = std::string(kHandoffFormats[k].name) + " cannot be used: " + why; k = kHandoffDither8; }
+    S.handoffNote = std::string(kHandoffFormats[k].name) + (how.empty() ? "" : " (" + how + ")");
+    return k;
+}
+
+// One target per (context, size): several viewports of different sizes keep their images instead of rebuilding each redraw. Another colour
+// precision (handoff format) makes the size's target again.
+Target* GetTarget(int w, int h, int handoff, std::string& err) {
     const HGLRC ctx = wglGetCurrentContext();
-    for (auto& t : S.targets) if (t->context == ctx && t->w == w && t->h == h) return t.get();
+    for (size_t i = 0; i < S.targets.size(); ++i) {
+        Target& t = *S.targets[i];
+        if (t.context != ctx || t.w != w || t.h != h) continue;
+        if (t.handoff == handoff) return &t;
+        Trace(std::string("colour handoff: ") + kHandoffFormats[t.handoff].name + " -> " + kHandoffFormats[handoff].name + ", the images are made again");
+        DestroyTarget(t);   // (the views' averages start over)
+        S.targets.erase(S.targets.begin() + ptrdiff_t(i));
+        break;
+    }
     while (S.targets.size() >= 8) {   // drop the least recently used one (an old size from resizing)
         size_t old = 0;
         for (size_t i = 1; i < S.targets.size(); ++i) if (S.targets[i]->lastUse < S.targets[old]->lastUse) old = i;
@@ -1995,8 +2128,9 @@ Target* GetTarget(int w, int h, std::string& err) {
         S.targets.erase(S.targets.begin() + old);
     }
     auto t = std::make_unique<Target>();
-    t->context = ctx; t->w = w; t->h = h;
+    t->context = ctx; t->w = w; t->h = h; t->handoff = handoff;
     auto build = [&]() -> bool {
+        if (!EnsureHandoff(handoff, err)) return false;
         for (int i = 0; i < 2; ++i) if (!BuildImage(*t, i, err)) return false;
         const uint32_t uw = uint32_t(w), uh = uint32_t(h);
         const VkFormat half = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -2005,7 +2139,7 @@ Target* GetTarget(int w, int h, std::string& err) {
         if (!MakeFramebuffer(S.depthPass, {t->depth.view}, uw, uh, t->fbDepth, err) || !MakeFramebuffer(S.occlusionPass, {t->occlusion.view}, uw, uh, t->fbOcclusion, err) ||
             !MakeFramebuffer(S.occlusionPass, {t->blurred.view}, uw, uh, t->fbBlur, err) ||
             !MakeFramebuffer(S.meshPass, {t->lit.view, t->reflect.view, t->normals.view, t->hostDepth.view, t->depth.view}, uw, uh, t->fbMesh, err) ||
-            !MakeFramebuffer(S.pass, {t->img[0].view, t->img[1].view}, uw, uh, t->framebuffer, err)) return false;
+            !MakeFramebuffer(S.handoff[t->handoff].pass, {t->img[0].view, t->img[1].view}, uw, uh, t->framebuffer, err)) return false;
         VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ca.commandPool = S.pool; ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount = 1;
         VKCHECK(vkAllocateCommandBuffers(S.device, &ca, &t->cmd));
@@ -2041,7 +2175,16 @@ Target* GetTarget(int w, int h, std::string& err) {
         if (!UseGlSemaphores()) return true;   // (CPU ordering: no semaphores are made)
         return BuildSemaphore(t->vkDone, t->glVkDone, err) && BuildSemaphore(t->glDone, t->glGlDone, err);
     };
-    if (!build()) { DestroyTarget(*t); return nullptr; }
+    if (!build()) {
+        DestroyTarget(*t);
+        if (handoff != kHandoff10 && handoff != kHandoffHalf) return nullptr;
+        S.handoffSupport[handoff] = -1;   // not taken after all: 8-bit dithered from now on
+        S.handoffWhy[handoff] = err;
+        S.handoffNote = std::string(kHandoffFormats[kHandoffDither8].name) + " (" + kHandoffFormats[handoff].name + " cannot be used: " + err + ")";
+        Trace("colour handoff: " + S.handoffNote);
+        err.clear();
+        return GetTarget(w, h, kHandoffDither8, err);
+    }
     S.targets.push_back(std::move(t));
     return S.targets.back().get();
 }
@@ -2049,10 +2192,15 @@ Target* GetTarget(int w, int h, std::string& err) {
 GLuint CompositeProgram(std::string& err) {
     const HGLRC ctx = wglGetCurrentContext();
     for (auto& p : S.programs) if (p.first == ctx) return p.second;
-    // GLSL 1.20: works in the legacy / compatibility context the host creates
+    // GLSL 1.20: works in the legacy / compatibility context the host creates. A picture finer than the host's framebuffer is dithered
+    // to its steps (uLevels: 255 for 8 bits; 0 not), with a triangular noise fixed to the pixel, as dither.glsl does on the Vulkan side.
+    // A coverage under half a step of 8 bits leaves the pixel to the host, as it did when the picture always came in 8 bits.
     const char* vsSrc = "#version 120\nvarying vec2 uv; void main() { uv = gl_Vertex.xy * 0.5 + 0.5; gl_Position = gl_Vertex; }\n";
-    const char* fsSrc = "#version 120\nuniform sampler2D uColor; uniform sampler2D uDepth; varying vec2 uv;\n"
-                        "void main() { vec4 c = texture2D(uColor, uv); if (c.a <= 0.0) discard; gl_FragColor = c; gl_FragDepth = texture2D(uDepth, uv).r; }\n";
+    const char* fsSrc = "#version 120\nuniform sampler2D uColor; uniform sampler2D uDepth; uniform int uLevels; varying vec2 uv;\n"
+                        "vec3 hash(vec2 p) { vec3 q = fract(p.xyx * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yxz + 33.33); return fract((q.xxy + q.yzz) * q.zyx); }\n"
+                        "void main() { vec4 c = texture2D(uColor, uv); if (c.a < 0.5 / 255.0) discard;\n"
+                        "    if (uLevels > 0) { vec2 p = floor(gl_FragCoord.xy); c.rgb = clamp(c.rgb + (hash(p) + hash(p + vec2(1913.0, 2731.0)) - 1.0) / float(uLevels), 0.0, 1.0); }\n"
+                        "    gl_FragColor = c; gl_FragDepth = texture2D(uDepth, uv).r; }\n";
     GLuint sh[2] = {glCreateShader(GL_VERTEX_SHADER), glCreateShader(GL_FRAGMENT_SHADER)};
     const char* src[2] = {vsSrc, fsSrc};
     const GLuint prog = glCreateProgram();
@@ -2844,16 +2992,17 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
                               {p.vibrance, p.temperature, p.tint, 0},
                               {p.gain[0], p.gain[1], p.gain[2], 0}}};
     SetInput(t.compositeSet, 5, S.linearClamp, S.hasColourTable ? S.colourTable.view : S.textures[0].view);
-    pass(S.ldrPass, t.fbLdr, w, h, S.compositePipeline, t.compositeSet, composite);
+    const State::HandoffPasses& last = S.handoff[t.handoff];
+    pass(last.ldrPass, t.fbLdr, w, h, last.composite, t.compositeSet, composite);
     const FxValues present{{{float(w), float(h), p.antiAliasing ? 1.0f : 0.0f, p.chromaticAberration * 0.02f}, {p.vignette, (std::min)(p.vignetteSize, 0.95f), 0, 0}}};
-    pass(S.presentPass, t.fbPresent, w, h, S.presentPipeline, t.presentSet, present);
+    pass(last.presentPass, t.fbPresent, w, h, last.present, t.presentSet, present);
 }
 
 // `source` replaces the post set (the bounce light blurs); `traced` adds the ray tracing set.
 void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebuffer framebuffer, VkPipeline pipeline, VkDescriptorSet source = VK_NULL_HANDLE, bool traced = false) {
     const VkClearValue clear[2] = {};
     const bool halved = pass == S.bouncePass;
-    BeginPass(c, pass, framebuffer, uint32_t(halved ? (std::max)(t.w / 2, 1) : t.w), uint32_t(halved ? (std::max)(t.h / 2, 1) : t.h), clear, pass == S.pass || pass == S.hdrPass ? 2u : 1u);
+    BeginPass(c, pass, framebuffer, uint32_t(halved ? (std::max)(t.w / 2, 1) : t.w), uint32_t(halved ? (std::max)(t.h / 2, 1) : t.h), clear, pass == S.handoff[t.handoff].pass || pass == S.hdrPass ? 2u : 1u);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const VkDescriptorSet sets[3] = {source ? source : t.postSet, t.lightSet, t.raySet};
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, traced ? S.rayPipelineLayout : S.postPipelineLayout, 0, traced ? 3u : 2u, sets, 0, nullptr);
@@ -3480,7 +3629,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         for (int i = 0; i < 3; ++i) FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[(i + 1) & 1], S.smoothPipeline[i], t.mirroredSet[i & 1]);
         stamp("traced reflections, smoothing");
     }
-    FullScreen(t.cmd, t, post ? S.hdrPass : S.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : S.tracedFinalPipeline) : (post ? S.finalHdrPipeline : S.finalPipeline), finished, traced);
+    const State::HandoffPasses& last = S.handoff[t.handoff];
+    FullScreen(t.cmd, t, post ? S.hdrPass : last.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : last.tracedFinal) : (post ? S.finalHdrPipeline : last.final), finished, traced);
     stamp(traced ? "last pass: traced reflections, refraction, background, volumes" : "last pass: reflections, background, volumes");
     if (taa) {   // the host draws its overlays (wireframe, selection) against the depth it is given: shifted, they would shimmer along every edge
         VkClearValue start[2] = {};
@@ -3865,7 +4015,7 @@ bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, s
     glActiveTexture(GL_TEXTURE0);
     const GLuint prog = CompositeProgram(err);
     if (!prog) return false;
-    Target* t = GetTarget(f.width, f.height, err);
+    Target* t = GetTarget(f.width, f.height, ChooseHandoff(f.colourPrecision), err);
     if (!t) return false;
     t->lastUse = ++S.frame;
     const bool hostCopy = UseHostCopy();
@@ -3895,6 +4045,13 @@ bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, s
         else { t->shownSignature = signature; t->shown = !alwaysRender; t->shownFinal = !S.wantsMore; }
     }
     while (glGetError() != GL_NO_ERROR) {}   // what the host left behind is not ours to stop for
+    GLint levels = 0;   // a picture finer than the bound framebuffer (the host's own, or the export's) is dithered to its steps there
+    if (kHandoffFormats[t->handoff].bits > 8) {
+        GLint red = 0;
+        glGetIntegerv(GL_RED_BITS, &red);
+        if (glGetError() != GL_NO_ERROR || red <= 0) red = 8;   // (a core context has no such query: taken as 8 bits)
+        if (red < kHandoffFormats[t->handoff].bits) levels = (1 << red) - 1;
+    }
 
     const GLuint textures[2] = {t->img[0].glTexture, t->img[1].glTexture};
     const GLenum layouts[2] = {GL_LAYOUT_GENERAL_EXT, GL_LAYOUT_GENERAL_EXT};
@@ -3913,9 +4070,9 @@ bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, s
             glBindTexture(GL_TEXTURE_2D, textures[i]);
             if (t->pinned) {
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, t->pinBuffer[source][i]);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : GL_UNSIGNED_BYTE, nullptr);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : kHandoffFormats[t->handoff].glType, nullptr);
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-            } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : GL_UNSIGNED_BYTE, t->readback[source][i].mapped);
+            } else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, t->w, t->h, i ? GL_RED : GL_RGBA, i ? GL_FLOAT : kHandoffFormats[t->handoff].glType, t->readback[source][i].mapped);
         }
         if (t->pinned) {
             if (t->pinFence[source]) glDeleteSync(t->pinFence[source]);
@@ -3943,6 +4100,7 @@ bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, s
     glActiveTexture(GL_TEXTURE0 + 1); glBindTexture(GL_TEXTURE_2D, textures[1]);
     glUniform1i(glGetUniformLocation(prog, "uColor"), 0);
     glUniform1i(glGetUniformLocation(prog, "uDepth"), 1);
+    glUniform1i(glGetUniformLocation(prog, "uLevels"), levels);
     glBegin(GL_QUADS);
     glVertex2f(-1.0f, -1.0f); glVertex2f(1.0f, -1.0f); glVertex2f(1.0f, 1.0f); glVertex2f(-1.0f, 1.0f);
     glEnd();
@@ -4040,6 +4198,7 @@ std::string InteropFaultReport() {
 }
 void InteropSetTrace(void (*trace)(const std::string&)) { g_trace = trace; }
 std::string InteropPinnedNote() { return g_pinnedNote; }
+std::string InteropColourNote() { return S.handoffNote; }
 void InteropRequestValidation() { g_validation.asked = true; }
 std::string InteropValidationNote() { return g_validation.note; }
 int InteropValidationCount(std::vector<std::string>* first) {
@@ -4109,6 +4268,7 @@ void InteropShutdown() {
         if (S.pipeline) vkDestroyPipeline(S.device, S.pipeline, nullptr);
         if (S.layout) vkDestroyPipelineLayout(S.device, S.layout, nullptr);
         if (S.pass) vkDestroyRenderPass(S.device, S.pass, nullptr);
+        for (int k = 0; k < kHandoffs; ++k) DestroyHandoff(k);
         vkDestroyDevice(S.device, nullptr);
     }
     for (auto& p : S.programs) if (wglGetCurrentContext() == p.first) glDeleteProgram(p.second);

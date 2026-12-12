@@ -28,6 +28,10 @@ typedef struct __GLsync* GLsync;
 #define GL_LINK_STATUS                   0x8B82
 #define GL_RGBA8                         0x8058
 #define GL_R32F                          0x822E
+#define GL_RGBA16F                       0x881A
+#define GL_HALF_FLOAT                    0x140B
+#define GL_UNSIGNED_INT_2_10_10_10_REV   0x8368
+#define GL_INTERNALFORMAT_SUPPORTED      0x826F
 #define GL_DEPTH_COMPONENT24             0x81A6
 #define GL_FRAMEBUFFER                   0x8D40
 #define GL_RENDERBUFFER                  0x8D41

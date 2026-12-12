@@ -95,6 +95,10 @@ struct ViewFrame {
     float viewLater[16];
     // a debug view instead of the lit picture (DebugView below); lighting, shadows, rays, volumes and post effects are left out
     int debugView = 0;
+    // the finished picture handed to OpenGL: 0 8 bits, as it always was; 1 automatic (16-bit float where the picture is shared in video
+    // memory, 8 bits dithered on the host copy path); 2 8 bits dithered; 3 10 bits (2 bits of alpha: four levels of coverage against the
+    // host's own background); 4 16-bit float. A format the GPU or OpenGL cannot share or copy falls back to 8 bits dithered (InteropColourNote).
+    int colourPrecision = 0;
 };
 
 // What a debug view shows (ViewFrame::debugView).
@@ -223,6 +227,7 @@ typedef bool (*FxPictureLoader)(const std::wstring& path, std::vector<uint8_t>& 
 void InteropSetPictureLoader(FxPictureLoader loader);
 void InteropSetTrace(void (*trace)(const std::string&));   // one-line notes of the risky first steps (written to the report before they run)
 std::string InteropPinnedNote();   // host copy mode: whether pinned memory is used, and why not
+std::string InteropColourNote();   // the format the last frame was handed to OpenGL in (ViewFrame::colourPrecision), and why
 // The Khronos validation layer with synchronization validation (when installed): XSIVK_VALIDATE=1, or this call before Vulkan starts.
 void InteropRequestValidation();
 std::string InteropValidationNote();   // whether validation is on, and why not
