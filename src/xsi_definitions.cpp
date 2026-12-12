@@ -370,6 +370,10 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"Displacement", L"True displacement", true);
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
+    whole(L"DebugView", L"Debug view", 0, 0, 6);   // interop.h: DebugView
+    flag(L"MovingQuality", L"Lower quality while the view moves", true);
+    whole(L"MovingResolution", L"Resolution while moving (percent)", 50, 25, 100);
+    flag(L"MovingNoRays", L"No ray tracing while moving", true);
     return CStatus::OK;
 }
 
@@ -382,6 +386,13 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
         for (const wchar_t* name : names) layout.AddItem(name);
         layout.EndGroup();
     };
+    layout.AddGroup(L"Debug view: what the surfaces are made of, unlit (lighting, rays, volumes and post effects are left out)");
+    CValueArray views(14);
+    const wchar_t* names[7] = {L"Off (the lit picture)", L"Albedo", L"Normals (world space)", L"Roughness", L"Ambient occlusion (map x screen)", L"UV checker", L"Texel density (green 1:1, blue stretched, red finer)"};
+    for (LONG i = 0; i < 7; ++i) { views[2 * i] = names[i]; views[2 * i + 1] = i; }
+    layout.AddEnumControl(L"DebugView", views, L"Show", siControlCombo);
+    layout.EndGroup();
+    group(L"While the view moves: a lighter picture, the whole one once the camera stops", {L"MovingQuality", L"MovingResolution", L"MovingNoRays"});
     group(L"Cycles renderer: its lights, world, exposure and view transform", {L"MatchCycles"});
     group(L"Still views: frames are averaged while nothing changes, which clears grain and smooths edges", {L"Refine", L"RefineSamples"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"ContactShadows", L"GroundShadow", L"GroundHeight"});
@@ -397,7 +408,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
 }
 
 PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Init(CRef&) { return CStatus::OK; }
-PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"VolumeResolution"); }
+PLUGIN_EXPORT CStatus XsiVkEffectsSettings_Execute(CRef&) { return OpenRootProperty(L"XsiVkEffects", L"MovingNoRays"); }
 
 // ---- post effect settings (after ISX's Display Options > Effects and Color), on the scene root ----
 PLUGIN_EXPORT CStatus XsiVkPostEffects_Define(CRef& in_context) {

@@ -55,7 +55,7 @@ normal maps and re-reading the scene.
 XsiVulkan mode.
 
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
-`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes.
+`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes. It also lists the GPU time of each pass (shadow maps, depth, occlusion, shading, glass, the last pass, post effects and so on), averaged over the frames rendered in between, from Vulkan timestamps; a frame that did not change is not rendered and is not counted. Below the times it says how many shadow map layers were drawn and how many were kept from an earlier frame. It also counts the objects drawn and those left out by frustum culling, in the views and in the shadow maps (an object whose bounds lie outside the view, or outside a light's frustum, is not drawn there; ray tracing still sees it). Last, it says where the mesh buffers are: in video memory written directly (with Resizable BAR, or in its small window without it), in video memory filled through a staging copy (when the processor cannot write there, or the window is full), or in system memory (only when video memory has no room; the card then reads them over PCIe in every pass).
 `Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
 `Application.XsiVkInstances()` returns what the view would draw for model instances, one line per mesh.
 `Application.XsiVkStale()` tells how many meshes in view differ from what Softimage has now (0 when up to date).
@@ -191,6 +191,8 @@ ground shadow.
 
 - **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
   ground shadow that darkens the background or HDR picture below the scene.
+  A map is drawn again only when its light or an object that casts into it changes, so orbiting a still scene costs no
+  shadow drawing.
 - **Ambient occlusion:** screen space.
 - **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
   includes occlusion and the colour reflected by nearby surfaces.
@@ -211,6 +213,32 @@ ground shadow.
   and for the first two lights that cast shadows: where stones, creases and objects meet a surface, which the shadow
   maps and the half size traced shadows miss. They reach 48 pixels and only know what the view sees. How much they show
   depends on the light: a low or side light shows them clearly, a high sun on rounded shapes hardly at all.
+
+## While the view moves
+
+While the camera moves (orbit, pan, zoom), each frame is rendered at a lower resolution and stretched over the view,
+and ray tracing (bounce light, sky shadows, traced reflections and refraction) and refinement are left out. A moment
+after the camera stops, the view redraws by itself at full quality. The settings are in their own group of the effects
+settings (`Application.XsiVkEffectsSettings()`):
+
+- **Lower quality while the view moves:** on by default; off keeps every frame whole.
+- **Resolution while moving:** 25 to 100 percent of the width and height (50 by default, a quarter of the pixels).
+- **No ray tracing while moving:** on by default; off keeps the rays and only lowers the resolution.
+
+## Debug views
+
+**Debug view** at the top of the effects settings (`Application.XsiVkEffectsSettings()`) shows what the surfaces are made
+of instead of the lit picture. Lighting, shadows, ray tracing, volumes, the HDR background and post effects are left out,
+and see-through surfaces are drawn as opaque. **Off** brings the lit picture back.
+
+- **Albedo:** the surface colour with its maps, vertex colours and second layer, before any light.
+- **Normals (world space):** the normal with normal maps, as colour (x red, y green, z blue).
+- **Roughness:** black smooth, white rough. Phong materials show their exponent as a roughness.
+- **Ambient occlusion:** the material's occlusion map times the screen space occlusion (when that is on).
+- **UV checker:** an 8 by 8 checker on each UV square, redder along u and greener along v, with dark lines where a
+  square ends.
+- **Texel density:** texels of the albedo picture across one pixel of the view. Green is about one, blue fewer (the
+  picture is stretched and looks soft), red more (finer than the view shows). Surfaces without a picture are grey.
 
 ## Shadows from the HDR
 
@@ -393,6 +421,10 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
 
     .\build.bat
     build\interop_test.exe
+
+When the Vulkan SDK's validation layer is installed, `interop_test` runs with it and with synchronization validation, and fails on any
+warning or error it reports (`--no-validation` turns it off). In Softimage, `XSIVK_VALIDATE=1` turns the layer on and writes what it says
+to the report.
 
 After editing a shader: `python tools/mkshaders.py`.
 

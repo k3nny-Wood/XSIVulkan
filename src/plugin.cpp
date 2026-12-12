@@ -381,14 +381,29 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         bool ok = MirrorSync(items, err, &work, navigating, [&](const IsolationCandidates& candidates) { return IsolationHidden(seq, candidates, moved); });
         synced = NowMs();
         if (ok) { MirrorLights(f); MirrorEffects(f); ok = MirrorEnvironment(f, err) && MirrorMatchCycles(f, err); }
+        // while the camera moves (and a moment after, while a button is still held) the frame is lighter; a redraw is
+        // asked for, so that once the camera stops the whole picture comes back by itself
+        static std::map<HDC, double> lastMoved;
+        if (navigating) lastMoved[wglGetCurrentDC()] = start;
+        const auto moving = lastMoved.find(wglGetCurrentDC());
+        const bool held = ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+        bool lighter = false;
+        if (ok && moving != lastMoved.end() && (navigating || (held && start - moving->second < 500.0))) {
+            bool noRays = true;
+            const int percent = MirrorMovingQuality(noRays);
+            if (percent > 0 && (percent < 100 || noRays)) { InteropLowerForMotion(f, percent, noRays); lighter = true; }
+        }
         f.viewKey = reinterpret_cast<uintptr_t>(wglGetCurrentDC()) * 1099511628211ull ^ (uint64_t(uint32_t(vp[0])) << 32 | uint32_t(vp[1]));
         static bool traceSet = false;
         if (!traceSet) { traceSet = true; InteropSetTrace([](const std::string& line) { Report(line + "\n", true); }); }   // (the risky first steps write themselves to the report before they run)
         static bool syncReported = false;
         if (ok && !syncReported) { syncReported = true; Report(std::string("--- first frame about to start ---\nbuild          ") + kBuildLabel + "\nsync           " + InteropSyncMode() + "\n", true); }   // (written before the first frame: it survives a crash)
         ok = ok && InteropRender(f, items, err);
+        static bool syncConfirmed = false;   // the line above may be provisional (no Vulkan device yet): this one is what the device decided
+        if (ok && !syncConfirmed) { syncConfirmed = true; Report("sync (device)  " + InteropSyncMode() + "\n", true); }
+        if (ok && lighter) AskRepaint(WindowFromDC(wglGetCurrentDC()), 300);
         // the first further frame waits a moment, so that a view in motion is left alone
-        if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
+        else if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
         // a volume's density comes from nodes whose sliders Softimage reports only when they are let go: while a button is held the view is read again
         else if (ok && MirrorShowsVolumes() && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) AskRepaint(WindowFromDC(wglGetCurrentDC()), 100);
         rendered = NowMs();
@@ -613,8 +628,17 @@ PLUGIN_EXPORT XSI::CStatus XsiVkTrace_Execute(XSI::CRef&) { MirrorTraceToggle();
 
 PLUGIN_EXPORT XSI::CStatus XsiVkStats_Init(XSI::CRef&) { return XSI::CStatus::OK; }
 PLUGIN_EXPORT XSI::CStatus XsiVkStats_Execute(XSI::CRef&) {
-    if (!g_stats.on) { g_stats = Stats{}; g_stats.on = true; Report("redraw statistics ON: use the XsiVulkan view, then run XsiVkStats again\n", true); }
-    else { g_stats.on = false; Report(StatsText(), true); }
+    if (!g_stats.on) {
+        g_stats = Stats{}; g_stats.on = true;
+        InteropSetGpuTiming(true);   // the GPU time of each pass, from timestamps, over the same frames
+        Report("redraw statistics ON: use the XsiVulkan view, then run XsiVkStats again\n", true);
+    }
+    else {
+        g_stats.on = false;
+        const std::string gpu = InteropGpuTimes();
+        InteropSetGpuTiming(false);
+        Report(StatsText() + gpu, true);
+    }
     return XSI::CStatus::OK;
 }
 

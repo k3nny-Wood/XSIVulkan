@@ -16,7 +16,10 @@
 #include <execution>
 #include <numeric>
 #include <map>
+#include <sstream>
+#include <cstdio>
 #include <memory>
+#include <mutex>
 #include <tuple>
 #include <vector>
 #include <initializer_list>
@@ -38,8 +41,9 @@ namespace {
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
-    X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR)
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR) \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define VK_RAY(X) \
     X(vkGetBufferDeviceAddress) X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
     X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR)
@@ -56,6 +60,33 @@ std::string g_pinnedNote;
 void Trace(const std::string& line) { if (g_trace) g_trace(line); }
 bool UseHostCopy();
 
+// XSIVK_VALIDATE=1 (or InteropRequestValidation): the Khronos validation layer, with synchronization validation, when it is installed.
+// Its warnings and errors are counted, and the first ones kept and written to the trace. Outside State: it outlives a shutdown.
+struct Validation {
+    bool asked = false, on = false;
+    std::string note = "validation off";
+    int count = 0;
+    std::vector<std::string> first;
+    std::mutex lock;   // the layer may report from the driver's threads
+    VkDebugUtilsMessengerEXT messenger{};
+    PFN_vkDestroyDebugUtilsMessengerEXT destroy = nullptr;
+} g_validation;
+
+VKAPI_ATTR VkBool32 VKAPI_CALL OnValidation(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+                                            const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
+    if (severity < VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) return VK_FALSE;
+    const std::string line = std::string(severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "validation error: " : "validation warning: ") +
+                             (data && data->pMessage ? data->pMessage : "");
+    bool kept = false;
+    {
+        std::lock_guard<std::mutex> hold(g_validation.lock);
+        ++g_validation.count;
+        if (g_validation.first.size() < 20) { g_validation.first.push_back(line); kept = true; }
+    }
+    if (kept) Trace(line);   // the first ones only: the same complaint can come every frame
+    return VK_FALSE;   // the call goes on as it would without the layer
+}
+
 struct Push { float mvp[16]; float normal[3][4]; float color[4]; };   // 128 bytes: the size every device guarantees
 const VkFormat kFormats[2] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_SFLOAT};   // colour, depth
 const GLenum kGlFormats[2] = {GL_RGBA8, GL_R32F};
@@ -70,6 +101,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float view[16], trace[4], trace2[4];
     float skyInfo[4], skyLamps[128][4];
     float contact[4], sun[4];
+    float debug[4];   // x: the debug view (ViewFrame::debugView), 0 none
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
@@ -82,9 +114,12 @@ const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;   // Vulkan's own depth test
 
 struct Shared { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; GLuint glMemory = 0, glTexture = 0; };
 
-struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; };
+// usage: as made by Fill or FillGeometry (0: made elsewhere). local: mesh geometry in the card's own memory, which the processor cannot
+// write (it arrives through a staging buffer, see FillGeometry); place: where FillGeometry put it (1 card memory the processor writes,
+// 2 card memory through staging, 3 system memory; 0: not geometry)
+struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; VkBufferUsageFlags usage = 0; bool local = false; uint8_t place = 0; };
 
-struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; };
+struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; unsigned long long lastUse = 0; };   // lastUse: S.frame of the last frame that traced it
 
 // a still view's average: two pairs of images (light; colours shown as they are), written in turn
 struct History {
@@ -145,6 +180,7 @@ struct Target {
     VkFramebuffer framebuffer{};   // the last pass, into the shared images
     VkCommandBuffer cmd{};
     VkFence fence{};
+    uint64_t lastSubmit = 0;   // S.submits when this target last submitted with its fence
     VkSemaphore vkDone{}, glDone{};
     GLuint glVkDone = 0, glGlDone = 0;
     bool glSignalled = false;   // GL has signalled glDone, so the next Vulkan submit waits for it
@@ -157,6 +193,9 @@ struct Target {
     Shared velocity, velocityDepth, motionPic, velocityH, velocityMax;
     VkFramebuffer fbVelocityH{}, fbVelocityMax{}, fbVelocity{}, fbMotionPic{};
     VkDescriptorSet motionSet{}, motionBackSet{}, dilateSetH{}, dilateSetV{};
+    // GPU timing (InteropSetGpuTiming): timestamps written between the passes of the frame last submitted, and what ends at each
+    VkQueryPool queries{};
+    std::vector<const char*> stamped;
 };
 
 struct Mesh { Buffer vertices, indices, colours; uint32_t colourCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
@@ -199,10 +238,30 @@ struct State {
     int refined = 0;
     bool wantsMore = false;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, Structure> parts;   // by mesh, first index, index count
+    // structures no longer used, freed once no frame submitted before they were let go can still be running (another view's included)
+    struct Retired { uint64_t serial = 0; Structure structure; Buffer buffer; };   // serial: S.submits when let go
+    std::vector<Retired> retired;
+    std::vector<Buffer> spare;   // buffers Fill and FillGeometry made, let go and finished with: a mesh edit takes one instead of allocating
+    VkDeviceSize spareBytes = 0;
+    // mesh geometry on its way into the card's own memory: copied from `staging` at the start of the next frame (see FillGeometry);
+    // round: the frame that recorded the copy (0: not yet), whose submit lets the staging buffer go
+    struct Upload { Buffer staging; VkBuffer dst{}; VkDeviceSize size = 0; uint64_t round = 0; };
+    std::vector<Upload> uploads;
+    uint64_t uploadRound = 0;
+    VkDeviceSize geometryBytes[3] = {};   // mesh geometry now in each place (Buffer::place 1, 2, 3)
+    VkDeviceSize stagedBytes = 0;         // copied through staging since GPU timing was switched on
+    uint64_t submits = 0;   // fenced frame submits so far
     uint64_t meshVersion = 0;
+    uint64_t textureVersion = 0;   // moves on whenever a texture is made or let go (alpha masked shadow casters read them)
     Shared shadowMaps;   // an array of depth layers; its view covers all of them
     VkImageView shadowLayer[kShadowLayers] = {};
     VkFramebuffer shadowFramebuffer[kShadowLayers] = {};
+    // what each shadow map layer holds: a key made of its light's matrix and the casters drawn into it (0: not known). A frame whose key
+    // for a layer is the same is not drawn again: the layer still holds it (every view shares the maps, so a view whose lights differ
+    // draws over them, and the key says so)
+    uint64_t shadowKey[kShadowLayers] = {};
+    uint64_t shadowLayersDrawn = 0, shadowLayersKept = 0;   // since GPU timing was switched on (XsiVkStats)
+    uint64_t viewDraws = 0, viewCulled = 0, shadowDraws = 0, shadowCulled = 0;   // and items drawn or left out as outside the view, a shadow map
     VkCommandPool pool{};
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
@@ -228,6 +287,19 @@ struct State {
     std::vector<std::unique_ptr<Target>> targets;
     std::vector<std::pair<HGLRC, GLuint>> programs;   // composite program per GL context
     unsigned long long frame = 0;
+    // images made since the last frame's commands began: their first use may be a read, so the next frame clears them and puts them in the
+    // layout they are read in (a pass that writes one starts from an undefined layout anyway); none are added while a frame is being recorded
+    struct Unwritten { VkImage image; bool depth; uint32_t layers; };
+    std::vector<Unwritten> unwritten;
+    bool recording = false;
+    // GPU timing: what a timestamp tick is in nanoseconds, how many of its bits count (0: the queue has no timestamps)
+    float timestampPeriod = 0.0f;
+    uint32_t timestampBits = 0;
+    bool timing = false;
+    struct PassTime { double ms = 0.0; int frames = 0; int order = 0; };
+    std::map<std::string, PassTime> passTimes;   // added up since timing was switched on
+    int timedFrames = 0;
+    double timedTotal = 0.0;
 } S;
 
 #define VKCHECK(call) do { const VkResult r_ = (call); if (r_ != VK_SUCCESS) { err = std::string(#call) + " failed (" + std::to_string(r_) + ")"; return false; } } while (0)
@@ -339,12 +411,58 @@ bool InitVulkan(std::string& err) {
     app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+    const char* validate = std::getenv("XSIVK_VALIDATE");
+    if (validate && validate[0] && validate[0] != '0') g_validation.asked = true;
+    const char* layer = "VK_LAYER_KHRONOS_validation";
+    std::vector<const char*> instanceExtensions;
+    VkDebugUtilsMessengerCreateInfoEXT messenger{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    const VkValidationFeatureEnableEXT syncValidation = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+    VkValidationFeaturesEXT checks{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+    if (g_validation.asked) {
+        auto layers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(vkGetInstanceProcAddr_(nullptr, "vkEnumerateInstanceLayerProperties"));
+        auto extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(vkGetInstanceProcAddr_(nullptr, "vkEnumerateInstanceExtensionProperties"));
+        uint32_t n = 0;
+        std::vector<VkLayerProperties> found;
+        if (layers && layers(&n, nullptr) == VK_SUCCESS) { found.resize(n); if (layers(&n, found.data()) != VK_SUCCESS) found.clear(); found.resize(n); }
+        bool there = false;
+        for (const VkLayerProperties& l : found) there = there || !std::strcmp(l.layerName, layer);
+        std::vector<VkExtensionProperties> offered;
+        n = 0;
+        if (there && extensions && extensions(layer, &n, nullptr) == VK_SUCCESS) { offered.resize(n); if (extensions(layer, &n, offered.data()) != VK_SUCCESS) offered.clear(); offered.resize(n); }
+        auto offers = [&](const char* name) { for (const VkExtensionProperties& e : offered) if (!std::strcmp(e.extensionName, name)) return true; return false; };
+        if (!there) g_validation.note = "validation asked for, but VK_LAYER_KHRONOS_validation is not installed (it comes with the Vulkan SDK)";
+        else if (!offers(VK_EXT_DEBUG_UTILS_EXTENSION_NAME)) g_validation.note = "validation asked for, but the layer has no VK_EXT_debug_utils";
+        else {
+            g_validation.on = true;
+            ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer;
+            instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            messenger.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+            messenger.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+            messenger.pfnUserCallback = OnValidation;
+            ici.pNext = &messenger;   // also hears instance creation and destruction
+            g_validation.note = "validation on (VK_LAYER_KHRONOS_validation)";
+            if (offers(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
+                instanceExtensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+                checks.enabledValidationFeatureCount = 1; checks.pEnabledValidationFeatures = &syncValidation;
+                messenger.pNext = &checks;
+                g_validation.note = "validation on (VK_LAYER_KHRONOS_validation, with synchronization validation)";
+            }
+            ici.enabledExtensionCount = uint32_t(instanceExtensions.size()); ici.ppEnabledExtensionNames = instanceExtensions.data();
+        }
+        Trace(g_validation.note);
+    }
     if (vkCreateInstance(&ici, nullptr, &S.instance) != VK_SUCCESS) {
         app.apiVersion = VK_API_VERSION_1_1;
         VKCHECK(vkCreateInstance(&ici, nullptr, &S.instance));
     }
 #define VK_LOADI(n) n = reinterpret_cast<PFN_##n>(vkGetInstanceProcAddr_(S.instance, #n)); if (!n) { err = std::string(#n) + " is missing"; return false; }
     VK_INSTANCE(VK_LOADI)
+    if (g_validation.on) {
+        auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr_(S.instance, "vkCreateDebugUtilsMessengerEXT"));
+        g_validation.destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(vkGetInstanceProcAddr_(S.instance, "vkDestroyDebugUtilsMessengerEXT"));
+        messenger.pNext = nullptr;
+        if (!create || create(S.instance, &messenger, nullptr, &g_validation.messenger) != VK_SUCCESS) g_validation.messenger = VK_NULL_HANDLE;
+    }
 
     uint32_t count = 0;
     VKCHECK(vkEnumeratePhysicalDevices(S.instance, &count, nullptr));
@@ -369,6 +487,12 @@ bool InitVulkan(std::string& err) {
     S.family = UINT32_MAX;
     for (uint32_t i = 0; i < count; ++i) if (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) { S.family = i; break; }
     if (S.family == UINT32_MAX) { err = "no graphics queue"; return false; }
+    S.timestampBits = families[S.family].timestampValidBits;
+    {
+        VkPhysicalDeviceProperties limits{};
+        vkGetPhysicalDeviceProperties(S.physical, &limits);
+        S.timestampPeriod = limits.limits.timestampPeriod;
+    }
 
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -614,6 +738,44 @@ void DestroyHistory(History& h) {
 
 void FxDestroy(Target& t);
 
+// GL names belong to the context that made them. A target let go while another context is current (an evicted size, another pane) hands
+// its OpenGL objects here; they are deleted the next time their own context is current (ReleaseGlLeftovers, from InteropRender), instead
+// of staying for the rest of the session. (A context that is never current again keeps them, as before.)
+struct GlLeftovers {
+    HGLRC context{};
+    std::vector<GLuint> buffers, textures, memoryObjects, semaphores;
+    std::vector<GLsync> fences;
+    std::vector<void*> memory;   // pinned memory (VirtualAlloc) that OpenGL's buffers above still point at
+};
+std::vector<GlLeftovers> g_glLeftovers;
+
+GlLeftovers& GlLeftoversFor(HGLRC context) {
+    for (GlLeftovers& l : g_glLeftovers) if (l.context == context) return l;
+    g_glLeftovers.push_back({});
+    g_glLeftovers.back().context = context;
+    return g_glLeftovers.back();
+}
+
+void ReleaseGlLeftovers() {
+    const HGLRC current = wglGetCurrentContext();
+    for (size_t k = 0; k < g_glLeftovers.size(); ++k) {
+        GlLeftovers& l = g_glLeftovers[k];
+        if (!current || l.context != current) continue;
+        for (GLsync s : l.fences) if (glDeleteSync) glDeleteSync(s);
+        for (GLuint b : l.buffers) if (glDeleteBuffers) glDeleteBuffers(1, &b);
+        for (GLuint x : l.textures) glDeleteTextures(1, &x);
+        for (GLuint m : l.memoryObjects) glDeleteMemoryObjectsEXT(1, &m);
+        for (GLuint s : l.semaphores) glDeleteSemaphoresEXT(1, &s);
+        if (!l.memory.empty()) {
+            glFinish();   // OpenGL is done with the pinned pages before they go back
+            for (void* p : l.memory) VirtualFree(p, 0, MEM_RELEASE);
+        }
+        Trace("released OpenGL objects left by an evicted target (" + std::to_string(l.buffers.size() + l.textures.size()) + " buffers and textures)");
+        g_glLeftovers.erase(g_glLeftovers.begin() + ptrdiff_t(k));
+        --k;
+    }
+}
+
 void ReleasePinned(Target& t);
 void DestroyTarget(Target& t) {
     vkDeviceWaitIdle(S.device);
@@ -621,11 +783,15 @@ void DestroyTarget(Target& t) {
     for (auto& h : t.histories) DestroyHistory(h.second);
     t.histories.clear();
     if (t.fbResolve) vkDestroyFramebuffer(S.device, t.fbResolve, nullptr);
-    if (wglGetCurrentContext() == t.context) {   // GL names belong to their context; in any other one they are left alone
+    if (wglGetCurrentContext() == t.context) {   // GL names belong to their context; in any other one they wait for it (GlLeftovers)
         glFinish();
         for (Shared& s : t.img) { if (s.glTexture) glDeleteTextures(1, &s.glTexture); if (s.glMemory) glDeleteMemoryObjectsEXT(1, &s.glMemory); }
         if (t.glVkDone) glDeleteSemaphoresEXT(1, &t.glVkDone);
         if (t.glGlDone) glDeleteSemaphoresEXT(1, &t.glGlDone);
+    } else if (t.context) {
+        GlLeftovers& later = GlLeftoversFor(t.context);
+        for (Shared& s : t.img) { if (s.glTexture) later.textures.push_back(s.glTexture); if (s.glMemory) later.memoryObjects.push_back(s.glMemory); }
+        for (GLuint s : {t.glVkDone, t.glGlDone}) if (s) later.semaphores.push_back(s);
     }
     for (VkFramebuffer f : {t.framebuffer, t.fbDepth, t.fbOcclusion, t.fbBlur, t.fbMesh}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     for (Shared* s : {&t.depth, &t.occlusion, &t.blurred, &t.lit, &t.reflect, &t.normals, &t.hostDepth}) DestroyImage(*s);
@@ -662,6 +828,7 @@ void DestroyTarget(Target& t) {
     DestroyBuffer(t.fxProgram);
     DestroyBuffer(t.volumeHeader);
     if (t.cmd) vkFreeCommandBuffers(S.device, S.pool, 1, &t.cmd);
+    if (t.queries) vkDestroyQueryPool(S.device, t.queries, nullptr);
     if (t.fence) vkDestroyFence(S.device, t.fence, nullptr);
     if (t.vkDone) vkDestroySemaphore(S.device, t.vkDone, nullptr);
     if (t.glDone) vkDestroySemaphore(S.device, t.glDone, nullptr);
@@ -680,7 +847,7 @@ bool MakeImage(Shared& s, uint32_t w, uint32_t h, uint32_t layers, VkFormat form
     VkImageCreateInfo ic{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ic.imageType = VK_IMAGE_TYPE_2D; ic.format = format; ic.extent = {w, h, 1}; ic.mipLevels = 1; ic.arrayLayers = layers;
     ic.samples = VK_SAMPLE_COUNT_1_BIT; ic.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    ic.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     VKCHECK(vkCreateImage(S.device, &ic, nullptr, &s.image));
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(S.device, s.image, &req);
@@ -693,10 +860,47 @@ bool MakeImage(Shared& s, uint32_t w, uint32_t h, uint32_t layers, VkFormat form
     vc.image = s.image; vc.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D; vc.format = format;
     vc.subresourceRange = {VkImageAspectFlags(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, layers};
     VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &s.view));
+    if (!S.recording) S.unwritten.push_back({s.image, depth, layers});
     return true;
 }
 
+// The image was written before anything reads it (or is going away): it needs no clearing.
+void Written(VkImage image) {
+    for (size_t i = 0; i < S.unwritten.size(); ++i)
+        if (S.unwritten[i].image == image) { S.unwritten.erase(S.unwritten.begin() + i); return; }
+}
+
+// Clears the new images (colour 0, depth 1) and leaves them readable; returns the images it recorded, to be let go once the commands are submitted.
+std::vector<VkImage> ClearNewImages(VkCommandBuffer c) {
+    std::vector<VkImage> done;
+    if (S.unwritten.empty()) return done;
+    std::vector<VkImageMemoryBarrier> toClear, toRead;
+    for (const State::Unwritten& u : S.unwritten) {
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; b.image = u.image;
+        b.subresourceRange = {VkImageAspectFlags(u.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, u.layers};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toClear.push_back(b);
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.newLayout = u.depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        toRead.push_back(b);
+        done.push_back(u.image);
+    }
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, uint32_t(toClear.size()), toClear.data());
+    const VkClearColorValue black{};
+    VkClearDepthStencilValue far_{};
+    far_.depth = 1.0f;
+    for (const VkImageMemoryBarrier& b : toClear) {
+        if (b.subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT) vkCmdClearDepthStencilImage(c, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_, 1, &b.subresourceRange);
+        else vkCmdClearColorImage(c, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &b.subresourceRange);
+    }
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, uint32_t(toRead.size()), toRead.data());
+    return done;
+}
+
 void DestroyImage(Shared& s) {
+    if (s.image) Written(s.image);
     if (s.view) vkDestroyImageView(S.device, s.view, nullptr);
     if (s.image) vkDestroyImage(S.device, s.image, nullptr);
     if (s.memory) vkFreeMemory(S.device, s.memory, nullptr);
@@ -738,27 +942,112 @@ bool BuildShadowMaps(std::string& err) {
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, VK_NULL_HANDLE));
     VKCHECK(vkQueueWaitIdle(S.queue));
     vkFreeCommandBuffers(S.device, S.pool, 1, &c);
+    Written(S.shadowMaps.image);   // every layer was just cleared by its pass
+    for (uint64_t& key : S.shadowKey) key = 0;   // (cleared: no frame's shadows are in them)
     return true;
 }
 
+void DropUploads(VkBuffer dst);
 void DestroyBuffer(Buffer& b) {
+    if (b.buffer && !S.uploads.empty()) DropUploads(b.buffer);
+    if (b.place) S.geometryBytes[b.place - 1] -= b.capacity;
     if (b.buffer) vkDestroyBuffer(S.device, b.buffer, nullptr);
     if (b.memory) vkFreeMemory(S.device, b.memory, nullptr);   // unmaps it too
     b = Buffer{};
 }
 
+bool Refill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err);
 // Vertex colours: a mesh without its own colours reads white from one shared buffer (grown by the calls that change meshes).
 bool EnsureWhite(uint32_t vertices, std::string& err) {
     if (VkDeviceSize(vertices) * 4 <= S.white.capacity && S.white.buffer) return true;
     const uint32_t count = (std::max)(vertices, 4096u) * 2;
     std::vector<uint8_t> ones(size_t(count) * 4, 255);
-    return Fill(S.white, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, ones.data(), ones.size(), err);
+    return Refill(S.white, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, ones.data(), ones.size(), err);
 }
 VkBuffer VertexColours(const Mesh& m) { return m.coloured && m.colourCount == m.vertexCount ? m.colours.buffer : S.white.buffer; }
+
+// Lifetimes past the frames in flight. Each view target waits only for its own fence, and frames of other views may still read a mesh's
+// buffers or trace through a structure, so what is let go waits in S.retired until no frame submitted before it was let go can still be
+// running (a target records only after its previous frame is over, so at most its last submit is pending). Buffers Fill made go to
+// S.spare once finished, for the next mesh edit to reuse: an edited mesh is written into another buffer while the frames before it read the
+// old one (no vkQueueWaitIdle), and after the first edits that costs no allocation.
+constexpr VkDeviceSize kSpareBytes = VkDeviceSize(256) << 20;   // what S.spare may hold; beyond it buffers are freed
+
+void RetireStructure(Structure& a) {
+    if (a.handle || a.storage.buffer || a.scratch.buffer) { State::Retired r; r.serial = S.submits; r.structure = a; S.retired.push_back(r); }
+    a = Structure{};
+}
+
+void RetireBuffer(Buffer& b) {
+    if (b.buffer && !S.uploads.empty()) DropUploads(b.buffer);   // (frames in flight read what it held; nothing reads it after them)
+    if (b.buffer || b.memory) { State::Retired r; r.serial = S.submits; r.buffer = b; S.retired.push_back(r); }
+    b = Buffer{};
+}
+
+void KeepSpare(Buffer& b) {
+    if ((b.mapped || b.local) && b.usage && S.spareBytes + b.capacity <= kSpareBytes) { S.spareBytes += b.capacity; S.spare.push_back(b); b = Buffer{}; }
+    else DestroyBuffer(b);
+}
+
+// What a mesh's vertex, index or colour buffer is made with: copied into (staging), read by ray tracing.
+VkBufferUsageFlags GeometryUsage(VkBufferUsageFlags usage) {
+    usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (S.rays) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    return usage;
+}
+
+// a finished buffer Fill or FillGeometry made with this usage (geometry: vertex or index buffers, as FillGeometry makes them), big
+// enough and not much bigger (the smallest that fits)
+bool TakeSpare(Buffer& b, VkBufferUsageFlags usage, VkDeviceSize size) {
+    if (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) usage = GeometryUsage(usage);
+    size_t best = S.spare.size();
+    for (size_t i = 0; i < S.spare.size(); ++i) {
+        const Buffer& c = S.spare[i];
+        if (c.usage != usage || c.capacity < size || c.capacity > size * 2 + (VkDeviceSize(64) << 10)) continue;
+        if (best == S.spare.size() || c.capacity < S.spare[best].capacity) best = i;
+    }
+    if (best == S.spare.size()) return false;
+    b = S.spare[best];
+    S.spareBytes -= b.capacity;
+    S.spare.erase(S.spare.begin() + ptrdiff_t(best));
+    return true;
+}
+
+// `everything`: the queue is known to be idle
+void FreeRetired(bool everything) {
+    if (S.retired.empty()) return;
+    uint64_t pendingFrom = UINT64_MAX;   // the earliest submit that may still be running
+    if (!everything)
+        for (const auto& t : S.targets)
+            if (t->fence && t->lastSubmit && vkGetFenceStatus(S.device, t->fence) != VK_SUCCESS) pendingFrom = (std::min)(pendingFrom, t->lastSubmit);
+    size_t kept = 0;
+    for (State::Retired& r : S.retired) {
+        if (everything || r.serial < pendingFrom) { DestroyStructure(r.structure); KeepSpare(r.buffer); }
+        else S.retired[kept++] = r;
+    }
+    S.retired.resize(kept);
+}
+
+void FreeSpare() {
+    for (Buffer& b : S.spare) DestroyBuffer(b);
+    S.spare.clear();
+    S.spareBytes = 0;
+}
+
+bool FillGeometry(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err);
+// Fill for a buffer that frames in flight may read (meshes, their colours, the shared white): the new contents go into another buffer
+// and the old one is retired, instead of draining the queue first.
+bool Refill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
+    if (!S.inFlight) return FillGeometry(b, usage, data, size, err);   // (nothing is running: in place)
+    RetireBuffer(b);
+    TakeSpare(b, usage, size);
+    return FillGeometry(b, usage, data, size, err);
+}
 
 // Waits until the GPU has finished reading mesh buffers, so they can be changed or freed.
 void Idle() {
     if (S.inFlight) { vkQueueWaitIdle(S.queue); S.inFlight = false; }
+    FreeRetired(true);   // (nothing is running now)
 }
 
 // Copies data into a host-visible buffer, growing it when needed. Mesh geometry is read many times in every frame, so
@@ -792,9 +1081,117 @@ bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize si
         VKCHECK(vkBindBufferMemory(S.device, b.buffer, b.memory, 0));
         VKCHECK(vkMapMemory(S.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
         b.capacity = size;
+        b.usage = usage;
     }
     std::memcpy(b.mapped, data, size_t(size));
     return true;
+}
+
+// Copies waiting for a buffer that is going away or is written whole again are let go (their staging buffers kept for reuse).
+void DropUploads(VkBuffer dst) {
+    std::vector<Buffer> unused;
+    size_t kept = 0;
+    for (State::Upload& u : S.uploads) {
+        if (u.dst == dst) unused.push_back(u.staging);
+        else S.uploads[kept++] = u;
+    }
+    S.uploads.resize(kept);
+    for (Buffer& b : unused) KeepSpare(b);
+}
+
+// The data goes into a staging buffer (system memory), and the next frame copies it into `b` (the card's own memory) before any pass
+// reads it (RecordUploads).
+bool Stage(Buffer& b, const void* data, VkDeviceSize size, std::string& err) {
+    DropUploads(b.buffer);   // (this copy writes everything they would)
+    State::Upload u;
+    u.dst = b.buffer; u.size = size;
+    TakeSpare(u.staging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, size);
+    if (!Fill(u.staging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, data, size, err)) { DestroyBuffer(u.staging); return false; }
+    S.uploads.push_back(u);
+    S.stagedBytes += size;
+    return true;
+}
+
+// A memory type with all of `want` and none of `avoid`.
+uint32_t MemoryTypeWithout(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(S.physical, &mp);
+    for (uint32_t k = 0; k < mp.memoryTypeCount; ++k)
+        if ((bits & (1u << k)) && (mp.memoryTypes[k].propertyFlags & want) == want && !(mp.memoryTypes[k].propertyFlags & avoid)) return k;
+    return UINT32_MAX;
+}
+
+// Mesh geometry (vertices, triangles, vertex colours), read in every geometry pass of every frame (shadow maps, depth, shading, motion
+// vectors), so it belongs in the graphics card's own memory. In order: card memory the processor can write (with Resizable BAR that is
+// all of it, without it a small window), written at once; then card memory it cannot write, filled through a staging buffer that the
+// next frame copies from (before it reads any mesh); only when neither has room, system memory, which the card reads over PCIe.
+bool FillGeometry(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
+    usage = GeometryUsage(usage);
+    if (b.buffer && b.usage == usage && size <= b.capacity) {   // written again where it is
+        if (b.mapped) { std::memcpy(b.mapped, data, size_t(size)); return true; }
+        if (b.local) return Stage(b, data, size, err);
+    }
+    DestroyBuffer(b);
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bc.size = size; bc.usage = usage; bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VKCHECK(vkCreateBuffer(S.device, &bc, nullptr, &b.buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(S.device, b.buffer, &req);
+    VkMemoryAllocateFlagsInfo addressed{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    addressed.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ai.pNext = &addressed;
+    ai.allocationSize = req.size;
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t types[3] = {MemoryType(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                               MemoryTypeWithout(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                               MemoryType(req.memoryTypeBits, visible)};
+    uint8_t place = 0;
+    for (uint8_t k = 0; k < 3 && !b.memory; ++k) {
+        if (types[k] == UINT32_MAX) continue;
+        ai.memoryTypeIndex = types[k];
+        if (vkAllocateMemory(S.device, &ai, nullptr, &b.memory) == VK_SUCCESS) place = uint8_t(k + 1);
+        else b.memory = VK_NULL_HANDLE;
+    }
+    if (!b.memory) { err = "no memory for mesh geometry"; DestroyBuffer(b); return false; }
+    VKCHECK(vkBindBufferMemory(S.device, b.buffer, b.memory, 0));
+    b.capacity = size; b.usage = usage; b.place = place;
+    S.geometryBytes[place - 1] += size;
+    if (place == 2) { b.local = true; return Stage(b, data, size, err); }
+    VKCHECK(vkMapMemory(S.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+    std::memcpy(b.mapped, data, size_t(size));
+    return true;
+}
+
+// The copies waiting for mesh buffers in the card's own memory, at the start of a frame's commands, before any pass reads a mesh (the
+// barrier also covers the frames after it on the queue, of any view). Returns the round that names them (0: none), for LetUploadsGo
+// once the frame is submitted; a frame given up before its submit leaves them to the next one, which records them again.
+uint64_t RecordUploads(VkCommandBuffer c) {
+    if (S.uploads.empty()) return 0;
+    const uint64_t round = ++S.uploadRound;
+    for (State::Upload& u : S.uploads) {
+        const VkBufferCopy copy{0, 0, u.size};
+        vkCmdCopyBuffer(c, u.staging.buffer, u.dst, 1, &copy);
+        u.round = round;
+    }
+    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &written, 0, nullptr, 0, nullptr);
+    return round;
+}
+
+// The frame that copied them was submitted: their staging buffers wait until it is over (S.retired), then are kept for reuse.
+void LetUploadsGo(uint64_t round) {
+    if (!round) return;
+    std::vector<Buffer> copied;
+    size_t kept = 0;
+    for (State::Upload& u : S.uploads) {
+        if (u.round == round) copied.push_back(u.staging);
+        else S.uploads[kept++] = u;
+    }
+    S.uploads.resize(kept);
+    for (Buffer& b : copied) RetireBuffer(b);
 }
 
 void Barrier(VkCommandBuffer c, VkImage image, uint32_t level, uint32_t levels, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
@@ -871,6 +1268,7 @@ bool BuildTexture(Texture& t, Buffer& staging, const uint8_t* rgba, int width, i
 bool UploadTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err) {
     Idle();
     ForgetMaterials();
+    ++S.textureVersion;
     const auto old = S.textures.find(id);
     if (old != S.textures.end()) { DestroyTexture(old->second); S.textures.erase(old); }
     Texture t;
@@ -986,17 +1384,26 @@ bool CopyLag();
 // Pinned memory: the two buffer sets that take Vulkan's pictures are plain system memory (VirtualAlloc), which Vulkan imports as a host pointer
 // and OpenGL (GL_AMD_pinned_memory) takes as a pixel buffer: the card copies it up, the processor copies nothing. Any step failing leaves the
 // target on the ordinary copy; `why` says which.
+// (in another context than the target's, OpenGL's half is handed to GlLeftoversFor and freed when that context is current again)
 void ReleasePinned(Target& t) {
     const bool gl = wglGetCurrentContext() == t.context;
+    GlLeftovers* later = gl ? nullptr : &GlLeftoversFor(t.context);
+    bool glHeld = false;
     for (int set = 0; set < 2; ++set) {
-        if (t.pinFence[set] && gl && glDeleteSync) glDeleteSync(t.pinFence[set]);
+        if (t.pinFence[set]) { if (later) later->fences.push_back(t.pinFence[set]); else if (glDeleteSync) glDeleteSync(t.pinFence[set]); }
         t.pinFence[set] = nullptr;
         for (int i = 0; i < 2; ++i) {
-            if (t.pinBuffer[set][i] && gl && glDeleteBuffers) glDeleteBuffers(1, &t.pinBuffer[set][i]);
-            const bool glDone = !t.pinBuffer[set][i] || gl;   // (memory the card side still holds is not freed)
+            if (t.pinBuffer[set][i]) {
+                if (later) later->buffers.push_back(t.pinBuffer[set][i]);
+                else if (glDeleteBuffers) { glDeleteBuffers(1, &t.pinBuffer[set][i]); glHeld = true; }
+            }
+            const bool glOwns = later && t.pinBuffer[set][i];   // (memory OpenGL still holds is freed with its buffer)
             t.pinBuffer[set][i] = 0;
             DestroyBuffer(t.readback[set][i]);
-            if (t.pinMemory[set][i] && glDone) VirtualFree(t.pinMemory[set][i], 0, MEM_RELEASE);
+            if (t.pinMemory[set][i]) {
+                if (glOwns) later->memory.push_back(t.pinMemory[set][i]);
+                else { if (glHeld) { glFinish(); glHeld = false; } VirtualFree(t.pinMemory[set][i], 0, MEM_RELEASE); }
+            }
             t.pinMemory[set][i] = nullptr;
         }
     }
@@ -1148,27 +1555,72 @@ bool BuildImage(Target& t, int i, std::string& err) {
 // The AMD OpenGL driver (seen in a crash dump: atio6axx.dll, a worker thread writing to address 0 while the render thread sat in
 // glWaitSemaphoreEXT) does not survive the Vulkan <-> OpenGL semaphores. There the two sides are ordered on the CPU instead:
 // Vulkan's frame is waited for after its submit, and OpenGL finishes with the pictures (glFinish) before Vulkan may overwrite them.
-// XSIVK_GL_SEMAPHORES=1 forces the semaphores on, =0 forces them off (decided once, with a current OpenGL context).
+// XSIVK_INTEROP=semaphores|cpu|copy forces a mode (XSIVK_GL_SEMAPHORES=1/0, the older switch, still works).
+// Which GPU it is comes from the Vulkan device that matched the OpenGL context's UUID (PCI vendor 0x1002 is AMD), not from a substring of
+// GL_VENDOR: "ati" is inside "NVIDIA Corporation" and "Intel Corporation", which sent both down the host copy. The decision is kept once
+// that device is known; before it (the report's first line) the OpenGL vendor, matched by whole words, gives a provisional answer.
 int g_skipped = 0;
 int g_semaphoreMode = -1;   // -1 not decided; 0 CPU ordering (shared memory, no semaphores); 1 shared memory + semaphores; 2 host copy (no sharing at all)
 std::string g_semaphoreWhy;
-void DecideInterop() {
-    if (g_semaphoreMode >= 0) return;
+constexpr uint32_t kAmdVendorId = 0x1002;
+
+std::string Hex(uint32_t v) {
+    const char* digits = "0123456789abcdef";
+    std::string s;
+    do { s.insert(s.begin(), digits[v & 15]); v >>= 4; } while (v);
+    return "0x" + s;
+}
+
+// whole words only: "ATI Technologies Inc.", "AMD", "Advanced Micro Devices, Inc."
+bool AmdGlVendor(std::string v) {
+    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
+    if (v.rfind("ati technologies", 0) == 0 || v.find("advanced micro devices") != std::string::npos) return true;
+    for (size_t p = v.find("amd"); p != std::string::npos; p = v.find("amd", p + 1)) {
+        const bool before = p == 0 || !std::isalnum(static_cast<unsigned char>(v[p - 1]));
+        const bool after = p + 3 >= v.size() || !std::isalnum(static_cast<unsigned char>(v[p + 3]));
+        if (before && after) return true;
+    }
+    return false;
+}
+
+// the device picked in InitVulkan: its PCI vendor, and the driver when the device is Vulkan 1.2 (VkPhysicalDeviceDriverProperties)
+bool AmdVulkanDevice(std::string& what) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(S.physical, &props);
+    what = std::string(props.deviceName) + ", vendor " + Hex(props.vendorID);
+    bool amdDriver = false;
+    if (props.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceProperties2) {
+        VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(S.physical, &p2);
+        what += std::string(", driver ") + driver.driverName + " (id " + std::to_string(int(driver.driverID)) + ")";
+        amdDriver = driver.driverID == VK_DRIVER_ID_AMD_PROPRIETARY || driver.driverID == VK_DRIVER_ID_AMD_OPEN_SOURCE;
+    }
+    return props.vendorID == kAmdVendorId || amdDriver;
+}
+
+int InteropMode() {
+    if (g_semaphoreMode >= 0) return g_semaphoreMode;
     const char* forced = std::getenv("XSIVK_INTEROP");           // semaphores | cpu | copy
     const char* old = std::getenv("XSIVK_GL_SEMAPHORES");        // 1 | 0 (the first experimental build)
+    const std::string f = forced ? forced : (old ? (old[0] == '1' ? "semaphores" : "cpu") : "");
+    if (f == "semaphores") { g_semaphoreWhy = "shared memory with OpenGL semaphores (forced)"; return g_semaphoreMode = 1; }
+    if (f == "cpu") { g_semaphoreWhy = "shared memory, ordered on the CPU, no OpenGL semaphores (forced)"; return g_semaphoreMode = 0; }
+    if (f == "copy") { g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (forced)"; return g_semaphoreMode = 2; }
     const char* vendor = reinterpret_cast<const char*>(glGetString(GL_VENDOR));
-    std::string v = vendor ? vendor : "";
-    for (char& c : v) c = char(std::tolower(static_cast<unsigned char>(c)));
-    const bool amd = v.find("ati") != std::string::npos || v.find("amd") != std::string::npos || v.find("advanced micro") != std::string::npos;
-    std::string f = forced ? forced : (old ? (old[0] == '1' ? "semaphores" : "cpu") : "");
-    if (f == "semaphores") { g_semaphoreMode = 1; g_semaphoreWhy = "shared memory with OpenGL semaphores (forced)"; }
-    else if (f == "cpu") { g_semaphoreMode = 0; g_semaphoreWhy = "shared memory, ordered on the CPU, no OpenGL semaphores (forced)"; }
-    else if (f == "copy") { g_semaphoreMode = 2; g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (forced)"; }
-    else if (amd) { g_semaphoreMode = 2; g_semaphoreWhy = "host copy: the picture goes through system memory, nothing is shared with OpenGL (AMD OpenGL driver: " + std::string(vendor ? vendor : "") + "); an unchanged picture is not redrawn"; }
-    else { g_semaphoreMode = 1; g_semaphoreWhy = "shared memory with OpenGL semaphores"; }
+    const std::string glVendor = vendor ? vendor : "(none: no current OpenGL context)";
+    std::string device;
+    const bool known = S.physical != VK_NULL_HANDLE;
+    const bool amd = known ? AmdVulkanDevice(device) : AmdGlVendor(glVendor);
+    const std::string seen = known ? device + "; OpenGL " + glVendor : "OpenGL " + glVendor + ", provisional until the Vulkan device is picked";
+    const int mode = amd ? 2 : 1;
+    g_semaphoreWhy = amd ? "host copy: the picture goes through system memory, nothing is shared with OpenGL (AMD: " + seen + "); an unchanged picture is not redrawn"
+                         : "shared memory with OpenGL semaphores (" + seen + ")";
+    if (known) g_semaphoreMode = mode;
+    return mode;
 }
-bool UseGlSemaphores() { DecideInterop(); return g_semaphoreMode == 1; }
-bool UseHostCopy() { DecideInterop(); return g_semaphoreMode == 2; }
+bool UseGlSemaphores() { return InteropMode() == 1; }
+bool UseHostCopy() { return InteropMode() == 2; }
 // XSIVK_COPY_LAG=1: a frame shows the picture of the one before (no waiting for Vulkan inside the frame; one frame late while the view moves)
 bool CopyLag() { static const bool lag = [] { const char* v = std::getenv("XSIVK_COPY_LAG"); return v && v[0] == '1'; }(); return lag; }
 
@@ -1567,6 +2019,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     const int count = f.lightCount < 0 ? 0 : f.lightCount > kMaxLights ? kMaxLights : f.lightCount;
     block.info[0] = float(f.width); block.info[1] = float(f.height); block.info[2] = float(count);
     block.info[3] = f.projection[15] > 0.5f ? 1.0f : 0.0f;
+    block.debug[0] = float(f.debugView > 0 && f.debugView < kDebugViews ? f.debugView : 0);
     const float* v = f.view;
     Inverse(f.view, block.inverseView);
     const bool lit = S.environmentLevels > 0;
@@ -1645,32 +2098,106 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     }
 }
 
-// Positions only, for the depth passes: `to` takes a mesh from world space to the pass's clip space.
-void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const float to[16], bool masked = false) {
-    for (const DrawItem& d : items) {
-        if (Masks(d) != masked) continue;
-        const auto found = S.meshes.find(d.mesh);
-        if (found == S.meshes.end() || !found->second.indexCount) continue;
-        const Mesh& m = found->second;
-        const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
-        if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
-        Push pc{};
-        Multiply(to, d.model, pc.mvp);
-        if (masked) {   // the base picture's alpha decides
-            const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture});
-            if (!maps) continue;
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
-            pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
-            for (int k = 0; k < 3; ++k) pc.normal[0][k] = d.tile[k];
-            pc.normal[1][0] = d.tile[3];
-        }
-        vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        const VkDeviceSize zero = 0;
-        const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
-        const VkDeviceSize zeros[2] = {0, 0};
-        vkCmdBindVertexBuffers(c, 0, 2, both, zeros);
-        vkCmdBindIndexBuffer(c, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(c, count, 1, d.firstIndex, 0, 0);
+// A 64-bit key over the bytes given (8 at a time), for keys that say whether something drawn before is still the same.
+struct Hasher {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void Word(uint64_t w) { h ^= w + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 31; }
+    void Add(const void* data, size_t size) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (; size >= 8; p += 8, size -= 8) { uint64_t w; std::memcpy(&w, p, 8); Word(w); }
+        if (size) { uint64_t w = 0; std::memcpy(&w, p, size); Word(w ^ (uint64_t(size) << 56)); }
+    }
+    template <class T> void Of(const T& v) { Add(&v, sizeof v); }
+};
+
+// What drawing this item into a shadow map layer depends on: everything DrawDepth reads (0: DrawDepth leaves it out).
+uint64_t CasterKey(const DrawItem& d) {
+    const auto found = S.meshes.find(d.mesh);
+    if (found == S.meshes.end() || !found->second.indexCount) return 0;
+    const Mesh& m = found->second;
+    Hasher k;
+    k.Of(d.mesh); k.Of(m.version); k.Of(m.vertexCount); k.Of(m.indexCount); k.Of(m.vertices.buffer); k.Of(m.indices.buffer);
+    k.Of(d.firstIndex); k.Of(d.indexCount);
+    k.Add(d.model, sizeof d.model);
+    if (Masks(d)) {   // the picture whose alpha cuts it out, and how
+        k.Of(d.alphaMap); k.Of(d.texture); k.Of(d.alphaGrey); k.Of(d.alpha); k.Of(d.alphaCutoff);
+        k.Add(d.tile, sizeof d.tile);
+        k.Of(S.textureVersion);
+    }
+    return k.h ? k.h : 1;
+}
+
+// What a shadow map layer drawn with `world` (the light's projection * view) from casters with these keys holds (never 0, the key of a
+// layer that holds nothing known).
+uint64_t ShadowKey(const float world[16], const std::vector<uint64_t>& casters) {
+    Hasher k;
+    k.Add(world, 16 * sizeof(float));
+    for (uint64_t c : casters) if (c) k.Word(c);
+    k.Word(casters.size());
+    return k.h ? k.h : 1;
+}
+
+// Whether an item's mesh, placed by its model, may be seen through `clip` (a matrix from world space to clip space, as drawn: -w to w on
+// every axis, as OpenGL's, which mesh.vert turns into Vulkan's depth). Its box (the mesh's bounds) is tested against the six planes:
+// it is left out only when all eight corners lie beyond one of them, so a box that is in doubt is kept. False for an item with
+// nothing to draw (which the passes leave out anyway).
+bool MayShow(const float clip[16], const DrawItem& d) {
+    const auto found = S.meshes.find(d.mesh);
+    if (found == S.meshes.end() || !found->second.indexCount) return false;
+    const Mesh& m = found->second;
+    float to[16];
+    Multiply(clip, d.model, to);
+    int beyond[6] = {};
+    for (int corner = 0; corner < 8; ++corner) {
+        const float p[3] = {corner & 1 ? m.high[0] : m.low[0], corner & 2 ? m.high[1] : m.low[1], corner & 4 ? m.high[2] : m.low[2]};
+        float c[4];
+        for (int r = 0; r < 4; ++r) c[r] = to[r] * p[0] + to[4 + r] * p[1] + to[8 + r] * p[2] + to[12 + r];
+        beyond[0] += c[0] < -c[3]; beyond[1] += c[0] > c[3];
+        beyond[2] += c[1] < -c[3]; beyond[3] += c[1] > c[3];
+        beyond[4] += c[2] < -c[3]; beyond[5] += c[2] > c[3];
+    }
+    for (int k = 0; k < 6; ++k) if (beyond[k] == 8) return false;
+    return true;
+}
+
+// Positions only, for the depth passes: one item, with `mvp` taking its mesh to the pass's clip space (with `masked`, the alpha masked
+// pipeline is bound and the item's picture cuts it out).
+void DepthItem(VkCommandBuffer c, const DrawItem& d, const float mvp[16], bool masked) {
+    const auto found = S.meshes.find(d.mesh);
+    if (found == S.meshes.end() || !found->second.indexCount) return;
+    const Mesh& m = found->second;
+    const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
+    if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) return;
+    Push pc{};
+    std::memcpy(pc.mvp, mvp, sizeof pc.mvp);
+    if (masked) {   // the base picture's alpha decides
+        const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture});
+        if (!maps) return;
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
+        pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
+        for (int k = 0; k < 3; ++k) pc.normal[0][k] = d.tile[k];
+        pc.normal[1][0] = d.tile[3];
+    }
+    vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
+    const VkDeviceSize zeros[2] = {0, 0};
+    vkCmdBindVertexBuffers(c, 0, 2, both, zeros);
+    vkCmdBindIndexBuffer(c, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(c, count, 1, d.firstIndex, 0, 0);
+}
+
+bool AnyMasked(const std::vector<const DrawItem*>& items) {
+    for (const DrawItem* d : items) if (Masks(*d)) return true;
+    return false;
+}
+
+// The items of a list that are (or, with `masked`, are not) alpha masked; `to` takes world space to the pass's clip space.
+void DrawDepth(VkCommandBuffer c, const std::vector<const DrawItem*>& items, const float to[16], bool masked = false) {
+    for (const DrawItem* d : items) {
+        if (Masks(*d) != masked) continue;
+        float mvp[16];
+        Multiply(to, d->model, mvp);
+        DepthItem(c, *d, mvp, masked);
     }
 }
 
@@ -1974,6 +2501,19 @@ void FxDestroy(Target& t) {
 }
 
 // Runs the graph on the finished picture; returns the view of the result (the picture itself when something is wrong).
+// The FX programs' buffer, binding 9 of the view's light set. Made before the frame's commands begin: the shading pass has bound the
+// light set by the time the FX tree runs, and a set must not change while a command buffer that bound it is being recorded.
+bool EnsureFxProgram(Target& t, std::string& err) {
+    if (t.fxProgram.mapped) return true;
+    std::vector<float> zero(4 * FxState::kProgramVec4, 0.0f);
+    if (!Fill(t.fxProgram, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zero.data(), zero.size() * sizeof(float), err)) return false;
+    const VkDescriptorBufferInfo info{t.fxProgram.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = t.lightSet; write.dstBinding = 9; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &info;
+    vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
+    return true;
+}
+
 VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
     displayReferred = false;
     if (t.fx && (t.fx->w != t.w || t.fx->h != t.h)) FxDestroy(t);
@@ -1988,15 +2528,7 @@ VkImageView FxRun(Target& t, const PostEffects& p, bool& displayReferred) {
         n.evaluator.reset(new fx::Evaluator(n));
     }
     FxState& s = *t.fx;
-    if (!t.fxProgram.mapped) {
-        std::vector<float> zero(4 * FxState::kProgramVec4, 0.0f);
-        std::string e;
-        if (!Fill(t.fxProgram, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, zero.data(), zero.size() * sizeof(float), e)) return t.hdr.view;
-        const VkDescriptorBufferInfo info{t.fxProgram.buffer, 0, VK_WHOLE_SIZE};
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = t.lightSet; write.dstBinding = 9; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = &info;
-        vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
-    }
+    if (!t.fxProgram.mapped) return t.hdr.view;   // EnsureFxProgram failed before the frame began
     s.runCursor = 0; s.programAt = 0;
     if (p.fxGraph) {       // the caller's graph (the FX Tree): compiled again when its version moves
         if (s.fromGraph != p.fxGraph || s.version != p.fxVersion) {
@@ -2126,7 +2658,7 @@ bool PackVolumeGrids(std::string& err) {
 // Writes this frame's volumes for the view and points the descriptors at them.
 bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
     if (!S.volumeData.buffer && !PackVolumeGrids(err)) return false;
-    const size_t count = (std::min)(S.volumes.size(), kMaxVolumes);
+    const size_t count = f.debugView ? 0 : (std::min)(S.volumes.size(), kMaxVolumes);   // a debug view shows the surfaces alone
     std::vector<float> header((1 + kMaxVolumes * kVolumeVec4) * 4, 0.0f);
     header[0] = float(count);
     header[1] = float(S.volumeSteps);
@@ -2164,8 +2696,40 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
     return true;
 }
 
+// ---- GPU timing (XsiVkStats): a timestamp after each pass of a frame, read once the frame's fence has passed ----
+constexpr uint32_t kTimestamps = 32;
+
+bool MakeQueries(Target& t) {
+    VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = kTimestamps;
+    return vkCreateQueryPool(S.device, &qi, nullptr, &t.queries) == VK_SUCCESS;
+}
+
+// The target's fence has passed: the timestamps of its last frame are there to be added up.
+void CollectTimes(Target& t) {
+    if (t.stamped.empty() || !t.queries) return;
+    const uint32_t n = uint32_t(t.stamped.size()) + 1;
+    uint64_t ticks[kTimestamps] = {};
+    if (S.timing && vkGetQueryPoolResults(S.device, t.queries, 0, n, sizeof ticks, ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const uint64_t mask = S.timestampBits >= 64 ? ~0ull : (1ull << S.timestampBits) - 1;
+        const double ms = double(S.timestampPeriod) * 1e-6;
+        for (uint32_t i = 1; i < n; ++i) {
+            State::PassTime& pass = S.passTimes[t.stamped[i - 1]];
+            if (!pass.frames) pass.order = int(i);
+            pass.ms += double((ticks[i] - ticks[i - 1]) & mask) * ms;
+            ++pass.frames;
+        }
+        S.timedTotal += double((ticks[n - 1] - ticks[0]) & mask) * ms;
+        ++S.timedFrames;
+    }
+    t.stamped.clear();
+}
+
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
+    S.recording = false;
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
+    CollectTimes(t);
+    FreeRetired(false);   // (before the reset: this target's fence still says its last frame is over)
     VKCHECK(vkResetFences(S.device, 1, &t.fence));
     // a still view takes a new sample each frame: its rays turn, and the picture moves by a part of a pixel
     ViewFrame f = asked;
@@ -2238,12 +2802,19 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const bool post = PostOn(f.post) || refining || motion;   // the average is made of the linear picture
     lights.shadowing[3] = post ? 1.0f : 0.0f;
     // see-through surfaces leave the opaque passes (and cast no shadow); they are drawn after them
-    std::vector<DrawItem> opaque, clear_;
-    std::vector<uint32_t> opaqueNumber, clearNumber;
+    // (`opaque` casts the shadows, so it holds every opaque item; the camera's passes draw those of `seen` and `seenClear`, the items
+    // that may be in view: frustum culling. Ray tracing keeps every item, as reflections and bounce light see what the view does not.)
+    std::vector<const DrawItem*> opaque, clear_, seen, seenClear;
+    std::vector<uint32_t> seenNumber, seenClearNumber;
+    float viewProjection[16];
+    Multiply(f.projection, f.view, viewProjection);
     for (size_t i = 0; i < items.size(); ++i) {
-        const bool through = Blends(items[i]) || (f.refraction && Transmits(items[i]));
-        (through ? clear_ : opaque).push_back(items[i]);
-        (through ? clearNumber : opaqueNumber).push_back(uint32_t(i));
+        const bool through = !f.debugView && (Blends(items[i]) || (f.refraction && Transmits(items[i])));   // (a debug view draws every surface as opaque)
+        (through ? clear_ : opaque).push_back(&items[i]);
+        if (!MayShow(viewProjection, items[i])) { ++S.viewCulled; continue; }
+        ++S.viewDraws;
+        (through ? seenClear : seen).push_back(&items[i]);
+        (through ? seenClearNumber : seenNumber).push_back(uint32_t(i));
     }
     const bool glass = !clear_.empty(), bent = glass && S.rays && f.refractionRays > 0;
     lights.trace2[1] = glass ? 1.0f : 0.0f; lights.trace2[2] = bent ? 1.0f : 0.0f; lights.trace2[3] = float((std::min)((std::max)(f.refractionRays, 0), 16));
@@ -2288,6 +2859,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     SetGlassInputs(t, scatters ? t.scatteredSet : t.postSet, glass);
     if (post) {
         if (!EnsurePost(t, err)) return false;
+        if ((f.post.fxTest || f.post.fxGraph) && !EnsureFxProgram(t, err)) return false;
         if (motion && !EnsureMotion(t, err)) return false;
         SetInput(t.compositeSet, 2, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         if (glass) SetInput(t.compositeSet, 3, S.pointSampler, t.glassDepth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
@@ -2302,6 +2874,21 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));
+    const std::vector<VkImage> cleared = ClearNewImages(t.cmd);
+    const uint64_t uploads = RecordUploads(t.cmd);   // mesh geometry on its way into the card's own memory, before any pass reads it
+    S.recording = true;   // images made from here on (the FX tree's, a still view's average) are written by this frame before they are read
+    // GPU timing: a timestamp at the start and one after each pass below (each says what ended there)
+    const bool timed = S.timing && S.timestampBits > 0 && (t.queries || MakeQueries(t));
+    t.stamped.clear();
+    if (timed) {
+        vkCmdResetQueryPool(t.cmd, t.queries, 0, kTimestamps);
+        vkCmdWriteTimestamp(t.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, t.queries, 0);
+    }
+    auto stamp = [&](const char* pass) {
+        if (!timed || t.stamped.size() + 1 >= kTimestamps) return;
+        t.stamped.push_back(pass);
+        vkCmdWriteTimestamp(t.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, t.queries, uint32_t(t.stamped.size()));
+    };
     const uint32_t w = uint32_t(t.w), h = uint32_t(t.h);
     VkClearValue far_{};
     far_.depthStencil.depth = 1.0f;
@@ -2318,53 +2905,76 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             mapped->skyInfo[2] = 0.0f;
             for (int i = 0; i < 9; ++i) for (int k = 0; k < 3; ++k) mapped->harmonics[i][k] = S.harmonics[i * 3 + k];
         }
+        stamp("ray tracing structures");
     }
+    // shadow maps: a layer is drawn only when its light or a caster in it changed since it was last drawn (by any view); the keys of the
+    // layers drawn here are known once this frame is submitted, until then they hold nothing known
+    uint64_t drawnKeys[kShadowLayers] = {};
+    int drawnLayers = 0;
+    // (each layer draws only the casters inside its light's frustum, and its key is made of those alone: an object that moves
+    // outside a light's frustum leaves that light's maps as they are)
+    std::vector<uint64_t> casterKeys, layerKeys;
+    std::vector<const DrawItem*> inLight;
+    if (plan.layers) { casterKeys.reserve(opaque.size()); for (const DrawItem* d : opaque) casterKeys.push_back(CasterKey(*d)); }
     for (int i = 0; i < plan.layers; ++i) {
+        inLight.clear(); layerKeys.clear();
+        for (size_t k = 0; k < opaque.size(); ++k) {
+            if (!casterKeys[k] || !MayShow(plan.world[i], *opaque[k])) continue;
+            inLight.push_back(opaque[k]);
+            layerKeys.push_back(casterKeys[k]);
+        }
+        const uint64_t key = ShadowKey(plan.world[i], layerKeys);
+        if (key == S.shadowKey[i]) { ++S.shadowLayersKept; continue; }
+        S.shadowKey[i] = 0;
+        drawnKeys[i] = key;
+        ++drawnLayers;
+        S.shadowDraws += inLight.size();
+        S.shadowCulled += opaque.size() - inLight.size();
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowPipeline);
-        DrawDepth(t.cmd, opaque, plan.world[i]);
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
-        DrawDepth(t.cmd, opaque, plan.world[i], true);
+        DrawDepth(t.cmd, inLight, plan.world[i]);
+        if (AnyMasked(inLight)) {
+            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
+            DrawDepth(t.cmd, inLight, plan.world[i], true);
+        }
         vkCmdEndRenderPass(t.cmd);
     }
-    float viewProjection[16];
-    Multiply(f.projection, f.view, viewProjection);
-    auto prepass = [&](VkFramebuffer framebuffer, const std::vector<DrawItem>& list, bool farthest = false) {
+    S.shadowLayersDrawn += uint64_t(drawnLayers);
+    if (drawnLayers) stamp("shadow maps");
+    // depth only, with the same matrices as the shading pass (projection * (view * model)), so that the depths agree exactly; each
+    // item's matrix is made once, for both its draws (a masked one is drawn in the second, by the masked pipeline). `farthest`: the
+    // far side (the subsurface pass's back faces), which leaves masked surfaces out.
+    std::vector<float> placedMvp;
+    auto prepass = [&](VkFramebuffer framebuffer, const std::vector<const DrawItem*>& list, bool farthest = false) {
         VkClearValue start = far_;
         if (farthest) start.depthStencil.depth = 0.0f;
         BeginPass(t.cmd, S.depthPass, framebuffer, w, h, &start, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, farthest ? S.backPipeline : S.depthPipeline);
-        for (const DrawItem& d : list) {   // the same matrices as the shading pass, so that the depths agree exactly
-            float modelView[16], whole[16];
+        placedMvp.resize(list.size() * 16);
+        bool masked = false;
+        for (size_t k = 0; k < list.size(); ++k) {
+            const DrawItem& d = *list[k];
+            float modelView[16];
             Multiply(f.view, d.model, modelView);
-            Multiply(f.projection, modelView, whole);
-            DrawItem placed = d;
-            const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            std::memcpy(placed.model, identity, sizeof identity);
-            DrawDepth(t.cmd, {placed}, whole);
+            Multiply(f.projection, modelView, &placedMvp[k * 16]);
+            if (Masks(d)) masked = true;
+            else DepthItem(t.cmd, d, &placedMvp[k * 16], false);
         }
-        if (!farthest) {   // alpha masked surfaces cut out by their picture's alpha
+        if (!farthest && masked) {   // alpha masked surfaces cut out by their picture's alpha
             vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.depthMaskPipeline);
-            for (const DrawItem& d : list) {
-                if (!Masks(d)) continue;
-                float modelView[16], whole[16];
-                Multiply(f.view, d.model, modelView);
-                Multiply(f.projection, modelView, whole);
-                DrawItem placed = d;
-                const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-                std::memcpy(placed.model, identity, sizeof identity);
-                DrawDepth(t.cmd, {placed}, whole, true);
-            }
+            for (size_t k = 0; k < list.size(); ++k) if (Masks(*list[k])) DepthItem(t.cmd, *list[k], &placedMvp[k * 16], true);
         }
         vkCmdEndRenderPass(t.cmd);
     };
-    prepass(t.fbDepth, opaque);
+    prepass(t.fbDepth, seen);
+    stamp("depth");
     if (motion) {   // how far each pixel moves between now and a little later; the picture is blurred along it in RecordPost
         VkClearValue starts[2] = {};
         starts[1].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.velocityPass, t.fbVelocity, w, h, starts, 2);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.velocityPipeline);
-        for (const DrawItem& d : opaque) {
+        for (const DrawItem* item : seen) {
+            const DrawItem& d = *item;
             const auto found = S.meshes.find(d.mesh);
             if (found == S.meshes.end() || !found->second.indexCount) continue;
             const Mesh& m = found->second;
@@ -2383,31 +2993,35 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             vkCmdDrawIndexed(t.cmd, count, 1, d.firstIndex, 0, 0);
         }
         vkCmdEndRenderPass(t.cmd);
+        stamp("motion vectors");
     }
     if (scatters) {   // the far side of the scattering surfaces
-        std::vector<DrawItem> skins;
-        for (const DrawItem& d : opaque) if (d.pbr && d.subsurface > 0.0f) skins.push_back(d);
+        std::vector<const DrawItem*> skins;
+        for (const DrawItem* d : seen) if (d->pbr && d->subsurface > 0.0f) skins.push_back(d);
         prepass(t.fbBack, skins, true);
+        stamp("subsurface: far side depth");
     }
     if (screen) {
         FullScreen(t.cmd, t, S.occlusionPass, t.fbOcclusion, S.occlusionPipeline);
         FullScreen(t.cmd, t, S.occlusionPass, t.fbBlur, S.blurPipeline);
+        stamp("ambient occlusion, contact shadows");
     }
     if (rays && around) {
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.bouncePipeline, VK_NULL_HANDLE, true);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounceTemp, S.blurPipeline1, t.blurSet[0]);
         FullScreen(t.cmd, t, S.bouncePass, t.fbBounce, S.blurPipeline2, t.blurSet[1]);
+        stamp("bounce light, sky shadows (rays)");
     }
     VkClearValue clear[8] = {};
     clear[3].color.float32[0] = 1.0f;   // far depth for the host
     clear[7].depthStencil.depth = 1.0f;
     // the meshes of a list, with their materials; `numbers` are their places among all items (for the extra values)
-    auto shade = [&](const std::vector<DrawItem>& list, const std::vector<uint32_t>& numbers, VkPipeline pipeline) {
+    auto shade = [&](const std::vector<const DrawItem*>& list, const std::vector<uint32_t>& numbers, VkPipeline pipeline) {
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 1, 1, &t.lightSet, 0, nullptr);
         for (size_t k_ = 0; k_ < list.size(); ++k_) {
             const size_t k = k_;
-            const DrawItem& d = list[k];
+            const DrawItem& d = *list[k];
             const auto found = S.meshes.find(d.mesh);
             if (found == S.meshes.end() || !found->second.indexCount) continue;
             const Mesh& m = found->second;
@@ -2449,25 +3063,29 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         clear[4].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.meshPass, t.fbMesh, w, h, clear, 5);
     }
-    shade(opaque, opaqueNumber, scatters ? S.meshScatterPipeline : S.pipeline);
+    shade(seen, seenNumber, scatters ? S.meshScatterPipeline : S.pipeline);
     vkCmdEndRenderPass(t.cmd);
-    if (scatters) FullScreen(t.cmd, t, S.scatterPass, t.fbScatter, S.scatterPipeline, t.scatterSet);
+    stamp("shading");
+    if (scatters) { FullScreen(t.cmd, t, S.scatterPass, t.fbScatter, S.scatterPipeline, t.scatterSet); stamp("subsurface scattering"); }
     if (glass) {
-        prepass(t.fbGlassDepth, clear_);
+        prepass(t.fbGlassDepth, seenClear);
         VkClearValue empty[8] = {};
         empty[3].color.float32[0] = 1.0f;
         empty[7].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.meshScatterPass, t.fbGlass, w, h, empty, 8);
-        shade(clear_, clearNumber, S.meshScatterPipeline);
+        shade(seenClear, seenClearNumber, S.meshScatterPipeline);
         vkCmdEndRenderPass(t.cmd);
+        stamp("see-through surfaces");
     }
     const VkDescriptorSet finished = scatters ? t.scatteredSet : VK_NULL_HANDLE;
     const bool traced = rays && (mirrors || bent);
     if (rays && smoothed) {   // traced into an image, then filtered: 0 -> 1 -> 0 -> 1
         FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[0], S.reflectPipeline, finished, true);
         for (int i = 0; i < 3; ++i) FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[(i + 1) & 1], S.smoothPipeline[i], t.mirroredSet[i & 1]);
+        stamp("traced reflections, smoothing");
     }
     FullScreen(t.cmd, t, post ? S.hdrPass : S.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : S.tracedFinalPipeline) : (post ? S.finalHdrPipeline : S.finalPipeline), finished, traced);
+    stamp(traced ? "last pass: traced reflections, refraction, background, volumes" : "last pass: reflections, background, volumes");
     if (refining) {
         if (!EnsureHistory(t, *history, err)) return false;
         const VkClearValue empty[2] = {};
@@ -2493,10 +3111,11 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         history->current = next;
         history->count = sample + 1;
         history->signature = signature;
+        stamp("refinement (average of still frames)");
     }
     S.refined = refining ? history->count : 0;
     S.wantsMore = refining && history->count < asked.refineSamples;
-    if (post) RecordPost(t, f, glass);
+    if (post) { RecordPost(t, f, glass); stamp("post effects, motion blur, FX graph"); }
     if (UseHostCopy()) {   // the two shared images leave Vulkan through host buffers
         for (int i = 0; i < 2; ++i) {
             VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -2509,7 +3128,13 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {uint32_t(t.w), uint32_t(t.h), 1};
             vkCmdCopyImageToBuffer(t.cmd, t.img[i].image, VK_IMAGE_LAYOUT_GENERAL, t.readback[t.writeSet][i].buffer, 1, &region);
         }
+        // the copies are made visible to the host before the fence: the processor (or OpenGL, through pinned memory) reads them next
+        VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
+        stamp("copy for the host (AMD)");
     }
+    S.recording = false;
     VKCHECK(vkEndCommandBuffer(t.cmd));
     // OpenGL reads both shared images (colour and depth) until it signals; the depth is written by an early pass (fragment tests), well before
     // colour output, so a wait at colour output alone let Vulkan start overwriting the depth while OpenGL still sampled the last frame's.
@@ -2519,8 +3144,12 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     if (semaphores && t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
     si.commandBufferCount = 1; si.pCommandBuffers = &t.cmd; si.signalSemaphoreCount = semaphores ? 1 : 0; si.pSignalSemaphores = &t.vkDone;
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
+    t.lastSubmit = ++S.submits;
     t.glSignalled = false;
     S.inFlight = true;
+    for (int i = 0; i < kShadowLayers; ++i) if (drawnKeys[i]) S.shadowKey[i] = drawnKeys[i];   // (frames after this one, of any view, read them)
+    LetUploadsGo(uploads);
+    for (VkImage image : cleared) Written(image);   // (a frame given up before its submit leaves them to the next one)
     return true;
 }
 
@@ -2534,6 +3163,7 @@ bool SkipVulkan(Target& t, std::string& err) {
     if (t.glSignalled) { si.waitSemaphoreCount = 1; si.pWaitSemaphores = &t.glDone; si.pWaitDstStageMask = &stage; }
     si.signalSemaphoreCount = 1; si.pSignalSemaphores = &t.vkDone;
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, t.fence));
+    t.lastSubmit = ++S.submits;
     t.glSignalled = false;
     S.inFlight = true;
     return true;
@@ -2544,18 +3174,18 @@ bool SkipVulkan(Target& t, std::string& err) {
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err) {
     ++S.content;
     if (!InitVulkan(err)) return false;
-    Idle();
+    // (no Idle: frames still running read the old buffers, which Refill retires; the new contents go into other ones)
     if (indices) for (uint32_t i = 0; i < indexCount; ++i) if (indices[i] >= vertexCount) { err = "a triangle index is out of range"; return false; }
     Mesh& m = S.meshes[id];
     if (!vertexCount) { m.indexCount = 0; return true; }
     if (!indices && vertexCount != m.vertexCount) { err = "the vertex count changed without new triangles"; return false; }
     for (int k = 0; k < 3; ++k) m.low[k] = m.high[k] = vertices[k];
     for (uint32_t i = 1; i < vertexCount; ++i) for (int k = 0; k < 3; ++k) { m.low[k] = (std::min)(m.low[k], vertices[i * 8 + k]); m.high[k] = (std::max)(m.high[k], vertices[i * 8 + k]); }
-    if (!Fill(m.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, VkDeviceSize(vertexCount) * 8 * sizeof(float), err) || !EnsureWhite(vertexCount, err)) { m.indexCount = 0; return false; }
+    if (!Refill(m.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, VkDeviceSize(vertexCount) * 8 * sizeof(float), err) || !EnsureWhite(vertexCount, err)) { m.indexCount = 0; return false; }
     m.vertexCount = vertexCount;
     m.version = ++S.meshVersion;
     if (indices) {
-        if (indexCount && !Fill(m.indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices, VkDeviceSize(indexCount) * sizeof(uint32_t), err)) { m.indexCount = 0; return false; }
+        if (indexCount && !Refill(m.indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices, VkDeviceSize(indexCount) * sizeof(uint32_t), err)) { m.indexCount = 0; return false; }
         m.indexCount = indexCount;
     }
     return true;
@@ -2597,8 +3227,7 @@ bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCoun
     if (!rgba || !vertexCount) { if (!m.coloured) return true; ++S.content; m.coloured = false; return true; }
     if (!InitVulkan(err)) return false;
     ++S.content;
-    Idle();
-    if (!Fill(m.colours, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, rgba, VkDeviceSize(vertexCount) * 4, err)) { m.coloured = false; return false; }
+    if (!Refill(m.colours, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, rgba, VkDeviceSize(vertexCount) * 4, err)) { m.coloured = false; return false; }
     m.colourCount = vertexCount; m.coloured = true;
     return true;
 }
@@ -2639,13 +3268,13 @@ void InteropSetVolumes(const std::vector<VolumeItem>& volumes) {
 void InteropRemoveMesh(uint32_t id) {
     const auto found = S.meshes.find(id);
     if (found == S.meshes.end()) return;
-    Idle();
-    DestroyBuffer(found->second.vertices);
-    DestroyBuffer(found->second.indices);
-    DestroyBuffer(found->second.colours);
+    // (no Idle: what frames still running may read is retired, and freed when they are over)
+    RetireBuffer(found->second.vertices);
+    RetireBuffer(found->second.indices);
+    RetireBuffer(found->second.colours);
     for (auto it = S.parts.begin(); it != S.parts.end();) {
         if (std::get<0>(it->first) != id) { ++it; continue; }
-        DestroyStructure(it->second);
+        RetireStructure(it->second);
         it = S.parts.erase(it);
     }
     S.meshes.erase(found);
@@ -2659,7 +3288,11 @@ int InteropSkippedFrames() { return g_skipped; }
 
 void InteropClearMeshes() {
     while (!S.meshes.empty()) InteropRemoveMesh(S.meshes.begin()->first);
-    if (S.device) FreeGpuWork();
+    if (S.device) {
+        FreeGpuWork();
+        Idle();        // a new scene: one wait, then what the old one left is freed rather than kept for reuse
+        FreeSpare();
+    }
 }
 
 bool InteropSetTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err) {
@@ -2674,6 +3307,7 @@ void InteropClearTextures() {
     Idle();
     ForgetMaterials();
     ++S.content;
+    ++S.textureVersion;
     for (auto it = S.textures.begin(); it != S.textures.end();) {
         if (!it->first) { ++it; continue; }   // the white pixel stays
         DestroyTexture(it->second);
@@ -2717,10 +3351,33 @@ bool InteropSetColourTable(const float* rgb, int size, std::string& err) {
     return true;
 }
 
-bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::string& err) {
+namespace {
+// A debug view shows what the surfaces are made of: whatever only lights them, or changes the finished picture, is left out.
+ViewFrame ForDebugView(const ViewFrame& f) {
+    ViewFrame d = f;
+    if (d.debugView <= 0 || d.debugView >= kDebugViews) { d.debugView = 0; return d; }
+    d.post = PostEffects{};   // no tone mapping, glow, depth of field, colour correction or FX graph: the values as they are
+    d.refineSamples = 0;
+    d.motionBlur = 0.0f;
+    d.shadowLights = 0;
+    d.contactShadows = 0;
+    d.groundShadow = 0;
+    d.reflections = 0;
+    d.bounceRays = d.reflectionRays = d.skyShadows = d.refractionRays = 0;
+    d.smoothReflections = 0;
+    d.refraction = 0;
+    d.showBackground = 0;
+    return d;
+}
+
+}  // namespace
+
+bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, std::string& err) {
+    const ViewFrame f = ForDebugView(given);
     if (f.width < 1 || f.height < 1) return true;
     if (!InitVulkan(err)) return false;
     GlStateGuard guard;
+    ReleaseGlLeftovers();   // what targets of this context left behind while another context was current
     glActiveTexture(GL_TEXTURE0);
     const GLuint prog = CompositeProgram(err);
     if (!prog) return false;
@@ -2740,7 +3397,11 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
         if (hostCopy) {
             t->lastWritten = t->writeSet;
             if (t->pinned && t->pinFence[t->writeSet]) {   // OpenGL must be done reading this set (the picture before the last one) before Vulkan writes it again
-                glClientWaitSync(t->pinFence[t->writeSet], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                const GLenum waited = glClientWaitSync(t->pinFence[t->writeSet], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                if (waited != GL_ALREADY_SIGNALED && waited != GL_CONDITION_SATISFIED) {   // timed out or failed: OpenGL may still be reading
+                    Trace(std::string("pinned memory: OpenGL's fence ") + (waited == GL_TIMEOUT_EXPIRED ? "timed out" : "failed") + ", finishing OpenGL before Vulkan writes the set");
+                    glFinish();
+                }
                 glDeleteSync(t->pinFence[t->writeSet]);
                 t->pinFence[t->writeSet] = nullptr;
             }
@@ -2812,9 +3473,78 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     return true;
 }
 
+void InteropLowerForMotion(ViewFrame& f, int percent, bool noRays) {
+    percent = (std::min)((std::max)(percent, 25), 100);
+    f.width = (std::max)(1, (f.width * percent + 50) / 100);
+    f.height = (std::max)(1, (f.height * percent + 50) / 100);
+    if (!noRays) return;
+    f.bounceRays = f.reflectionRays = f.refractionRays = f.skyShadows = 0;
+    f.smoothReflections = 0;
+    f.refineSamples = 0;
+}
+
+void InteropSetGpuTiming(bool on) {
+    S.timing = on;
+    S.passTimes.clear();
+    S.timedFrames = 0;
+    S.timedTotal = 0.0;
+    S.shadowLayersDrawn = S.shadowLayersKept = 0;
+    S.viewDraws = S.viewCulled = S.shadowDraws = S.shadowCulled = 0;
+    S.stagedBytes = 0;
+    for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
+}
+
+bool InteropGpuTiming() { return S.timing; }
+
+std::string InteropGpuTimes() {
+    std::ostringstream o;
+    if (!S.device) return "GPU time per pass: the renderer has not started\n";
+    if (!S.timestampBits) return "GPU time per pass: this GPU's queue has no timestamps\n";
+    if (!S.timedFrames) return "GPU time per pass: no frame was rendered (unchanged frames are not rendered)\n";
+    char line[200];
+    snprintf(line, sizeof line, "GPU time per pass, average ms over %d rendered frames (all passes: %.2f ms):\n", S.timedFrames, S.timedTotal / S.timedFrames);
+    o << line;
+    std::vector<std::pair<std::string, State::PassTime>> passes(S.passTimes.begin(), S.passTimes.end());
+    std::stable_sort(passes.begin(), passes.end(), [](const auto& a, const auto& b) { return a.second.order < b.second.order; });
+    for (const auto& p : passes) {
+        // averaged over the frames that had the pass; a pass in only some frames says in how many
+        snprintf(line, sizeof line, "  %8.3f  %s", p.second.ms / p.second.frames, p.first.c_str());
+        o << line;
+        if (p.second.frames != S.timedFrames) o << "  (" << p.second.frames << " of the frames)";
+        o << "\n";
+    }
+    if (S.shadowLayersDrawn + S.shadowLayersKept) {
+        snprintf(line, sizeof line, "shadow map layers: %llu drawn, %llu kept from an earlier frame (nothing in them had changed)\n",
+                 (unsigned long long)S.shadowLayersDrawn, (unsigned long long)S.shadowLayersKept);
+        o << line;
+    }
+    if (S.viewDraws + S.viewCulled) {
+        snprintf(line, sizeof line, "frustum culling: %llu items drawn in the views, %llu left out as outside them\n",
+                 (unsigned long long)S.viewDraws, (unsigned long long)S.viewCulled);
+        o << line;
+    }
+    if (S.shadowDraws + S.shadowCulled) {
+        snprintf(line, sizeof line, "frustum culling: %llu items drawn in shadow map layers, %llu left out as outside the light's frustum\n",
+                 (unsigned long long)S.shadowDraws, (unsigned long long)S.shadowCulled);
+        o << line;
+    }
+    const double mb = 1.0 / (1024.0 * 1024.0);
+    snprintf(line, sizeof line, "mesh buffers now: %.1f MB in video memory written directly, %.1f MB in video memory through staging (%.1f MB copied in these frames), %.1f MB in system memory\n",
+             double(S.geometryBytes[0]) * mb, double(S.geometryBytes[1]) * mb, double(S.stagedBytes) * mb, double(S.geometryBytes[2]) * mb);
+    o << line;
+    return o.str();
+}
+
 std::string InteropDeviceName() { return S.deviceName; }
 void InteropSetTrace(void (*trace)(const std::string&)) { g_trace = trace; }
 std::string InteropPinnedNote() { return g_pinnedNote; }
+void InteropRequestValidation() { g_validation.asked = true; }
+std::string InteropValidationNote() { return g_validation.note; }
+int InteropValidationCount(std::vector<std::string>* first) {
+    std::lock_guard<std::mutex> hold(g_validation.lock);
+    if (first) *first = g_validation.first;
+    return g_validation.count;
+}
 std::string InteropSyncMode() { UseGlSemaphores(); return g_semaphoreWhy; }
 bool InteropHasRayTracing() { return S.rays; }
 
@@ -2825,9 +3555,13 @@ void InteropShutdown() {
         vkDeviceWaitIdle(S.device);
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
-        InteropClearMeshes();
+        ReleaseGlLeftovers();
+        InteropClearMeshes();   // (frees what was retired, and the spare buffers)
         DestroyBuffer(S.white);
         DestroyBuffer(S.volumeData);
+        for (State::Upload& u : S.uploads) DestroyBuffer(u.staging);   // (none should be left: every mesh buffer is gone)
+        S.uploads.clear();
+        FreeSpare();
         DestroyGpuSplit();
         ForgetMaterials();
         for (auto& t : S.textures) DestroyTexture(t.second);
@@ -2871,6 +3605,8 @@ void InteropShutdown() {
         vkDestroyDevice(S.device, nullptr);
     }
     for (auto& p : S.programs) if (wglGetCurrentContext() == p.first) glDeleteProgram(p.second);
+    if (S.instance && g_validation.messenger && g_validation.destroy) g_validation.destroy(S.instance, g_validation.messenger, nullptr);
+    g_validation.messenger = VK_NULL_HANDLE;
     if (S.instance) vkDestroyInstance(S.instance, nullptr);
     if (S.loader) FreeLibrary(S.loader);
     S = State{};

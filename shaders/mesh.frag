@@ -261,7 +261,41 @@ vec2 parallax(vec3 n, vec3 t, vec3 b, vec3 v, float depth, vec2 dx, vec2 dy) {
     return uv - stride * clamp(over / (over - under - 1e-6), 0.0, 1.0);
 }
 
+// A debug view (scene.debug.x, interop.h: DebugView) shows what the surface is made of, as a finished colour: 1 the albedo
+// (vertex colours and layers included), 2 the normal in world space (with normal maps), 3 roughness, 4 ambient occlusion
+// (the material's map times the screen's), 5 a checker on the UVs, 6 texel density: texels of the albedo picture across one
+// pixel, green one, blue fewer (the picture is stretched), red more (finer than the screen can show). `span` is how the
+// picture's UVs change across one pixel. False: no debug view, shade as usual.
+bool debugView(vec3 albedo, vec3 n, float roughness, float ao, vec2 span[2]) {
+    const int view = int(scene.debug.x + 0.5);
+    if (view == 0) return false;
+    vec3 c = vec3(0.5);
+    if (view == 1) c = clamp(albedo, 0.0, 1.0);
+    else if (view == 2) c = toWorld(n) * 0.5 + 0.5;
+    else if (view == 3) c = vec3(roughness);
+    else if (view == 4) c = vec3(clamp(ao, 0.0, 1.0));
+    else if (view == 5) {
+        const vec2 inside = fract(vUV), cell = floor(vUV * 8.0);
+        c = vec3(mod(cell.x + cell.y, 2.0) > 0.5 ? 0.85 : 0.3) * vec3(0.55 + 0.45 * inside.x, 0.55 + 0.45 * inside.y, 0.55);   // redder along u, greener along v
+        const vec2 edge = fwidth(vUV) * 1.5;   // the edges of each 0..1 square
+        if (inside.x < edge.x || inside.y < edge.y || inside.x > 1.0 - edge.x || inside.y > 1.0 - edge.y) c = vec3(0.05);
+    } else if (view == 6) {
+        const vec2 size = vec2(textureSize(baseMap, 0));
+        if (size.x > 1.0 || size.y > 1.0) {   // (a white pixel stands in for a missing picture: grey)
+            const vec2 x = span[0] * size, y = span[1] * size;
+            const float across = sqrt(max(dot(x, x), dot(y, y)));   // as the mip level is chosen
+            const float s = clamp(log2(max(across, 1e-6)) * 0.5, -1.0, 1.0);   // -1: a quarter texel per pixel, 1: four texels
+            c = s < 0.0 ? mix(vec3(0.1, 0.8, 0.2), vec3(0.1, 0.3, 1.0), -s) : mix(vec3(0.1, 0.8, 0.2), vec3(1.0, 0.15, 0.1), s);
+        }
+    }
+    oColor = vec4(c, 1.0);
+    oReflect = vec4(0.0);
+    oNormal = vec4(n, 0.0);
+    return true;
+}
+
 void main() {
+    const vec2 uvSpan[2] = vec2[2](dFdx(vUV), dFdy(vUV));   // (taken here, where every pixel of the triangle runs)
     const float len = length(vNormal);
     vec3 n = len > 1e-12 ? vNormal / len : vec3(0.0, 0.0, 1.0);
     // pushed back a little (more on steep surfaces) so the host's wireframe lying on the surface stays on top
@@ -277,6 +311,10 @@ void main() {
     const vec3 specular = vec3(pc.n0.w, pc.n1.w, pc.n2.w);
     if (!physical && mode <= 0.5) {   // constant materials
         oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb, 1.0);
+        if (scene.debug.x > 0.5) {
+            const float screenAo = scene.effects.x > 0.5 ? texture(occlusionMap, gl_FragCoord.xy / scene.info.xy).r : 1.0;
+            debugView(oColor.rgb, n, 1.0, screenAo, uvSpan);
+        }
         return;
     }
     const vec3 p = viewPosition();
@@ -325,6 +363,8 @@ void main() {
         const float roughness = clamp(pc.n0.w * ((packedBits & 2) != 0 ? rough.g : rough.r), 0.045, 1.0);
         const float metallic = clamp(pc.n1.w * ((packedBits & 4) != 0 ? metal.b : metal.r), 0.0, 1.0);
         const float ao = mix(1.0, textureGrad(aoMap, uvA, dxA, dyA).r, extra.maps.x);
+        const vec2 pictureSpan[2] = vec2[2](uvSpan[0] * extra.tile.xy, uvSpan[1] * extra.tile.xy);
+        if (debugView(toScreen(albedo), n, roughness, ao * occlusion, pictureSpan)) return;
         const vec3 f0 = mix(0.04 * max(1.0 + extra.radius.w, 0.0) * max(1.0 - extra.shade.rgb, 0.0), albedo, metallic);
         gCoat = extra.coat.x; gCoatRough = extra.coat.y; gCoatTint = extra.coatTint.rgb;
         { const float c = (max(extra.coat.z, 1.0) - 1.0) / (max(extra.coat.z, 1.0) + 1.0); gCoatF0 = c * c; }
@@ -364,6 +404,8 @@ void main() {
     }
     if (mode > 1.5) n = tilt(n, t, b, texture(normalMap, vUV).xyz * 2.0 - 1.0, mode > 2.5);
     oNormal = vec4(n, 0.0);
+    // (a Phong exponent as a roughness: the usual match of Blinn-Phong to GGX)
+    if (debugView(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb, n, sqrt(2.0 / (exponent + 2.0)), occlusion, uvSpan)) return;
     vec3 light, shine = vec3(0.0);
     // the environment, when there is one, replaces the fixed ambient level
     const vec3 ambient = scene.environment.x > 0.5 ? toScreen(clamp(irradiance(n), 0.0, 1.0)) : vec3(kAmbient);
