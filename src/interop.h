@@ -87,7 +87,12 @@ struct ViewFrame {
     int motionSamples = 16;
     float motionPosition = 1.0f;   // where the shutter lies about the frame: 0 it opens there (blurs ahead), 1 centred, 2 it closes there (a trail behind)
     float viewLater[16];
+    // a debug view instead of the lit picture (DebugView below); lighting, shadows, rays, volumes and post effects are left out
+    int debugView = 0;
 };
+
+// What a debug view shows (ViewFrame::debugView).
+enum DebugView { kDebugOff = 0, kDebugAlbedo, kDebugNormals, kDebugRoughness, kDebugOcclusion, kDebugUvChecker, kDebugTexelDensity, kDebugViews };
 
 struct DrawItem {
     uint32_t mesh;      // id given to InteropSetMesh

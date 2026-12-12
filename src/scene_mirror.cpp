@@ -3248,6 +3248,7 @@ void MirrorEffects(ViewFrame& frame) {
     frame.skyShadows = on(L"SkyShadows", true) ? int(number(L"SkyShadowLights", 32)) : 0;
     frame.refraction = on(L"Refraction", true) ? 1 : 0;
     frame.refractionRays = on(L"RayRefraction", true) ? int(number(L"RefractionRays", 4)) : 0;
+    frame.debugView = int(number(L"DebugView", 0.0));
     MirrorPostEffects(frame.post);
     // motion blur: the view a little later is the scene camera's own, when this view looks through one
     frame.motionBlur = 0.0f;

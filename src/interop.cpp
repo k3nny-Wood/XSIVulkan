@@ -98,6 +98,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float view[16], trace[4], trace2[4];
     float skyInfo[4], skyLamps[128][4];
     float contact[4], sun[4];
+    float debug[4];   // x: the debug view (ViewFrame::debugView), 0 none
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
@@ -1859,6 +1860,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     const int count = f.lightCount < 0 ? 0 : f.lightCount > kMaxLights ? kMaxLights : f.lightCount;
     block.info[0] = float(f.width); block.info[1] = float(f.height); block.info[2] = float(count);
     block.info[3] = f.projection[15] > 0.5f ? 1.0f : 0.0f;
+    block.debug[0] = float(f.debugView > 0 && f.debugView < kDebugViews ? f.debugView : 0);
     const float* v = f.view;
     Inverse(f.view, block.inverseView);
     const bool lit = S.environmentLevels > 0;
@@ -2423,7 +2425,7 @@ bool PackVolumeGrids(std::string& err) {
 // Writes this frame's volumes for the view and points the descriptors at them.
 bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
     if (!S.volumeData.buffer && !PackVolumeGrids(err)) return false;
-    const size_t count = (std::min)(S.volumes.size(), kMaxVolumes);
+    const size_t count = f.debugView ? 0 : (std::min)(S.volumes.size(), kMaxVolumes);   // a debug view shows the surfaces alone
     std::vector<float> header((1 + kMaxVolumes * kVolumeVec4) * 4, 0.0f);
     header[0] = float(count);
     header[1] = float(S.volumeSteps);
@@ -2540,7 +2542,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     std::vector<DrawItem> opaque, clear_;
     std::vector<uint32_t> opaqueNumber, clearNumber;
     for (size_t i = 0; i < items.size(); ++i) {
-        const bool through = Blends(items[i]) || (f.refraction && Transmits(items[i]));
+        const bool through = !f.debugView && (Blends(items[i]) || (f.refraction && Transmits(items[i])));   // (a debug view draws every surface as opaque)
         (through ? clear_ : opaque).push_back(items[i]);
         (through ? clearNumber : opaqueNumber).push_back(uint32_t(i));
     }
@@ -3030,7 +3032,29 @@ bool InteropSetColourTable(const float* rgb, int size, std::string& err) {
     return true;
 }
 
-bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::string& err) {
+namespace {
+// A debug view shows what the surfaces are made of: whatever only lights them, or changes the finished picture, is left out.
+ViewFrame ForDebugView(const ViewFrame& f) {
+    ViewFrame d = f;
+    if (d.debugView <= 0 || d.debugView >= kDebugViews) { d.debugView = 0; return d; }
+    d.post = PostEffects{};   // no tone mapping, glow, depth of field, colour correction or FX graph: the values as they are
+    d.refineSamples = 0;
+    d.motionBlur = 0.0f;
+    d.shadowLights = 0;
+    d.contactShadows = 0;
+    d.groundShadow = 0;
+    d.reflections = 0;
+    d.bounceRays = d.reflectionRays = d.skyShadows = d.refractionRays = 0;
+    d.smoothReflections = 0;
+    d.refraction = 0;
+    d.showBackground = 0;
+    return d;
+}
+
+}  // namespace
+
+bool InteropRender(const ViewFrame& given, const std::vector<DrawItem>& items, std::string& err) {
+    const ViewFrame f = ForDebugView(given);
     if (f.width < 1 || f.height < 1) return true;
     if (!InitVulkan(err)) return false;
     GlStateGuard guard;

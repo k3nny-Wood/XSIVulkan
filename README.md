@@ -212,6 +212,21 @@ ground shadow.
   maps and the half size traced shadows miss. They reach 48 pixels and only know what the view sees. How much they show
   depends on the light: a low or side light shows them clearly, a high sun on rounded shapes hardly at all.
 
+## Debug views
+
+**Debug view** at the top of the effects settings (`Application.XsiVkEffectsSettings()`) shows what the surfaces are made
+of instead of the lit picture. Lighting, shadows, ray tracing, volumes, the HDR background and post effects are left out,
+and see-through surfaces are drawn as opaque. **Off** brings the lit picture back.
+
+- **Albedo:** the surface colour with its maps, vertex colours and second layer, before any light.
+- **Normals (world space):** the normal with normal maps, as colour (x red, y green, z blue).
+- **Roughness:** black smooth, white rough. Phong materials show their exponent as a roughness.
+- **Ambient occlusion:** the material's occlusion map times the screen space occlusion (when that is on).
+- **UV checker:** an 8 by 8 checker on each UV square, redder along u and greener along v, with dark lines where a
+  square ends.
+- **Texel density:** texels of the albedo picture across one pixel of the view. Green is about one, blue fewer (the
+  picture is stretched and looks soft), red more (finer than the view shows). Surfaces without a picture are grey.
+
 ## Shadows from the HDR
 
 With ray tracing, the bright parts of an environment (sun, lamps, windows) cast shadows. They are split off the sky
