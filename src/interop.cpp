@@ -41,7 +41,7 @@ namespace {
     X(vkBindBufferMemory) X(vkMapMemory) X(vkQueueWaitIdle) X(vkQueueSubmit) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) \
     X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
-    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
+    X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdUpdateBuffer) X(vkCmdCopyBuffer) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCreateFence) X(vkDestroyFence) X(vkGetFenceStatus) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) \
     X(vkDestroySemaphore) X(vkGetMemoryWin32HandleKHR) X(vkGetSemaphoreWin32HandleKHR) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults)
 #define VK_RAY(X) \
@@ -114,7 +114,10 @@ const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;   // Vulkan's own depth test
 
 struct Shared { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; GLuint glMemory = 0, glTexture = 0; };
 
-struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; VkBufferUsageFlags usage = 0; };   // usage: as made by Fill (0: made elsewhere)
+// usage: as made by Fill or FillGeometry (0: made elsewhere). local: mesh geometry in the card's own memory, which the processor cannot
+// write (it arrives through a staging buffer, see FillGeometry); place: where FillGeometry put it (1 card memory the processor writes,
+// 2 card memory through staging, 3 system memory; 0: not geometry)
+struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; VkBufferUsageFlags usage = 0; bool local = false; uint8_t place = 0; };
 
 struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; unsigned long long lastUse = 0; };   // lastUse: S.frame of the last frame that traced it
 
@@ -238,8 +241,15 @@ struct State {
     // structures no longer used, freed once no frame submitted before they were let go can still be running (another view's included)
     struct Retired { uint64_t serial = 0; Structure structure; Buffer buffer; };   // serial: S.submits when let go
     std::vector<Retired> retired;
-    std::vector<Buffer> spare;   // host-visible buffers Fill made, let go and finished with: a mesh edit takes one instead of allocating
+    std::vector<Buffer> spare;   // buffers Fill and FillGeometry made, let go and finished with: a mesh edit takes one instead of allocating
     VkDeviceSize spareBytes = 0;
+    // mesh geometry on its way into the card's own memory: copied from `staging` at the start of the next frame (see FillGeometry);
+    // round: the frame that recorded the copy (0: not yet), whose submit lets the staging buffer go
+    struct Upload { Buffer staging; VkBuffer dst{}; VkDeviceSize size = 0; uint64_t round = 0; };
+    std::vector<Upload> uploads;
+    uint64_t uploadRound = 0;
+    VkDeviceSize geometryBytes[3] = {};   // mesh geometry now in each place (Buffer::place 1, 2, 3)
+    VkDeviceSize stagedBytes = 0;         // copied through staging since GPU timing was switched on
     uint64_t submits = 0;   // fenced frame submits so far
     uint64_t meshVersion = 0;
     uint64_t textureVersion = 0;   // moves on whenever a texture is made or let go (alpha masked shadow casters read them)
@@ -937,7 +947,10 @@ bool BuildShadowMaps(std::string& err) {
     return true;
 }
 
+void DropUploads(VkBuffer dst);
 void DestroyBuffer(Buffer& b) {
+    if (b.buffer && !S.uploads.empty()) DropUploads(b.buffer);
+    if (b.place) S.geometryBytes[b.place - 1] -= b.capacity;
     if (b.buffer) vkDestroyBuffer(S.device, b.buffer, nullptr);
     if (b.memory) vkFreeMemory(S.device, b.memory, nullptr);   // unmaps it too
     b = Buffer{};
@@ -966,19 +979,27 @@ void RetireStructure(Structure& a) {
 }
 
 void RetireBuffer(Buffer& b) {
+    if (b.buffer && !S.uploads.empty()) DropUploads(b.buffer);   // (frames in flight read what it held; nothing reads it after them)
     if (b.buffer || b.memory) { State::Retired r; r.serial = S.submits; r.buffer = b; S.retired.push_back(r); }
     b = Buffer{};
 }
 
 void KeepSpare(Buffer& b) {
-    if (b.mapped && b.usage && S.spareBytes + b.capacity <= kSpareBytes) { S.spareBytes += b.capacity; S.spare.push_back(b); b = Buffer{}; }
+    if ((b.mapped || b.local) && b.usage && S.spareBytes + b.capacity <= kSpareBytes) { S.spareBytes += b.capacity; S.spare.push_back(b); b = Buffer{}; }
     else DestroyBuffer(b);
 }
 
-// a finished buffer Fill made with this usage, big enough and not much bigger (the smallest that fits)
+// What a mesh's vertex, index or colour buffer is made with: copied into (staging), read by ray tracing.
+VkBufferUsageFlags GeometryUsage(VkBufferUsageFlags usage) {
+    usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (S.rays) usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    return usage;
+}
+
+// a finished buffer Fill or FillGeometry made with this usage (geometry: vertex or index buffers, as FillGeometry makes them), big
+// enough and not much bigger (the smallest that fits)
 bool TakeSpare(Buffer& b, VkBufferUsageFlags usage, VkDeviceSize size) {
-    if (S.rays && (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)))
-        usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;   // (as Fill makes them)
+    if (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) usage = GeometryUsage(usage);
     size_t best = S.spare.size();
     for (size_t i = 0; i < S.spare.size(); ++i) {
         const Buffer& c = S.spare[i];
@@ -1013,13 +1034,14 @@ void FreeSpare() {
     S.spareBytes = 0;
 }
 
+bool FillGeometry(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err);
 // Fill for a buffer that frames in flight may read (meshes, their colours, the shared white): the new contents go into another buffer
 // and the old one is retired, instead of draining the queue first.
 bool Refill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
-    if (!S.inFlight) return Fill(b, usage, data, size, err);   // (nothing is running: in place)
+    if (!S.inFlight) return FillGeometry(b, usage, data, size, err);   // (nothing is running: in place)
     RetireBuffer(b);
     TakeSpare(b, usage, size);
-    return Fill(b, usage, data, size, err);
+    return FillGeometry(b, usage, data, size, err);
 }
 
 // Waits until the GPU has finished reading mesh buffers, so they can be changed or freed.
@@ -1063,6 +1085,113 @@ bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize si
     }
     std::memcpy(b.mapped, data, size_t(size));
     return true;
+}
+
+// Copies waiting for a buffer that is going away or is written whole again are let go (their staging buffers kept for reuse).
+void DropUploads(VkBuffer dst) {
+    std::vector<Buffer> unused;
+    size_t kept = 0;
+    for (State::Upload& u : S.uploads) {
+        if (u.dst == dst) unused.push_back(u.staging);
+        else S.uploads[kept++] = u;
+    }
+    S.uploads.resize(kept);
+    for (Buffer& b : unused) KeepSpare(b);
+}
+
+// The data goes into a staging buffer (system memory), and the next frame copies it into `b` (the card's own memory) before any pass
+// reads it (RecordUploads).
+bool Stage(Buffer& b, const void* data, VkDeviceSize size, std::string& err) {
+    DropUploads(b.buffer);   // (this copy writes everything they would)
+    State::Upload u;
+    u.dst = b.buffer; u.size = size;
+    TakeSpare(u.staging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, size);
+    if (!Fill(u.staging, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, data, size, err)) { DestroyBuffer(u.staging); return false; }
+    S.uploads.push_back(u);
+    S.stagedBytes += size;
+    return true;
+}
+
+// A memory type with all of `want` and none of `avoid`.
+uint32_t MemoryTypeWithout(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid) {
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(S.physical, &mp);
+    for (uint32_t k = 0; k < mp.memoryTypeCount; ++k)
+        if ((bits & (1u << k)) && (mp.memoryTypes[k].propertyFlags & want) == want && !(mp.memoryTypes[k].propertyFlags & avoid)) return k;
+    return UINT32_MAX;
+}
+
+// Mesh geometry (vertices, triangles, vertex colours), read in every geometry pass of every frame (shadow maps, depth, shading, motion
+// vectors), so it belongs in the graphics card's own memory. In order: card memory the processor can write (with Resizable BAR that is
+// all of it, without it a small window), written at once; then card memory it cannot write, filled through a staging buffer that the
+// next frame copies from (before it reads any mesh); only when neither has room, system memory, which the card reads over PCIe.
+bool FillGeometry(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
+    usage = GeometryUsage(usage);
+    if (b.buffer && b.usage == usage && size <= b.capacity) {   // written again where it is
+        if (b.mapped) { std::memcpy(b.mapped, data, size_t(size)); return true; }
+        if (b.local) return Stage(b, data, size, err);
+    }
+    DestroyBuffer(b);
+    VkBufferCreateInfo bc{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bc.size = size; bc.usage = usage; bc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VKCHECK(vkCreateBuffer(S.device, &bc, nullptr, &b.buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(S.device, b.buffer, &req);
+    VkMemoryAllocateFlagsInfo addressed{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    addressed.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ai.pNext = &addressed;
+    ai.allocationSize = req.size;
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const uint32_t types[3] = {MemoryType(req.memoryTypeBits, visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                               MemoryTypeWithout(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
+                               MemoryType(req.memoryTypeBits, visible)};
+    uint8_t place = 0;
+    for (uint8_t k = 0; k < 3 && !b.memory; ++k) {
+        if (types[k] == UINT32_MAX) continue;
+        ai.memoryTypeIndex = types[k];
+        if (vkAllocateMemory(S.device, &ai, nullptr, &b.memory) == VK_SUCCESS) place = uint8_t(k + 1);
+        else b.memory = VK_NULL_HANDLE;
+    }
+    if (!b.memory) { err = "no memory for mesh geometry"; DestroyBuffer(b); return false; }
+    VKCHECK(vkBindBufferMemory(S.device, b.buffer, b.memory, 0));
+    b.capacity = size; b.usage = usage; b.place = place;
+    S.geometryBytes[place - 1] += size;
+    if (place == 2) { b.local = true; return Stage(b, data, size, err); }
+    VKCHECK(vkMapMemory(S.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+    std::memcpy(b.mapped, data, size_t(size));
+    return true;
+}
+
+// The copies waiting for mesh buffers in the card's own memory, at the start of a frame's commands, before any pass reads a mesh (the
+// barrier also covers the frames after it on the queue, of any view). Returns the round that names them (0: none), for LetUploadsGo
+// once the frame is submitted; a frame given up before its submit leaves them to the next one, which records them again.
+uint64_t RecordUploads(VkCommandBuffer c) {
+    if (S.uploads.empty()) return 0;
+    const uint64_t round = ++S.uploadRound;
+    for (State::Upload& u : S.uploads) {
+        const VkBufferCopy copy{0, 0, u.size};
+        vkCmdCopyBuffer(c, u.staging.buffer, u.dst, 1, &copy);
+        u.round = round;
+    }
+    VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    written.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    written.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &written, 0, nullptr, 0, nullptr);
+    return round;
+}
+
+// The frame that copied them was submitted: their staging buffers wait until it is over (S.retired), then are kept for reuse.
+void LetUploadsGo(uint64_t round) {
+    if (!round) return;
+    std::vector<Buffer> copied;
+    size_t kept = 0;
+    for (State::Upload& u : S.uploads) {
+        if (u.round == round) copied.push_back(u.staging);
+        else S.uploads[kept++] = u;
+    }
+    S.uploads.resize(kept);
+    for (Buffer& b : copied) RetireBuffer(b);
 }
 
 void Barrier(VkCommandBuffer c, VkImage image, uint32_t level, uint32_t levels, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
@@ -2746,6 +2875,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));
     const std::vector<VkImage> cleared = ClearNewImages(t.cmd);
+    const uint64_t uploads = RecordUploads(t.cmd);   // mesh geometry on its way into the card's own memory, before any pass reads it
     S.recording = true;   // images made from here on (the FX tree's, a still view's average) are written by this frame before they are read
     // GPU timing: a timestamp at the start and one after each pass below (each says what ended there)
     const bool timed = S.timing && S.timestampBits > 0 && (t.queries || MakeQueries(t));
@@ -3018,6 +3148,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     t.glSignalled = false;
     S.inFlight = true;
     for (int i = 0; i < kShadowLayers; ++i) if (drawnKeys[i]) S.shadowKey[i] = drawnKeys[i];   // (frames after this one, of any view, read them)
+    LetUploadsGo(uploads);
     for (VkImage image : cleared) Written(image);   // (a frame given up before its submit leaves them to the next one)
     return true;
 }
@@ -3359,6 +3490,7 @@ void InteropSetGpuTiming(bool on) {
     S.timedTotal = 0.0;
     S.shadowLayersDrawn = S.shadowLayersKept = 0;
     S.viewDraws = S.viewCulled = S.shadowDraws = S.shadowCulled = 0;
+    S.stagedBytes = 0;
     for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
 }
 
@@ -3396,6 +3528,10 @@ std::string InteropGpuTimes() {
                  (unsigned long long)S.shadowDraws, (unsigned long long)S.shadowCulled);
         o << line;
     }
+    const double mb = 1.0 / (1024.0 * 1024.0);
+    snprintf(line, sizeof line, "mesh buffers now: %.1f MB in video memory written directly, %.1f MB in video memory through staging (%.1f MB copied in these frames), %.1f MB in system memory\n",
+             double(S.geometryBytes[0]) * mb, double(S.geometryBytes[1]) * mb, double(S.stagedBytes) * mb, double(S.geometryBytes[2]) * mb);
+    o << line;
     return o.str();
 }
 
@@ -3423,6 +3559,9 @@ void InteropShutdown() {
         InteropClearMeshes();   // (frees what was retired, and the spare buffers)
         DestroyBuffer(S.white);
         DestroyBuffer(S.volumeData);
+        for (State::Upload& u : S.uploads) DestroyBuffer(u.staging);   // (none should be left: every mesh buffer is gone)
+        S.uploads.clear();
+        FreeSpare();
         DestroyGpuSplit();
         ForgetMaterials();
         for (auto& t : S.textures) DestroyTexture(t.second);
