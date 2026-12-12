@@ -79,6 +79,9 @@ struct ViewFrame {
     // views apart, each keeping its own average.
     int refineSamples;
     unsigned long long viewKey;
+    // temporal anti-aliasing (0: off): a frame that is not part of a still view's average is shifted by a part of a pixel (another part
+    // each frame) and blended into the view's own average, moved to where the camera now sees it. FXAA is left out of such a frame.
+    int temporalAA = 0;
     // motion blur (0: off). A velocity pass finds how far each pixel moves between now and `viewLater`/DrawItem::modelLater (the view and
     // the objects a little later, as far as half the shutter); the picture is blurred along that, `motionBlur` times 2 (how many halves
     // make the whole shutter, normally 2, times the strength). motionLongest: the longest streak, in pixels.
@@ -214,7 +217,8 @@ std::string InteropValidationNote();   // whether validation is on, and why not
 int InteropValidationCount(std::vector<std::string>* first = nullptr);   // its warnings and errors so far (the first ones in `first`); kept after a shutdown
 bool InteropRender(const ViewFrame& frame, const std::vector<DrawItem>& items, std::string& err);
 void InteropShutdown();
-// After a render: how many frames the view's average holds (0 without refinement), and whether more would add to it.
+// After a render: how many frames the view's average holds (0 without refinement; temporal anti-aliasing alone: the frames of an
+// unchanged picture blended so far), and whether more would add to it.
 int InteropRefined();
 bool InteropWantsMore();
 int InteropSkippedFrames();   // host copy mode: frames that were not rendered because the picture had not changed

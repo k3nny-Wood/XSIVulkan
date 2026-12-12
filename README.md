@@ -209,6 +209,18 @@ ground shadow.
   drawing and averages up to 64 frames, each with other rays and shifted by part of a pixel. Grain clears, the
   reflection smoothing fades out so rough reflections regain detail, and edges become smooth. Any change starts over.
   It uses about 120 MB more graphics memory for a large view. Depth of field is not refined.
+- **Temporal anti-aliasing** (on by default): while the camera or the scene moves, each frame is shifted by one of
+  eight parts of a pixel and blended into the view's average, the new frame counting for a tenth. Edges come out
+  smooth without FXAA's blur, and FXAA is left out of those frames. The blend works on the linear light, before
+  motion blur, depth of field, bloom, the FX Tree and the tone map, so bright highlights do not swamp it. The
+  average is moved to where the camera sees it now, using the depth, and held to the colours around each pixel of
+  the new frame. A pixel that was hidden or off screen before takes the new frame alone; a changed setting, a
+  resize or the view drawn at another size in between start the average over. When the view comes to rest,
+  refinement carries on from that blend with its own shifts. Softimage still gets a depth drawn without the shift
+  (one more depth-only pass on those frames), so the grid, wireframe and selection do not shimmer against the
+  picture. Only the camera's movement is followed: an object moving on its own is held in place by the colours
+  around it, which can leave it a little softer, or with a faint trail on fast fine detail, while it moves. With
+  refinement off, the view draws eight more frames once it is still, then stops.
 - A reflected surface that is also on the screen is shown as it appears there. Others, and what bounce light hits,
   are simplified: base texture and colour, diffuse lighting with traced shadows. Smooth metal reflects rays on (up to
   three times), so mirrors show in mirrors.
@@ -274,7 +286,7 @@ Softimage light area shapes other than rectangle and disc are shown as point lig
 
 **Application.XsiVkPostSettings()** (also in the **Vulkan View Options** menu) adds and opens them on the scene root,
 after ISX's: **bloom** (glow), **lens flare**, **depth of field** and **bokeh**, **vignette**, **chromatic aberration**,
-**anti-aliasing** (FXAA, the only one on by default), the **tone map** (ACES, AgX, standard) and **color correction**.
+**anti-aliasing** (FXAA, the only one on by default; left out while temporal anti-aliasing runs), the **tone map** (ACES, AgX, standard) and **color correction**.
 
 - Depth of field focuses on what is in the middle of the view, or at the distance you set; perspective views only.
 - The effects work on this viewport's picture. Softimage's grid, wireframe and manipulators are not affected, and

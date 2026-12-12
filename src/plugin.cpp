@@ -449,6 +449,7 @@ void RenderExport(const std::vector<DrawItem>& items) {
     MirrorLights(f); MirrorEffects(f);
     if (!MirrorEnvironment(f, err) || !MirrorMatchCycles(f, err)) { g_export.error = err; return; }
     f.refineSamples = g_export.samples;
+    f.temporalAA = 0;   // (each frame is an average of its own: the one before would show through it)
     f.viewKey = 0x5652454e44455200ull;   // (an average of its own, apart from the views')
     GLint before = 0, viewport[4] = {}, pack = 4;
     GLfloat clear[4] = {};

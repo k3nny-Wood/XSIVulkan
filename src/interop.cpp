@@ -124,7 +124,8 @@ struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullp
 
 struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; unsigned long long lastUse = 0; };   // lastUse: S.frame of the last frame that traced it
 
-// a still view's average: two pairs of images (light; colours shown as they are), written in turn
+// a view's average: two pairs of images (light; colours shown as they are), written in turn. A still view's frames are averaged in it
+// (refinement); a moving view's are blended into it (temporal anti-aliasing), which carries on from what the refinement left, and back.
 struct History {
     Shared image[2][2];
     VkFramebuffer fb[2] = {};
@@ -132,6 +133,16 @@ struct History {
     unsigned long long signature = 0, lastUse = 0;
     int count = 0, current = 0;
     bool fresh = true;
+    // temporal anti-aliasing, made the first time it runs: the depth of the frame beside each pair, the pass writing pair k (and its
+    // depth) from the other one
+    Shared depth[2];
+    VkFramebuffer blendFb[2] = {};
+    VkDescriptorSet blend[2] = {};
+    float viewProjection[16] = {};   // of the frame that wrote pair `current`, without its shift
+    unsigned long long settings = 0, written = 0;   // what that frame was made with besides the camera and the scene (TemporalSettings); its S.frame
+    bool held = false, deep = false;   // pair `current` holds a picture of this view to carry on from; the depth beside it is that frame's
+    int phase = 0;    // where the shifts are in their sequence
+    int steady = 0;   // without refinement: frames of an unchanged picture blended since it last changed
 };
 
 // everything tied to one viewport size in one GL context
@@ -196,6 +207,9 @@ struct Target {
     Shared velocity, velocityDepth, motionPic, velocityH, velocityMax;
     VkFramebuffer fbVelocityH{}, fbVelocityMax{}, fbVelocity{}, fbMotionPic{};
     VkDescriptorSet motionSet{}, motionBackSet{}, dilateSetH{}, dilateSetV{};
+    // temporal anti-aliasing, made the first time a view uses it: the host's depth drawn again without the shift (into img[1]), with a depth of its own
+    Shared unshiftedDepth;
+    VkFramebuffer fbUnshifted{};
     // GPU timing (InteropSetGpuTiming): timestamps written between the passes of the frame last submitted, and what ends at each
     VkQueryPool queries{};
     std::vector<const char*> stamped;
@@ -237,6 +251,9 @@ struct State {
     VkPipeline accumulatePipeline{}, resolvePipeline{};
     VkRenderPass velocityPass{};
     VkPipeline velocityPipeline{}, motionPipeline{};   // motion blur
+    VkRenderPass blendPass{}, unshiftedPass{};   // temporal anti-aliasing: the blend into a view's average; the host's depth without the shift
+    VkPipeline blendPipeline{}, unshiftedPipeline{}, unshiftedMaskPipeline{};
+    std::map<unsigned long long, unsigned long long> viewFrames;   // by view: S.frame of its last frame rendered (at any size)
     unsigned long long content = 1;   // moves on when anything handed to the renderer changes
     int refined = 0;
     bool wantsMore = false;
@@ -612,11 +629,11 @@ bool InitVulkan(std::string& err) {
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sl.bindingCount = kPostSlots;   // depth, raw occlusion, lit, reflect, normals, host depth; six of the see-through surfaces
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.postLayout));
-    std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 2400 + 16 * kRayTextures}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
+    std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 3200 + 16 * kRayTextures}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
     poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64});
     if (S.rays) poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16});
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 256; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 384; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
     VKCHECK(vkCreateDescriptorPool(S.device, &dp, nullptr, &S.descriptors));
     if (S.rays) {
         const VkDescriptorSetLayoutBinding raySlots[3] = {{0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -715,6 +732,12 @@ bool InitVulkan(std::string& err) {
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_accumulate_frag), S.fxPipelineLayout, S.accumulatePass, false, 2, DepthNone, false, &S.accumulatePipeline}, err) ||
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_resolve_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.resolvePipeline}, err) ||
             !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_motion_frag), S.fxPipelineLayout, S.scatterPass, false, 1, DepthNone, false, &S.motionPipeline}, err)) return false;
+        // temporal anti-aliasing: the two layers of a view's average and the depth beside them; the host's depth without the shift
+        if (!MakePass({{VK_FORMAT_R16G16B16A16_SFLOAT, read}, {VK_FORMAT_R16G16B16A16_SFLOAT, read}, {VK_FORMAT_R32_SFLOAT, read}}, {}, S.blendPass, err) ||
+            !BuildPipeline({Code(k_fullscreen_vert), Code(k_fx_temporal_frag), S.fxPipelineLayout, S.blendPass, false, 3, DepthNone, false, &S.blendPipeline}, err) ||
+            !MakePass({{kFormats[1], VK_IMAGE_LAYOUT_GENERAL}}, {kDepthFormat, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, S.unshiftedPass, err) ||
+            !BuildPipeline({Code(k_mesh_vert), Code(k_host_depth_frag), S.layout, S.unshiftedPass, true, 1, DepthWrite, false, &S.unshiftedPipeline}, err) ||
+            !BuildPipeline({Code(k_mesh_vert), Code(k_host_depth_mask_frag), S.layout, S.unshiftedPass, true, 1, DepthWrite, false, &S.unshiftedMaskPipeline}, err)) return false;
     }
 
     VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -749,9 +772,10 @@ bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize si
 
 void DestroyHistory(History& h) {
     for (int k = 0; k < 2; ++k) {
-        if (h.fb[k]) vkDestroyFramebuffer(S.device, h.fb[k], nullptr);
-        for (VkDescriptorSet* set : {&h.add[k], &h.resolve[k]}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
+        for (VkFramebuffer f : {h.fb[k], h.blendFb[k]}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
+        for (VkDescriptorSet* set : {&h.add[k], &h.resolve[k], &h.blend[k]}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
         for (Shared& s : h.image[k]) DestroyImage(s);
+        DestroyImage(h.depth[k]);
     }
     h = History{};
 }
@@ -823,6 +847,8 @@ void DestroyTarget(Target& t) {
     for (VkFramebuffer f : {t.fbVelocity, t.fbMotionPic, t.fbVelocityH, t.fbVelocityMax}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     for (Shared* s : {&t.velocity, &t.velocityDepth, &t.motionPic, &t.velocityH, &t.velocityMax}) DestroyImage(*s);
     for (VkDescriptorSet* set : {&t.motionSet, &t.motionBackSet, &t.dilateSetH, &t.dilateSetV}) if (*set) vkFreeDescriptorSets(S.device, S.descriptors, 1, set);
+    if (t.fbUnshifted) vkDestroyFramebuffer(S.device, t.fbUnshifted, nullptr);
+    DestroyImage(t.unshiftedDepth);
     for (VkFramebuffer f : {t.fbHdr, t.fbHalf, t.fbLdr, t.fbPresent, t.fbBright, t.fbGlow}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     for (int i = 0; i < 5; ++i) {
         for (VkFramebuffer f : {t.fbAcross[i], t.fbDown[i]}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
@@ -1819,6 +1845,30 @@ bool EnsureHistory(Target& t, History& h, std::string& err) {
     return true;
 }
 
+// The images and sets of temporal anti-aliasing (the view's average must be there): the depth beside each pair and the blend writing
+// each pair from the other; and the target's pass that draws the host's depth again without the shift.
+bool EnsureTemporal(Target& t, History& h, std::string& err) {
+    const uint32_t w = uint32_t(t.w), height = uint32_t(t.h);
+    if (!t.fbUnshifted && (!MakeImage(t.unshiftedDepth, w, height, 1, kDepthFormat, err) ||
+                           !MakeFramebuffer(S.unshiftedPass, {t.img[1].view, t.unshiftedDepth.view}, w, height, t.fbUnshifted, err))) return false;
+    if (h.blend[1]) return true;
+    for (int k = 0; k < 2; ++k)
+        if (!MakeImage(h.depth[k], w, height, 1, VK_FORMAT_R32_SFLOAT, err) ||
+            !MakeFramebuffer(S.blendPass, {h.image[k][0].view, h.image[k][1].view, h.depth[k].view}, w, height, h.blendFb[k], err)) return false;
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.fxLayout;
+    for (int k = 0; k < 2; ++k) {
+        VKCHECK(vkAllocateDescriptorSets(S.device, &da, &h.blend[k]));
+        for (uint32_t i = 0; i < kFxInputs; ++i) SetInput(h.blend[k], i, S.pointSampler, S.textures[0].view);
+        SetInput(h.blend[k], 0, S.pointSampler, t.hdr.view);
+        for (int i = 0; i < 2; ++i) SetInput(h.blend[k], 1 + i, S.linearClamp, h.image[1 - k][i].view);   // (filtered: the average is read between its pixels)
+        SetInput(h.blend[k], 3, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        SetInput(h.blend[k], 4, S.pointSampler, h.depth[1 - k].view);
+    }
+    h.deep = false;   // (new: nothing written beside the pairs yet)
+    return true;
+}
+
 // What a frame is made from: when this is what it was, the picture is still.
 unsigned long long Signature(const ViewFrame& f, const std::vector<DrawItem>& items) {
     unsigned long long h = 1469598103934665603ull;
@@ -2745,6 +2795,22 @@ void CollectTimes(Target& t) {
     t.stamped.clear();
 }
 
+// Temporal anti-aliasing: the shifts go through eight parts of a pixel (Halton 2, 3, as the refinement's); a frame's share of the blend.
+constexpr int kTemporalPhases = 8;
+constexpr float kTemporalShare = 0.1f;
+
+// What a view's temporal average depends on besides the camera, the lights and the scene, which it follows by itself (it is moved to
+// where it is seen now and held to the colours of the frame): a changed setting starts it over.
+unsigned long long TemporalSettings(const ViewFrame& f) {
+    ViewFrame s;
+    std::memcpy(&s, &f, sizeof s);
+    std::memset(s.view, 0, sizeof s.view); std::memset(s.projection, 0, sizeof s.projection); std::memset(s.viewLater, 0, sizeof s.viewLater);
+    std::memset(s.lights, 0, sizeof s.lights); s.lightCount = 0;
+    Hasher k;
+    k.Of(s);
+    return k.h;
+}
+
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
     S.recording = false;
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
@@ -2754,10 +2820,11 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     // a still view takes a new sample each frame: its rays turn, and the picture moves by a part of a pixel
     ViewFrame f = asked;
     const bool refining = asked.refineSamples > 1 && !items.empty();
+    const bool temporal = asked.temporalAA && !items.empty();
     History* history = nullptr;
     unsigned long long signature = 0;
     int sample = 0;
-    if (refining) {
+    if (refining || temporal) {
         while (t.histories.size() >= 8 && !t.histories.count(asked.viewKey)) {   // views come and go
             auto old = t.histories.begin();
             for (auto it = t.histories.begin(); it != t.histories.end(); ++it) if (it->second.lastUse < old->second.lastUse) old = it;
@@ -2768,12 +2835,26 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         history = &t.histories[asked.viewKey];
         history->lastUse = t.lastUse;
         signature = Signature(asked, items);
+    }
+    if (refining) {
         if (signature != history->signature) history->count = 0;
         sample = (std::min)(history->count, asked.refineSamples - 1);
         if (sample > 0) {
             const float dx = (Spread(sample, 2) - 0.5f) * 2.0f / float(t.w), dy = (Spread(sample, 3) - 0.5f) * 2.0f / float(t.h);
             for (int c = 0; c < 4; ++c) { f.projection[c * 4] += dx * f.projection[c * 4 + 3]; f.projection[c * 4 + 1] += dy * f.projection[c * 4 + 3]; }
         }
+    }
+    // temporal anti-aliasing: a frame that is not part of a still view's average (the view or the scene moved, or there is no refinement)
+    // is shifted by the next of eight parts of a pixel, from the same sequence, and blended into the average after the last pass. A still
+    // view's average then starts from that blend, as its first frame: its own shifts take over, without one of these on top.
+    const bool taa = temporal && sample == 0;
+    float shift[2] = {0.0f, 0.0f};
+    if (taa) {
+        if (!refining) history->steady = signature == history->signature ? history->steady + 1 : 0;
+        history->phase = (history->phase + 1) % kTemporalPhases;
+        shift[0] = (Spread(history->phase + 1, 2) - 0.5f) * 2.0f / float(t.w); shift[1] = (Spread(history->phase + 1, 3) - 0.5f) * 2.0f / float(t.h);
+        for (int c = 0; c < 4; ++c) { f.projection[c * 4] += shift[0] * f.projection[c * 4 + 3]; f.projection[c * 4 + 1] += shift[1] * f.projection[c * 4 + 3]; }
+        f.post.antiAliasing = 0;   // the blend smooths the edges: FXAA would only soften the picture more
     }
     LightBlock lights;
     ShadowPlan plan;
@@ -2819,7 +2900,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     if (!contact) lights.sun[3] = 0.0f;
     const bool screen = f.occlusion || contact;   // the pass over the depth
     const bool motion = f.motionBlur > 0.0f && !items.empty() && f.projection[15] < 0.5f;   // not in orthographic views (nothing to reproject there)
-    const bool post = PostOn(f.post) || refining || motion;   // the average is made of the linear picture
+    const bool post = PostOn(f.post) || refining || motion || taa;   // the average is made of the linear picture
     lights.shadowing[3] = post ? 1.0f : 0.0f;
     // see-through surfaces leave the opaque passes (and cast no shadow); they are drawn after them
     // (`opaque` casts the shadows, so it holds every opaque item; the camera's passes draw those of `seen` and `seenClear`, the items
@@ -2881,6 +2962,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         if (!EnsurePost(t, err)) return false;
         if ((f.post.fxTest || f.post.fxGraph) && !EnsureFxProgram(t, err)) return false;
         if (motion && !EnsureMotion(t, err)) return false;
+        if (taa && (!EnsureHistory(t, *history, err) || !EnsureTemporal(t, *history, err))) return false;   // (before the frame: new images start cleared)
         SetInput(t.compositeSet, 2, S.pointSampler, t.depth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         if (glass) SetInput(t.compositeSet, 3, S.pointSampler, t.glassDepth.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         else SetInput(t.compositeSet, 3, S.pointSampler, S.textures[0].view);
@@ -3110,9 +3192,31 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     }
     FullScreen(t.cmd, t, post ? S.hdrPass : S.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : S.tracedFinalPipeline) : (post ? S.finalHdrPipeline : S.finalPipeline), finished, traced);
     stamp(traced ? "last pass: traced reflections, refraction, background, volumes" : "last pass: reflections, background, volumes");
-    if (refining) {
+    if (taa) {   // the host draws its overlays (wireframe, selection) against the depth it is given: shifted, they would shimmer along every edge
+        VkClearValue start[2] = {};
+        start[0].color.float32[0] = 1.0f;   // far for the host
+        start[1].depthStencil.depth = 1.0f;
+        BeginPass(t.cmd, S.unshiftedPass, t.fbUnshifted, w, h, start, 2);
+        std::vector<const DrawItem*> all(seen);   // (the nearest of both, as the last pass writes it)
+        all.insert(all.end(), seenClear.begin(), seenClear.end());
+        for (int masked = 0; masked < 2; ++masked) {
+            if (masked && !AnyMasked(all)) break;
+            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, masked ? S.unshiftedMaskPipeline : S.unshiftedPipeline);
+            for (const DrawItem* d : all) {
+                if (Masks(*d) != (masked != 0)) continue;
+                float modelView[16], mvp[16];
+                Multiply(asked.view, d->model, modelView);
+                Multiply(asked.projection, modelView, mvp);   // (multiplied as the shading pass does)
+                DepthItem(t.cmd, *d, mvp, masked != 0);
+            }
+        }
+        vkCmdEndRenderPass(t.cmd);
+        stamp("depth for the host, without the shift");
+    }
+    const unsigned long long settings = temporal ? TemporalSettings(asked) : 0;
+    if (refining || taa) {
         if (!EnsureHistory(t, *history, err)) return false;
-        const VkClearValue empty[2] = {};
+        const VkClearValue empty[3] = {};
         if (history->fresh) {   // brings the images into the layout they are read in
             for (int k = 0; k < 2; ++k) { BeginPass(t.cmd, S.accumulatePass, history->fb[k], w, h, empty, 2); vkCmdEndRenderPass(t.cmd); }
             history->fresh = false;
@@ -3128,17 +3232,44 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             vkCmdDraw(t.cmd, 3, 1, 0, 0);
             vkCmdEndRenderPass(t.cmd);
         };
-        const FxValues add{{{float(w), float(h), 1.0f / float(sample + 1), 0}}};
-        step(S.accumulatePass, history->fb[next], 2, S.accumulatePipeline, history->add[next], add);
+        if (taa) {
+            // the average carries on when it is this view's from its last frame, made with the same settings (a resize, a view drawn
+            // at another size in between or a changed setting starts it over)
+            const auto last = S.viewFrames.find(asked.viewKey);
+            bool carry = history->held && history->settings == settings && last != S.viewFrames.end() && history->written == last->second;
+            // this frame's view space -> the clip space of the frame that made the average, shifted as this frame is: the average
+            // lies where an unshifted frame would see it, and this frame sees everything moved by the shift
+            float back[16] = {}, inverseView[16];
+            if (carry && (carry = Inverse(asked.view, inverseView))) {
+                Multiply(history->viewProjection, inverseView, back);
+                for (int c = 0; c < 4; ++c) { back[c * 4] += shift[0] * back[c * 4 + 3]; back[c * 4 + 1] += shift[1] * back[c * 4 + 3]; }
+            }
+            FxValues blend{};
+            std::memcpy(blend.p, back, sizeof back);
+            blend.p[4][0] = float(w); blend.p[4][1] = float(h); blend.p[4][2] = carry ? kTemporalShare : 1.0f; blend.p[4][3] = carry && history->deep ? 1.0f : 0.0f;
+            step(S.blendPass, history->blendFb[next], 3, S.blendPipeline, history->blend[next], blend);
+        } else {
+            const FxValues add{{{float(w), float(h), 1.0f / float(sample + 1), 0}}};
+            step(S.accumulatePass, history->fb[next], 2, S.accumulatePipeline, history->add[next], add);
+        }
         const FxValues resolve{{{float(w), float(h), float(f.post.toneMap == 3 && !S.hasColourTable ? 2 : f.post.toneMap), 0}}};
         step(S.scatterPass, t.fbResolve, 1, S.resolvePipeline, history->resolve[next], resolve);
         history->current = next;
         history->count = sample + 1;
         history->signature = signature;
-        stamp("refinement (average of still frames)");
+        // what the next moving frame carries on from (the refinement's average too: its frames are shifted about this view)
+        Multiply(asked.projection, asked.view, history->viewProjection);
+        history->settings = settings;
+        history->written = t.lastUse;
+        history->held = true;
+        history->deep = taa;
+        stamp(taa ? "temporal anti-aliasing" : "refinement (average of still frames)");
     }
-    S.refined = refining ? history->count : 0;
-    S.wantsMore = refining && history->count < asked.refineSamples;
+    if (S.viewFrames.size() >= 64 && !S.viewFrames.count(asked.viewKey)) S.viewFrames.clear();   // views come and go (a forgotten one starts over)
+    S.viewFrames[asked.viewKey] = t.lastUse;
+    // refinement: frames until it has as many as asked for; temporal anti-aliasing alone: a few more of an unchanged picture, one for each shift
+    S.refined = refining ? history->count : taa ? history->steady + 1 : 0;
+    S.wantsMore = refining ? history->count < asked.refineSamples : taa && history->steady + 1 < kTemporalPhases;
     if (post) { RecordPost(t, f, glass); stamp("post effects, motion blur, FX graph"); }
     if (UseHostCopy()) {   // the two shared images leave Vulkan through host buffers
         for (int i = 0; i < 2; ++i) {
@@ -3397,6 +3528,7 @@ ViewFrame ForDebugView(const ViewFrame& f) {
     if (d.debugView <= 0 || d.debugView >= kDebugViews) { d.debugView = 0; return d; }
     d.post = PostEffects{};   // no tone mapping, glow, depth of field, colour correction or FX graph: the values as they are
     d.refineSamples = 0;
+    d.temporalAA = 0;
     d.motionBlur = 0.0f;
     d.shadowLights = 0;
     d.contactShadows = 0;
@@ -3631,7 +3763,8 @@ void InteropShutdown() {
         if (S.backPipeline) vkDestroyPipeline(S.device, S.backPipeline, nullptr);
         for (VkPipeline p : {S.finalHdrPipeline, S.tracedFinalHdrPipeline, S.halfPipeline, S.brightPipeline, S.acrossPipeline, S.glowPipeline, S.compositePipeline, S.presentPipeline, S.fxPixelPipeline, S.fxFilterPipeline, S.fxDofPipeline, S.fxGeometryPipeline, S.fxDisplayPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         for (VkRenderPass p : {S.hdrPass, S.ldrPass, S.presentPass, S.accumulatePass, S.velocityPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
-        for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline, S.velocityPipeline, S.motionPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkPipeline p : {S.accumulatePipeline, S.resolvePipeline, S.velocityPipeline, S.motionPipeline, S.blendPipeline, S.unshiftedPipeline, S.unshiftedMaskPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        for (VkRenderPass p : {S.blendPass, S.unshiftedPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         if (S.fxPipelineLayout) vkDestroyPipelineLayout(S.device, S.fxPipelineLayout, nullptr);
         if (S.fxLayout) vkDestroyDescriptorSetLayout(S.device, S.fxLayout, nullptr);
         if (S.linearClamp) vkDestroySampler(S.device, S.linearClamp, nullptr);
