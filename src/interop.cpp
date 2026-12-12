@@ -242,9 +242,15 @@ struct State {
     VkDeviceSize spareBytes = 0;
     uint64_t submits = 0;   // fenced frame submits so far
     uint64_t meshVersion = 0;
+    uint64_t textureVersion = 0;   // moves on whenever a texture is made or let go (alpha masked shadow casters read them)
     Shared shadowMaps;   // an array of depth layers; its view covers all of them
     VkImageView shadowLayer[kShadowLayers] = {};
     VkFramebuffer shadowFramebuffer[kShadowLayers] = {};
+    // what each shadow map layer holds: a key made of its light's matrix and the casters drawn into it (0: not known). A frame whose key
+    // for a layer is the same is not drawn again: the layer still holds it (every view shares the maps, so a view whose lights differ
+    // draws over them, and the key says so)
+    uint64_t shadowKey[kShadowLayers] = {};
+    uint64_t shadowLayersDrawn = 0, shadowLayersKept = 0;   // since GPU timing was switched on (XsiVkStats)
     VkCommandPool pool{};
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
@@ -926,6 +932,7 @@ bool BuildShadowMaps(std::string& err) {
     VKCHECK(vkQueueWaitIdle(S.queue));
     vkFreeCommandBuffers(S.device, S.pool, 1, &c);
     Written(S.shadowMaps.image);   // every layer was just cleared by its pass
+    for (uint64_t& key : S.shadowKey) key = 0;   // (cleared: no frame's shadows are in them)
     return true;
 }
 
@@ -1131,6 +1138,7 @@ bool BuildTexture(Texture& t, Buffer& staging, const uint8_t* rgba, int width, i
 bool UploadTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err) {
     Idle();
     ForgetMaterials();
+    ++S.textureVersion;
     const auto old = S.textures.find(id);
     if (old != S.textures.end()) { DestroyTexture(old->second); S.textures.erase(old); }
     Texture t;
@@ -1960,6 +1968,45 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     }
 }
 
+// A 64-bit key over the bytes given (8 at a time), for keys that say whether something drawn before is still the same.
+struct Hasher {
+    uint64_t h = 0x9E3779B97F4A7C15ull;
+    void Word(uint64_t w) { h ^= w + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 31; }
+    void Add(const void* data, size_t size) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        for (; size >= 8; p += 8, size -= 8) { uint64_t w; std::memcpy(&w, p, 8); Word(w); }
+        if (size) { uint64_t w = 0; std::memcpy(&w, p, size); Word(w ^ (uint64_t(size) << 56)); }
+    }
+    template <class T> void Of(const T& v) { Add(&v, sizeof v); }
+};
+
+// What drawing this item into a shadow map layer depends on: everything DrawDepth reads (0: DrawDepth leaves it out).
+uint64_t CasterKey(const DrawItem& d) {
+    const auto found = S.meshes.find(d.mesh);
+    if (found == S.meshes.end() || !found->second.indexCount) return 0;
+    const Mesh& m = found->second;
+    Hasher k;
+    k.Of(d.mesh); k.Of(m.version); k.Of(m.vertexCount); k.Of(m.indexCount); k.Of(m.vertices.buffer); k.Of(m.indices.buffer);
+    k.Of(d.firstIndex); k.Of(d.indexCount);
+    k.Add(d.model, sizeof d.model);
+    if (Masks(d)) {   // the picture whose alpha cuts it out, and how
+        k.Of(d.alphaMap); k.Of(d.texture); k.Of(d.alphaGrey); k.Of(d.alpha); k.Of(d.alphaCutoff);
+        k.Add(d.tile, sizeof d.tile);
+        k.Of(S.textureVersion);
+    }
+    return k.h ? k.h : 1;
+}
+
+// What a shadow map layer drawn with `world` (the light's projection * view) from casters with these keys holds (never 0, the key of a
+// layer that holds nothing known).
+uint64_t ShadowKey(const float world[16], const std::vector<uint64_t>& casters) {
+    Hasher k;
+    k.Add(world, 16 * sizeof(float));
+    for (uint64_t c : casters) if (c) k.Word(c);
+    k.Word(casters.size());
+    return k.h ? k.h : 1;
+}
+
 // Positions only, for the depth passes: `to` takes a mesh from world space to the pass's clip space.
 void DrawDepth(VkCommandBuffer c, const std::vector<DrawItem>& items, const float to[16], bool masked = false) {
     for (const DrawItem& d : items) {
@@ -2687,7 +2734,18 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         }
         stamp("ray tracing structures");
     }
+    // shadow maps: a layer is drawn only when its light or a caster in it changed since it was last drawn (by any view); the keys of the
+    // layers drawn here are known once this frame is submitted, until then they hold nothing known
+    uint64_t drawnKeys[kShadowLayers] = {};
+    int drawnLayers = 0;
+    std::vector<uint64_t> casterKeys;
+    if (plan.layers) { casterKeys.reserve(opaque.size()); for (const DrawItem& d : opaque) casterKeys.push_back(CasterKey(d)); }
     for (int i = 0; i < plan.layers; ++i) {
+        const uint64_t key = ShadowKey(plan.world[i], casterKeys);
+        if (key == S.shadowKey[i]) { ++S.shadowLayersKept; continue; }
+        S.shadowKey[i] = 0;
+        drawnKeys[i] = key;
+        ++drawnLayers;
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowPipeline);
         DrawDepth(t.cmd, opaque, plan.world[i]);
@@ -2695,7 +2753,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         DrawDepth(t.cmd, opaque, plan.world[i], true);
         vkCmdEndRenderPass(t.cmd);
     }
-    if (plan.layers) stamp("shadow maps");
+    S.shadowLayersDrawn += uint64_t(drawnLayers);
+    if (drawnLayers) stamp("shadow maps");
     float viewProjection[16];
     Multiply(f.projection, f.view, viewProjection);
     auto prepass = [&](VkFramebuffer framebuffer, const std::vector<DrawItem>& list, bool farthest = false) {
@@ -2907,6 +2966,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     t.lastSubmit = ++S.submits;
     t.glSignalled = false;
     S.inFlight = true;
+    for (int i = 0; i < kShadowLayers; ++i) if (drawnKeys[i]) S.shadowKey[i] = drawnKeys[i];   // (frames after this one, of any view, read them)
     for (VkImage image : cleared) Written(image);   // (a frame given up before its submit leaves them to the next one)
     return true;
 }
@@ -3065,6 +3125,7 @@ void InteropClearTextures() {
     Idle();
     ForgetMaterials();
     ++S.content;
+    ++S.textureVersion;
     for (auto it = S.textures.begin(); it != S.textures.end();) {
         if (!it->first) { ++it; continue; }   // the white pixel stays
         DestroyTexture(it->second);
@@ -3245,6 +3306,7 @@ void InteropSetGpuTiming(bool on) {
     S.passTimes.clear();
     S.timedFrames = 0;
     S.timedTotal = 0.0;
+    S.shadowLayersDrawn = S.shadowLayersKept = 0;
     for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
 }
 
@@ -3266,6 +3328,11 @@ std::string InteropGpuTimes() {
         o << line;
         if (p.second.frames != S.timedFrames) o << "  (" << p.second.frames << " of the frames)";
         o << "\n";
+    }
+    if (S.shadowLayersDrawn + S.shadowLayersKept) {
+        snprintf(line, sizeof line, "shadow map layers: %llu drawn, %llu kept from an earlier frame (nothing in them had changed)\n",
+                 (unsigned long long)S.shadowLayersDrawn, (unsigned long long)S.shadowLayersKept);
+        o << line;
     }
     return o.str();
 }

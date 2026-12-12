@@ -55,7 +55,7 @@ normal maps and re-reading the scene.
 XsiVulkan mode.
 
 `Application.XsiVkRefresh()` re-reads the whole scene (also clears a renderer error).
-`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes. It also lists the GPU time of each pass (shadow maps, depth, occlusion, shading, glass, the last pass, post effects and so on), averaged over the frames rendered in between, from Vulkan timestamps; a frame that did not change is not rendered and is not counted.
+`Application.XsiVkStats()` run twice, around playback or editing, reports redraws per second and where the time goes. It also lists the GPU time of each pass (shadow maps, depth, occlusion, shading, glass, the last pass, post effects and so on), averaged over the frames rendered in between, from Vulkan timestamps; a frame that did not change is not rendered and is not counted. Below the times it says how many shadow map layers were drawn and how many were kept from an earlier frame.
 `Application.XsiVkTrace()` run twice logs selection and point movement, for diagnosis.
 `Application.XsiVkInstances()` returns what the view would draw for model instances, one line per mesh.
 `Application.XsiVkStale()` tells how many meshes in view differ from what Softimage has now (0 when up to date).
@@ -191,6 +191,8 @@ ground shadow.
 
 - **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
   ground shadow that darkens the background or HDR picture below the scene.
+  A map is drawn again only when its light or an object that casts into it changes, so orbiting a still scene costs no
+  shadow drawing.
 - **Ambient occlusion:** screen space.
 - **Bounce light:** ray traced (ray queries), traced at half resolution and filtered; replaces the ambient light, so it
   includes occlusion and the colour reflected by nearby surfaces.
