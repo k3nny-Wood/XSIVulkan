@@ -46,6 +46,10 @@ typedef struct __GLsync* GLsync;
 #define GL_STREAM_DRAW                   0x88E0
 #define GL_SYNC_GPU_COMMANDS_COMPLETE    0x9117
 #define GL_SYNC_FLUSH_COMMANDS_BIT       0x00000001
+#define GL_ALREADY_SIGNALED              0x911A
+#define GL_TIMEOUT_EXPIRED               0x911B
+#define GL_CONDITION_SATISFIED           0x911C
+#define GL_WAIT_FAILED                   0x911D
 
 // name, return type, parameters
 #define GL_API_LIST(X) \

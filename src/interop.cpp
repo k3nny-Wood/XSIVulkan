@@ -614,6 +614,44 @@ void DestroyHistory(History& h) {
 
 void FxDestroy(Target& t);
 
+// GL names belong to the context that made them. A target let go while another context is current (an evicted size, another pane) hands
+// its OpenGL objects here; they are deleted the next time their own context is current (ReleaseGlLeftovers, from InteropRender), instead
+// of staying for the rest of the session. (A context that is never current again keeps them, as before.)
+struct GlLeftovers {
+    HGLRC context{};
+    std::vector<GLuint> buffers, textures, memoryObjects, semaphores;
+    std::vector<GLsync> fences;
+    std::vector<void*> memory;   // pinned memory (VirtualAlloc) that OpenGL's buffers above still point at
+};
+std::vector<GlLeftovers> g_glLeftovers;
+
+GlLeftovers& GlLeftoversFor(HGLRC context) {
+    for (GlLeftovers& l : g_glLeftovers) if (l.context == context) return l;
+    g_glLeftovers.push_back({});
+    g_glLeftovers.back().context = context;
+    return g_glLeftovers.back();
+}
+
+void ReleaseGlLeftovers() {
+    const HGLRC current = wglGetCurrentContext();
+    for (size_t k = 0; k < g_glLeftovers.size(); ++k) {
+        GlLeftovers& l = g_glLeftovers[k];
+        if (!current || l.context != current) continue;
+        for (GLsync s : l.fences) if (glDeleteSync) glDeleteSync(s);
+        for (GLuint b : l.buffers) if (glDeleteBuffers) glDeleteBuffers(1, &b);
+        for (GLuint x : l.textures) glDeleteTextures(1, &x);
+        for (GLuint m : l.memoryObjects) glDeleteMemoryObjectsEXT(1, &m);
+        for (GLuint s : l.semaphores) glDeleteSemaphoresEXT(1, &s);
+        if (!l.memory.empty()) {
+            glFinish();   // OpenGL is done with the pinned pages before they go back
+            for (void* p : l.memory) VirtualFree(p, 0, MEM_RELEASE);
+        }
+        Trace("released OpenGL objects left by an evicted target (" + std::to_string(l.buffers.size() + l.textures.size()) + " buffers and textures)");
+        g_glLeftovers.erase(g_glLeftovers.begin() + ptrdiff_t(k));
+        --k;
+    }
+}
+
 void ReleasePinned(Target& t);
 void DestroyTarget(Target& t) {
     vkDeviceWaitIdle(S.device);
@@ -621,11 +659,15 @@ void DestroyTarget(Target& t) {
     for (auto& h : t.histories) DestroyHistory(h.second);
     t.histories.clear();
     if (t.fbResolve) vkDestroyFramebuffer(S.device, t.fbResolve, nullptr);
-    if (wglGetCurrentContext() == t.context) {   // GL names belong to their context; in any other one they are left alone
+    if (wglGetCurrentContext() == t.context) {   // GL names belong to their context; in any other one they wait for it (GlLeftovers)
         glFinish();
         for (Shared& s : t.img) { if (s.glTexture) glDeleteTextures(1, &s.glTexture); if (s.glMemory) glDeleteMemoryObjectsEXT(1, &s.glMemory); }
         if (t.glVkDone) glDeleteSemaphoresEXT(1, &t.glVkDone);
         if (t.glGlDone) glDeleteSemaphoresEXT(1, &t.glGlDone);
+    } else if (t.context) {
+        GlLeftovers& later = GlLeftoversFor(t.context);
+        for (Shared& s : t.img) { if (s.glTexture) later.textures.push_back(s.glTexture); if (s.glMemory) later.memoryObjects.push_back(s.glMemory); }
+        for (GLuint s : {t.glVkDone, t.glGlDone}) if (s) later.semaphores.push_back(s);
     }
     for (VkFramebuffer f : {t.framebuffer, t.fbDepth, t.fbOcclusion, t.fbBlur, t.fbMesh}) if (f) vkDestroyFramebuffer(S.device, f, nullptr);
     for (Shared* s : {&t.depth, &t.occlusion, &t.blurred, &t.lit, &t.reflect, &t.normals, &t.hostDepth}) DestroyImage(*s);
@@ -986,17 +1028,26 @@ bool CopyLag();
 // Pinned memory: the two buffer sets that take Vulkan's pictures are plain system memory (VirtualAlloc), which Vulkan imports as a host pointer
 // and OpenGL (GL_AMD_pinned_memory) takes as a pixel buffer: the card copies it up, the processor copies nothing. Any step failing leaves the
 // target on the ordinary copy; `why` says which.
+// (in another context than the target's, OpenGL's half is handed to GlLeftoversFor and freed when that context is current again)
 void ReleasePinned(Target& t) {
     const bool gl = wglGetCurrentContext() == t.context;
+    GlLeftovers* later = gl ? nullptr : &GlLeftoversFor(t.context);
+    bool glHeld = false;
     for (int set = 0; set < 2; ++set) {
-        if (t.pinFence[set] && gl && glDeleteSync) glDeleteSync(t.pinFence[set]);
+        if (t.pinFence[set]) { if (later) later->fences.push_back(t.pinFence[set]); else if (glDeleteSync) glDeleteSync(t.pinFence[set]); }
         t.pinFence[set] = nullptr;
         for (int i = 0; i < 2; ++i) {
-            if (t.pinBuffer[set][i] && gl && glDeleteBuffers) glDeleteBuffers(1, &t.pinBuffer[set][i]);
-            const bool glDone = !t.pinBuffer[set][i] || gl;   // (memory the card side still holds is not freed)
+            if (t.pinBuffer[set][i]) {
+                if (later) later->buffers.push_back(t.pinBuffer[set][i]);
+                else if (glDeleteBuffers) { glDeleteBuffers(1, &t.pinBuffer[set][i]); glHeld = true; }
+            }
+            const bool glOwns = later && t.pinBuffer[set][i];   // (memory OpenGL still holds is freed with its buffer)
             t.pinBuffer[set][i] = 0;
             DestroyBuffer(t.readback[set][i]);
-            if (t.pinMemory[set][i] && glDone) VirtualFree(t.pinMemory[set][i], 0, MEM_RELEASE);
+            if (t.pinMemory[set][i]) {
+                if (glOwns) later->memory.push_back(t.pinMemory[set][i]);
+                else { if (glHeld) { glFinish(); glHeld = false; } VirtualFree(t.pinMemory[set][i], 0, MEM_RELEASE); }
+            }
             t.pinMemory[set][i] = nullptr;
         }
     }
@@ -2554,6 +2605,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; region.imageExtent = {uint32_t(t.w), uint32_t(t.h), 1};
             vkCmdCopyImageToBuffer(t.cmd, t.img[i].image, VK_IMAGE_LAYOUT_GENERAL, t.readback[t.writeSet][i].buffer, 1, &region);
         }
+        // the copies are made visible to the host before the fence: the processor (or OpenGL, through pinned memory) reads them next
+        VkMemoryBarrier toHost{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; toHost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(t.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     }
     VKCHECK(vkEndCommandBuffer(t.cmd));
     // OpenGL reads both shared images (colour and depth) until it signals; the depth is written by an early pass (fragment tests), well before
@@ -2766,6 +2821,7 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
     if (f.width < 1 || f.height < 1) return true;
     if (!InitVulkan(err)) return false;
     GlStateGuard guard;
+    ReleaseGlLeftovers();   // what targets of this context left behind while another context was current
     glActiveTexture(GL_TEXTURE0);
     const GLuint prog = CompositeProgram(err);
     if (!prog) return false;
@@ -2785,7 +2841,11 @@ bool InteropRender(const ViewFrame& f, const std::vector<DrawItem>& items, std::
         if (hostCopy) {
             t->lastWritten = t->writeSet;
             if (t->pinned && t->pinFence[t->writeSet]) {   // OpenGL must be done reading this set (the picture before the last one) before Vulkan writes it again
-                glClientWaitSync(t->pinFence[t->writeSet], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                const GLenum waited = glClientWaitSync(t->pinFence[t->writeSet], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+                if (waited != GL_ALREADY_SIGNALED && waited != GL_CONDITION_SATISFIED) {   // timed out or failed: OpenGL may still be reading
+                    Trace(std::string("pinned memory: OpenGL's fence ") + (waited == GL_TIMEOUT_EXPIRED ? "timed out" : "failed") + ", finishing OpenGL before Vulkan writes the set");
+                    glFinish();
+                }
                 glDeleteSync(t->pinFence[t->writeSet]);
                 t->pinFence[t->writeSet] = nullptr;
             }
@@ -2870,6 +2930,7 @@ void InteropShutdown() {
         vkDeviceWaitIdle(S.device);
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
+        ReleaseGlLeftovers();
         InteropClearMeshes();
         DestroyBuffer(S.white);
         DestroyBuffer(S.volumeData);
