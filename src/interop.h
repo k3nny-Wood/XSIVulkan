@@ -67,6 +67,9 @@ struct ViewFrame {
     int bounceRays;        // ray traced bounce light: rays per half-resolution pixel (replaces the ambient light)
     float bounceStrength;
     int skyShadows;        // the environment's bright parts cast ray traced shadows: how many lights they become, 0 off
+    // 1: the traced bounce light and sky shadows are denoised: averaged over the view's last frames (each point found where
+    // it was) and filtered across the picture, so they look settled while the view or objects move
+    int denoise = 0;
     int reflectionRays;    // ray traced reflections on PBR surfaces: rays per rough pixel (instead of the screen space ones)
     int smoothReflections; // 1: the traced reflections of rough surfaces are blended with their neighbours'
     int refraction;        // 1: surfaces with `transmission` show what is behind them, bent (0: they are drawn opaque)

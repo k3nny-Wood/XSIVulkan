@@ -1542,6 +1542,23 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     Check(at(0.0f, nearY).c[0] < byWall.c[0] - 10, "its strength can be turned down");
     f.bounceRays = 0; draw({ground, lamp});
     Check(Near(at(0.0f, nearY), 30, 30, 30), "switched off it is the plain level again");
+    {   // denoised (few rays, the view moving a little each frame): the same light, with less grain
+        f.bounceRays = 2;
+        auto grain = [&](int frames) {
+            for (int i = 0; i < frames; ++i) { f.view[12] = 0.0005f * float(i); draw({ground, lamp}); }
+            float rough = 0.0f;
+            for (float x = -0.4f; x <= 0.4f; x += 0.01f) rough += float(abs(int(at(x, nearY).c[0]) - int(at(x + 0.005f, nearY).c[0])));
+            return rough;
+        };
+        const float blurred = grain(1);
+        f.denoise = 1;
+        const float calm = grain(12);
+        const Px settled = at(0.0f, nearY);
+        printf("bounce light grain %.0f blurred, %.0f denoised\n", blurred, calm);
+        Check(settled.c[0] > settled.c[1] + 30, "denoised, the red wall's light still bounces onto the floor");
+        Check(calm <= blurred, "with no more grain than the blur alone");
+        f.denoise = 0; f.bounceRays = 0; f.view[12] = 0.0f;
+    }
 
     const float high[4][3] = {{-1, 1.2f, -0.8f}, {1, 1.2f, -0.8f}, {1, 2.0f, -0.8f}, {-1, 2.0f, -0.8f}};
     quad(62, high, 0, 0, 1);
