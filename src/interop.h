@@ -87,8 +87,8 @@ struct ViewFrame {
     std::vector<SceneLight> lights;
     // a still view is refined: frames are averaged while nothing changes, up to this many (0 or 1: off). viewKey tells
     // views apart, each keeping its own average.
-    int refineSamples;
     unsigned long long viewKey;
+    int refineSamples;
     // temporal anti-aliasing (0: off): a frame that is not part of a still view's average is shifted by a part of a pixel (another part
     // each frame) and blended into the view's own average, moved to where the camera now sees it. FXAA is left out of such a frame.
     int temporalAA = 0;
@@ -112,6 +112,9 @@ struct ViewFrame {
     // much darker there.
     int lightCulling = 1;
     float lightCutoff = 0.001f;
+    // (fills what would be padding at the end. A frame holds a std::vector, so a copy no longer carries padding bytes, yet
+    // Signature in interop.cpp hashes the frame's bytes: keep the struct free of padding; interop_test checks it)
+    int unusedPadding[2] = {0, 0};
 };
 
 // What a debug view shows (ViewFrame::debugView).

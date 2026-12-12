@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <cstddef>
 #include <vector>
 
 typedef void(APIENTRY* GenFn)(GLsizei, GLuint*);
@@ -409,19 +411,26 @@ static void InstanceChecks(unsigned fbo, BindFn bindF) {
     f.occlusion = 0; f.shadowLights = 0;
     f.temporalAA = 1; alike("with temporal anti-aliasing (its unshifted depth too)");
     f.temporalAA = 0;
-    {   // motion blur: each instance from its place to its later one
+    {   // motion blur: each instance from its place to its later one, in a perspective view (an orthographic one has no motion blur)
+        const ViewFrame orthographic = f;
+        std::memset(f.projection, 0, sizeof f.projection);
+        f.projection[0] = f.projection[5] = 1.0f; f.projection[10] = -1.002f; f.projection[11] = -1.0f; f.projection[14] = -0.2002f;
+        f.view[14] = -2.0f;
+        // the middle instance covers x -0.095 .. 0.095 on screen, and 0.088 .. 0.278 later: 0.15 is passed over, a red streak on grey
         draw(together);
-        const Px before = at(0.2f, 0.0f);
+        const Px before = at(0.15f, 0.0f);
         f.motionBlur = 2.0f; f.motionLongest = 400.0f; f.motionSamples = 24; f.motionPosition = 1.0f;
         std::memcpy(f.viewLater, f.view, sizeof f.viewLater);
         InteropSetInstances(7, places, later, n);
         for (int k = 0; k < n; ++k) { DrawItem& d = separate[1 + k]; d.moving = true; mul(model, &later[k * 16], d.modelLater); }
         draw(together);
-        Check(at(0.2f, 0.0f).c[0] > before.c[0] + 25, "instances that move streak along their movement");
+        const Px streak = at(0.15f, 0.0f);
+        Check(int(streak.c[0]) - int(streak.c[1]) > int(before.c[0]) - int(before.c[1]) + 25, "instances that move streak along their movement");
         alike("as the items they stand for do");
         f.motionBlur = 0.0f;
         for (int k = 0; k < n; ++k) separate[1 + k].moving = false;
         InteropSetInstances(7, places, nullptr, n);
+        f = orthographic;
     }
     if (InteropHasRayTracing()) {   // bounce light: the instances are in the ray tracing scene one by one
         f.bounceRays = 8; f.bounceStrength = 1.0f;
@@ -1788,7 +1797,8 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         const Px rim = at(-0.675f, 0.0f);
         printf("shadow by rays: rim of a 20 degree light %d (30 shadowed .. 110 lit)\n", int(rim.c[0]));
         Check(rim.c[0] > 45 && rim.c[0] < 95, "a large light gives a soft edge");
-        Check(Near(at(-0.3f, 0.0f), 30, 30, 30) && Near(at(0.6f, 0.0f), 110, 110, 110), "inside and far outside it stays as it was");
+        // (the shadow lies over x -0.675 .. -0.075 and the blocker itself over -0.3 .. 0.3: inside, away from both edges, is -0.45)
+        Check(Near(at(-0.45f, 0.0f), 30, 30, 30) && Near(at(0.6f, 0.0f), 110, 110, 110), "inside and far outside it stays as it was");
         // an alpha masked blocker whose picture is cut out everywhere (its corners have uv 0, 0) casts none
         const uint8_t clear_[4] = {255, 255, 255, 0}, solid[4] = {255, 255, 255, 255};
         Check(InteropSetTexture(90, clear_, 1, 1, err) && InteropSetTexture(91, solid, 1, 1, err), "cut out pictures upload");
@@ -2240,7 +2250,24 @@ static void MatchChecks(unsigned fbo, BindFn bindF) {
     printf("match checks done\n");
 }
 
+// A ViewFrame holds a std::vector, so a copy carries its members but not padding bytes between them, while the frame's bytes are
+// hashed to tell whether a still view's average or the temporal one carries on (Signature, TemporalSettings): any padding would
+// start them over at random. Two frames copied into differently filled memory must agree in every byte but the vector's.
+static void CheckFramePadding() {
+    alignas(ViewFrame) unsigned char a[sizeof(ViewFrame)], b[sizeof(ViewFrame)];
+    std::memset(a, 0xAA, sizeof a); std::memset(b, 0x55, sizeof b);
+    ViewFrame* first = new (a) ViewFrame{};
+    ViewFrame* copy = new (b) ViewFrame(*first);
+    const size_t lo = offsetof(ViewFrame, lights), hi = lo + sizeof first->lights;
+    int differ = 0;
+    for (size_t i = 0; i < sizeof(ViewFrame); ++i) if ((i < lo || i >= hi) && a[i] != b[i]) ++differ;
+    if (differ) printf("  ViewFrame has %d padding bytes: fill them with members\n", differ);
+    Check(differ == 0, "a copied frame has the same bytes (ViewFrame has no padding)");
+    copy->~ViewFrame(); first->~ViewFrame();
+}
+
 int main(int argc, char** argv) {
+    CheckFramePadding();
     int frames = 300;
     bool validate = true;   // the Khronos layer with synchronization validation, where the Vulkan SDK installed it (--no-validation: off)
     for (int i = 1; i + 1 < argc; ++i) if (!strcmp(argv[i], "--frames")) frames = atoi(argv[i + 1]);
