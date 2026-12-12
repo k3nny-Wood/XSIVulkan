@@ -82,7 +82,7 @@ const VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;   // Vulkan's own depth test
 
 struct Shared { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; GLuint glMemory = 0, glTexture = 0; };
 
-struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; };
+struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped = nullptr; VkDeviceSize capacity = 0; VkBufferUsageFlags usage = 0; };   // usage: as made by Fill (0: made elsewhere)
 
 struct Structure { VkAccelerationStructureKHR handle{}; Buffer storage, scratch; uint64_t address = 0, version = 0; unsigned long long lastUse = 0; };   // lastUse: S.frame of the last frame that traced it
 
@@ -201,7 +201,10 @@ struct State {
     bool wantsMore = false;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, Structure> parts;   // by mesh, first index, index count
     // structures no longer used, freed once no frame submitted before they were let go can still be running (another view's included)
-    std::vector<std::pair<uint64_t, Structure>> retired;   // (S.submits when let go, the structure)
+    struct Retired { uint64_t serial = 0; Structure structure; Buffer buffer; };   // serial: S.submits when let go
+    std::vector<Retired> retired;
+    std::vector<Buffer> spare;   // host-visible buffers Fill made, let go and finished with: a mesh edit takes one instead of allocating
+    VkDeviceSize spareBytes = 0;
     uint64_t submits = 0;   // fenced frame submits so far
     uint64_t meshVersion = 0;
     Shared shadowMaps;   // an array of depth layers; its view covers all of them
@@ -793,16 +796,85 @@ void DestroyBuffer(Buffer& b) {
     b = Buffer{};
 }
 
+bool Refill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err);
 // Vertex colours: a mesh without its own colours reads white from one shared buffer (grown by the calls that change meshes).
 bool EnsureWhite(uint32_t vertices, std::string& err) {
     if (VkDeviceSize(vertices) * 4 <= S.white.capacity && S.white.buffer) return true;
     const uint32_t count = (std::max)(vertices, 4096u) * 2;
     std::vector<uint8_t> ones(size_t(count) * 4, 255);
-    return Fill(S.white, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, ones.data(), ones.size(), err);
+    return Refill(S.white, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, ones.data(), ones.size(), err);
 }
 VkBuffer VertexColours(const Mesh& m) { return m.coloured && m.colourCount == m.vertexCount ? m.colours.buffer : S.white.buffer; }
 
-void FreeRetired(bool everything);
+// Lifetimes past the frames in flight. Each view target waits only for its own fence, and frames of other views may still read a mesh's
+// buffers or trace through a structure, so what is let go waits in S.retired until no frame submitted before it was let go can still be
+// running (a target records only after its previous frame is over, so at most its last submit is pending). Buffers Fill made go to
+// S.spare once finished, for the next mesh edit to reuse: an edited mesh is written into another buffer while the frames before it read the
+// old one (no vkQueueWaitIdle), and after the first edits that costs no allocation.
+constexpr VkDeviceSize kSpareBytes = VkDeviceSize(256) << 20;   // what S.spare may hold; beyond it buffers are freed
+
+void RetireStructure(Structure& a) {
+    if (a.handle || a.storage.buffer || a.scratch.buffer) { State::Retired r; r.serial = S.submits; r.structure = a; S.retired.push_back(r); }
+    a = Structure{};
+}
+
+void RetireBuffer(Buffer& b) {
+    if (b.buffer || b.memory) { State::Retired r; r.serial = S.submits; r.buffer = b; S.retired.push_back(r); }
+    b = Buffer{};
+}
+
+void KeepSpare(Buffer& b) {
+    if (b.mapped && b.usage && S.spareBytes + b.capacity <= kSpareBytes) { S.spareBytes += b.capacity; S.spare.push_back(b); b = Buffer{}; }
+    else DestroyBuffer(b);
+}
+
+// a finished buffer Fill made with this usage, big enough and not much bigger (the smallest that fits)
+bool TakeSpare(Buffer& b, VkBufferUsageFlags usage, VkDeviceSize size) {
+    if (S.rays && (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT)))
+        usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;   // (as Fill makes them)
+    size_t best = S.spare.size();
+    for (size_t i = 0; i < S.spare.size(); ++i) {
+        const Buffer& c = S.spare[i];
+        if (c.usage != usage || c.capacity < size || c.capacity > size * 2 + (VkDeviceSize(64) << 10)) continue;
+        if (best == S.spare.size() || c.capacity < S.spare[best].capacity) best = i;
+    }
+    if (best == S.spare.size()) return false;
+    b = S.spare[best];
+    S.spareBytes -= b.capacity;
+    S.spare.erase(S.spare.begin() + ptrdiff_t(best));
+    return true;
+}
+
+// `everything`: the queue is known to be idle
+void FreeRetired(bool everything) {
+    if (S.retired.empty()) return;
+    uint64_t pendingFrom = UINT64_MAX;   // the earliest submit that may still be running
+    if (!everything)
+        for (const auto& t : S.targets)
+            if (t->fence && t->lastSubmit && vkGetFenceStatus(S.device, t->fence) != VK_SUCCESS) pendingFrom = (std::min)(pendingFrom, t->lastSubmit);
+    size_t kept = 0;
+    for (State::Retired& r : S.retired) {
+        if (everything || r.serial < pendingFrom) { DestroyStructure(r.structure); KeepSpare(r.buffer); }
+        else S.retired[kept++] = r;
+    }
+    S.retired.resize(kept);
+}
+
+void FreeSpare() {
+    for (Buffer& b : S.spare) DestroyBuffer(b);
+    S.spare.clear();
+    S.spareBytes = 0;
+}
+
+// Fill for a buffer that frames in flight may read (meshes, their colours, the shared white): the new contents go into another buffer
+// and the old one is retired, instead of draining the queue first.
+bool Refill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize size, std::string& err) {
+    if (!S.inFlight) return Fill(b, usage, data, size, err);   // (nothing is running: in place)
+    RetireBuffer(b);
+    TakeSpare(b, usage, size);
+    return Fill(b, usage, data, size, err);
+}
+
 // Waits until the GPU has finished reading mesh buffers, so they can be changed or freed.
 void Idle() {
     if (S.inFlight) { vkQueueWaitIdle(S.queue); S.inFlight = false; }
@@ -840,6 +912,7 @@ bool Fill(Buffer& b, VkBufferUsageFlags usage, const void* data, VkDeviceSize si
         VKCHECK(vkBindBufferMemory(S.device, b.buffer, b.memory, 0));
         VKCHECK(vkMapMemory(S.device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
         b.capacity = size;
+        b.usage = usage;
     }
     std::memcpy(b.mapped, data, size_t(size));
     return true;
@@ -2653,18 +2726,18 @@ bool SkipVulkan(Target& t, std::string& err) {
 bool InteropSetMesh(uint32_t id, const float* vertices, uint32_t vertexCount, const uint32_t* indices, uint32_t indexCount, std::string& err) {
     ++S.content;
     if (!InitVulkan(err)) return false;
-    Idle();
+    // (no Idle: frames still running read the old buffers, which Refill retires; the new contents go into other ones)
     if (indices) for (uint32_t i = 0; i < indexCount; ++i) if (indices[i] >= vertexCount) { err = "a triangle index is out of range"; return false; }
     Mesh& m = S.meshes[id];
     if (!vertexCount) { m.indexCount = 0; return true; }
     if (!indices && vertexCount != m.vertexCount) { err = "the vertex count changed without new triangles"; return false; }
     for (int k = 0; k < 3; ++k) m.low[k] = m.high[k] = vertices[k];
     for (uint32_t i = 1; i < vertexCount; ++i) for (int k = 0; k < 3; ++k) { m.low[k] = (std::min)(m.low[k], vertices[i * 8 + k]); m.high[k] = (std::max)(m.high[k], vertices[i * 8 + k]); }
-    if (!Fill(m.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, VkDeviceSize(vertexCount) * 8 * sizeof(float), err) || !EnsureWhite(vertexCount, err)) { m.indexCount = 0; return false; }
+    if (!Refill(m.vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, vertices, VkDeviceSize(vertexCount) * 8 * sizeof(float), err) || !EnsureWhite(vertexCount, err)) { m.indexCount = 0; return false; }
     m.vertexCount = vertexCount;
     m.version = ++S.meshVersion;
     if (indices) {
-        if (indexCount && !Fill(m.indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices, VkDeviceSize(indexCount) * sizeof(uint32_t), err)) { m.indexCount = 0; return false; }
+        if (indexCount && !Refill(m.indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, indices, VkDeviceSize(indexCount) * sizeof(uint32_t), err)) { m.indexCount = 0; return false; }
         m.indexCount = indexCount;
     }
     return true;
@@ -2706,8 +2779,7 @@ bool InteropSetMeshColours(uint32_t id, const uint8_t* rgba, uint32_t vertexCoun
     if (!rgba || !vertexCount) { if (!m.coloured) return true; ++S.content; m.coloured = false; return true; }
     if (!InitVulkan(err)) return false;
     ++S.content;
-    Idle();
-    if (!Fill(m.colours, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, rgba, VkDeviceSize(vertexCount) * 4, err)) { m.coloured = false; return false; }
+    if (!Refill(m.colours, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, rgba, VkDeviceSize(vertexCount) * 4, err)) { m.coloured = false; return false; }
     m.colourCount = vertexCount; m.coloured = true;
     return true;
 }
@@ -2748,13 +2820,13 @@ void InteropSetVolumes(const std::vector<VolumeItem>& volumes) {
 void InteropRemoveMesh(uint32_t id) {
     const auto found = S.meshes.find(id);
     if (found == S.meshes.end()) return;
-    Idle();
-    DestroyBuffer(found->second.vertices);
-    DestroyBuffer(found->second.indices);
-    DestroyBuffer(found->second.colours);
+    // (no Idle: what frames still running may read is retired, and freed when they are over)
+    RetireBuffer(found->second.vertices);
+    RetireBuffer(found->second.indices);
+    RetireBuffer(found->second.colours);
     for (auto it = S.parts.begin(); it != S.parts.end();) {
         if (std::get<0>(it->first) != id) { ++it; continue; }
-        DestroyStructure(it->second);
+        RetireStructure(it->second);
         it = S.parts.erase(it);
     }
     S.meshes.erase(found);
@@ -2768,7 +2840,11 @@ int InteropSkippedFrames() { return g_skipped; }
 
 void InteropClearMeshes() {
     while (!S.meshes.empty()) InteropRemoveMesh(S.meshes.begin()->first);
-    if (S.device) FreeGpuWork();
+    if (S.device) {
+        FreeGpuWork();
+        Idle();        // a new scene: one wait, then what the old one left is freed rather than kept for reuse
+        FreeSpare();
+    }
 }
 
 bool InteropSetTexture(uint32_t id, const uint8_t* rgba, int width, int height, std::string& err) {
@@ -2940,8 +3016,7 @@ void InteropShutdown() {
         for (auto& t : S.targets) DestroyTarget(*t);
         S.targets.clear();
         ReleaseGlLeftovers();
-        FreeRetired(true);
-        InteropClearMeshes();
+        InteropClearMeshes();   // (frees what was retired, and the spare buffers)
         DestroyBuffer(S.white);
         DestroyBuffer(S.volumeData);
         DestroyGpuSplit();

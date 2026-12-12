@@ -42,31 +42,6 @@ void DestroyStructure(Structure& a) {
     a = Structure{};
 }
 
-// A structure that a frame still in flight may trace through (another view's TLAS points at it) is not destroyed at once: it waits in
-// S.retired until every frame submitted before it was let go has finished. Each target waits only for its own fence, so without this a
-// view growing a shared structure freed it under another view's running frame.
-void RetireStructure(Structure& a) {
-    if (a.handle || a.storage.buffer || a.scratch.buffer) S.retired.emplace_back(S.submits, a);
-    a = Structure{};
-}
-
-// Frees what no running frame can use: a structure let go at serial r is safe when no target has a frame pending that was submitted at
-// or before r (a target records only after its previous frame is over, so at most its last submit is pending). `everything`: the queue
-// is known to be idle.
-void FreeRetired(bool everything) {
-    if (S.retired.empty()) return;
-    uint64_t pendingFrom = UINT64_MAX;   // the earliest submit that may still be running
-    if (!everything)
-        for (const auto& t : S.targets)
-            if (t->fence && t->lastSubmit && vkGetFenceStatus(S.device, t->fence) != VK_SUCCESS) pendingFrom = (std::min)(pendingFrom, t->lastSubmit);
-    size_t kept = 0;
-    for (auto& r : S.retired) {
-        if (everything || r.first < pendingFrom) DestroyStructure(r.second);
-        else S.retired[kept++] = r;
-    }
-    S.retired.resize(kept);
-}
-
 // Lets go of the mesh parts no view traces any more: a part whose mesh is gone, one left behind by a change of the mesh (a part is
 // rebuilt before any use once its version is old, so after a round of the views, `views` frames, nobody needed it: a re-split or new
 // clusters moved the ranges), and one not traced for a long while.
