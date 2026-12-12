@@ -1899,6 +1899,7 @@ int main(int argc, char** argv) {
     }
 
     double totalMs = 0; int stale = 0, shape = 0, occlusion = 0, background = 0, state = 0;
+    InteropSetGpuTiming(true);   // timestamps after each pass, through every check below (the validation layer sees them too)
     for (int n = 0; n < frames; ++n) {
         const int s = (n / 10) % 3, w = sizes[s][0], h = sizes[s][1];   // changes size, as resizing / four views do
         bindF(GL_FRAMEBUFFER, fbo[s]);
@@ -1955,6 +1956,22 @@ int main(int argc, char** argv) {
     LayerChecks(fbo[0], bindF);
     VertexColourChecks(fbo[0], bindF);
     VolumeChecks(fbo[0], bindF);
+    {   // XsiVkStats' GPU times: every rendered frame was timed (unless the queue has no timestamps)
+        const std::string times = InteropGpuTimes();
+        printf("%s", times.c_str());
+        Check(times.find("no timestamps") != std::string::npos || times.find("GPU time per pass, average") == 0, "GPU timing reports the passes");
+        InteropSetGpuTiming(false);
+    }
+    {   // the lighter frame while the view moves
+        ViewFrame f{};
+        f.width = 1001; f.height = 37; f.bounceRays = 2; f.reflectionRays = 1; f.refractionRays = 1; f.skyShadows = 4; f.smoothReflections = 1; f.refineSamples = 64;
+        ViewFrame half = f;
+        InteropLowerForMotion(half, 50, false);
+        Check(half.width == 501 && half.height == 19 && half.bounceRays == 2 && half.refineSamples == 64, "moving: half the resolution, rays kept");
+        InteropLowerForMotion(f, 10, true);
+        Check(f.width == 250 && f.height == 9 && !f.bounceRays && !f.reflectionRays && !f.refractionRays && !f.skyShadows && !f.smoothReflections && !f.refineSamples,
+              "moving: at least a quarter of the resolution, no rays or refinement");
+    }
     InteropShutdown();
     printf("%s\n", InteropValidationNote().c_str());
     std::vector<std::string> said;
