@@ -117,6 +117,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float contact[4], sun[4];
     float debug[4];   // x: the debug view (ViewFrame::debugView), 0 none
     float denoise[4]; // y: the bounce light's rays turned this frame (ViewFrame::denoise)
+    float shadowRays[4];   // lights shadowed by rays: rays to each, tan of half a light's size, how far they turn this frame
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
@@ -300,6 +301,8 @@ struct State {
     int handoffSupport[kHandoffs] = {};   // whether the format can be shared or copied here: 0 not asked yet, 1 yes, -1 no (handoffWhy)
     std::string handoffWhy[kHandoffs];
     std::string handoffNote;   // the format the last frame was handed over in, and why (InteropColourNote)
+    VkPipelineLayout meshRayLayout{};   // the shading pass with the ray tracing set: lights shadowed by rays
+    VkPipeline rayShadowPipeline{}, rayShadowScatterPipeline{};
     unsigned long long content = 1;   // moves on when anything handed to the renderer changes
     int refined = 0;
     bool wantsMore = false;
@@ -738,6 +741,11 @@ bool InitVulkan(std::string& err) {
         const VkDescriptorSetLayout rayed[3] = {S.postLayout, S.lightLayout, S.rayLayout};
         pl.setLayoutCount = 3; pl.pSetLayouts = rayed;
         VKCHECK(vkCreatePipelineLayout(S.device, &pl, nullptr, &S.rayPipelineLayout));
+        // (as S.layout for the first two, push constants too; an instanced item's places at set 3, as the ray set takes set 2)
+        const VkDescriptorSetLayout shaded[4] = {S.setLayout, S.lightLayout, S.rayLayout, S.placeLayout};
+        pl.setLayoutCount = 4; pl.pSetLayouts = shaded; pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &range;
+        VKCHECK(vkCreatePipelineLayout(S.device, &pl, nullptr, &S.meshRayLayout));
+        pl.setLayoutCount = 3;
     }
 
     //                    vertex shader        fragment shader      layout                 pass             vertices colours depth bias
@@ -756,7 +764,9 @@ bool InitVulkan(std::string& err) {
     for (const PipelineSpec& spec : specs) if (!BuildPipeline(spec, err)) return false;
     if (!BuildPipeline({Code(k_velocity_vert), Code(k_velocity_frag), S.layout, S.velocityPass, true, 1, DepthWrite, false, &S.velocityPipeline, true}, err)) return false;
     if (S.rays) {
-        const PipelineSpec traced[8] = {
+        const PipelineSpec traced[10] = {
+            {Code(k_mesh_vert),       Code(k_mesh_rt_frag),  S.meshRayLayout,      S.meshPass,      true, 4, DepthTest, false, &S.rayShadowPipeline},
+            {Code(k_mesh_vert),       Code(k_mesh_rt_frag),  S.meshRayLayout,      S.meshScatterPass, true, 7, DepthTest, false, &S.rayShadowScatterPipeline},
             {Code(k_fullscreen_vert), Code(k_rtgi_frag),     S.rayPipelineLayout,  S.bouncePass, false, 1, DepthNone, false, &S.bouncePipeline},
             {Code(k_fullscreen_vert), Code(k_giblur1_frag),  S.postPipelineLayout, S.bouncePass, false, 1, DepthNone, false, &S.blurPipeline1},
             {Code(k_fullscreen_vert), Code(k_giblur2_frag),  S.postPipelineLayout, S.bouncePass, false, 1, DepthNone, false, &S.blurPipeline2},
@@ -2412,9 +2422,16 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     block.shadowing[0] = (std::max)(f.shadowSoftness, 0.0f); block.shadowing[1] = f.shadowStrength; block.shadowing[2] = float(kShadowSize);
     block.exposure[2] = f.showBackground && lit && f.projection[15] < 0.5f ? 1.0f : 0.0f;   // an orthographic view has no sky to look at
     const float reach = radius * (f.groundShadow ? 2.0f : 1.05f);   // shadows on the ground fall outside the scene itself
+    // shadows by rays instead: the shadow casting lights take no maps (and a point light takes no more room than any other)
+    const bool traced = S.rays && f.rayShadows;
+    if (traced) {
+        block.shadowRays[0] = float((std::min)((std::max)(f.rayShadowRays, 1), 16));
+        block.shadowRays[1] = std::tan((std::min)((std::max)(f.rayShadowSize, 0.0f), 90.0f) * 0.5f * 3.14159265f / 180.0f);
+    }
     int casting = 0;
     for (int i = 0; i < count && casting < f.shadowLights && !items.empty(); ++i) {
         const SceneLight& in = f.lights[i];
+        if (traced) { block.lights[i].color[3] = -2.0f; ++casting; continue; }
         const int layers = in.type == 0 ? 6 : 1;
         if (plan.layers + layers > kShadowLayers) continue;
         float direction[3] = {in.direction[0], in.direction[1], in.direction[2]};
@@ -2562,7 +2579,8 @@ template <class Draw> void DrawBoth(VkCommandBuffer c, VkPipeline pipeline, cons
     const auto variant = S.placed.find(pipeline);
     if (!placed || variant == S.placed.end() || !S.placeSet) return;
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, variant->second);
-    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 2, 1, &S.placeSet, 0, nullptr);
+    const bool traced = pipeline == S.rayShadowPipeline || pipeline == S.rayShadowScatterPipeline;   // (their places are at set 3)
+    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, traced ? S.meshRayLayout : S.layout, traced ? 3 : 2, 1, &S.placeSet, 0, nullptr);
     for (size_t k = 0; k < list.size(); ++k) if (list[k]->instances) draw(k);
 }
 
@@ -3137,7 +3155,10 @@ bool EnsurePlaced(std::string& err) {
     const ShaderCode placed = Code(k_mesh_placed_vert);
     //                     vertex shader                fragment shader              layout    pass               vertices colours depth bias        stands in for
     struct Variant { PipelineSpec spec; VkPipeline of; };
-    const Variant variants[10] = {
+    const ShaderCode placedRays = Code(k_mesh_placed_rt_vert);
+    const Variant variants[12] = {
+        {{placedRays,                   Code(k_mesh_rt_frag),        S.meshRayLayout, S.meshPass,        true, 4, DepthTest, false, nullptr}, S.rayShadowPipeline},
+        {{placedRays,                   Code(k_mesh_rt_frag),        S.meshRayLayout, S.meshScatterPass, true, 7, DepthTest, false, nullptr}, S.rayShadowScatterPipeline},
         {{placed,                       {},                          S.layout, S.depthPass,       true, 0, DepthFarthest, false, nullptr}, S.backPipeline},
         {{placed,                       Code(k_mesh_frag),           S.layout, S.meshScatterPass, true, 7, DepthTest,     false, nullptr}, S.meshScatterPipeline},
         {{placed,                       Code(k_mesh_frag),           S.layout, S.meshPass,        true, 4, DepthTest,     false, nullptr}, S.pipeline},
@@ -3215,6 +3236,11 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     ShadowPlan plan;
     FillScene(f, items, lights, plan);
     lights.skyInfo[3] = float(sample);
+    // lights shadowed by rays (FillScene): while temporal anti-aliasing blends the frames their rays turn from frame to frame (a refined
+    // still view's frames turn them already, see noise() in scene.glsl)
+    bool rayShadows = false;
+    for (int i = 0; i < int(lights.info[2]); ++i) rayShadows = rayShadows || lights.lights[i].color[3] < -1.5f;
+    if (rayShadows && taa) lights.shadowRays[2] = std::fmod(float(S.frame % 4096u) * 0.7548777f, 1.0f);
     const bool bounce = S.rays && f.bounceRays > 0 && !items.empty(), mirrors = S.rays && f.reflectionRays > 0 && !items.empty();
     const bool skyShadows = S.rays && f.skyShadows > 0 && !items.empty() && S.environmentLevels > 0 && S.skyLampCount > 0;
     const bool around = bounce || skyShadows;   // the pass that traces what surrounds each point
@@ -3412,7 +3438,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     far_.depthStencil.depth = 1.0f;
     bool rays = false;
     stamp("frame start: mesh uploads, image clears");
-    if (around || mirrors || bent) {
+    if (around || mirrors || bent || rayShadows) {
         if (!PrepareRays(t, items, glass, rays, err)) return false;
         if (!rays) {   // nothing to trace against: the block was already written for rays, so say there are none
             std::memset(static_cast<char*>(t.lightBuffer.mapped) + offsetof(LightBlock, trace), 0, sizeof lights.trace);
@@ -3562,9 +3588,13 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VkClearValue clear[8] = {};
     clear[3].color.float32[0] = 1.0f;   // far depth for the host
     clear[7].depthStencil.depth = 1.0f;
-    // the meshes of a list, with their materials; `numbers` are their places among all items (for the extra values)
+    // the meshes of a list, with their materials; `numbers` are their places among all items (for the extra values). With lights
+    // shadowed by rays the shading pipelines trace them, with the ray tracing set as well.
+    const bool shadowRays = rays && rayShadows;
+    const VkPipelineLayout shading = shadowRays ? S.meshRayLayout : S.layout;
     auto shade = [&](const std::vector<const DrawItem*>& list, const std::vector<uint32_t>& numbers, VkPipeline pipeline) {
-        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 1, 1, &t.lightSet, 0, nullptr);
+        vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shading, 1, 1, &t.lightSet, 0, nullptr);
+        if (shadowRays) vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shading, 2, 1, &t.raySet, 0, nullptr);
         DrawBoth(t.cmd, pipeline, list, [&](size_t k) {   // (an instanced item's number comes with its places)
             const DrawItem& d = *list[k];
             const auto found = S.meshes.find(d.mesh);
@@ -3582,7 +3612,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap, d.alphaMap ? d.alphaMap : d.texture,
                                                        d.mask, d.textureB, d.normalB, d.roughnessB});
             if (!maps) return;
-            vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
+            vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shading, 0, 1, &maps, 0, nullptr);
             if (d.pbr) {
                 const bool deep = d.heightMap && S.textures.count(d.heightMap);
                 pc.color[3] = -(1.0f + (bumped ? 1.0f : 0.0f) + ((f.invertNormalY != 0) != (d.invertGreen != 0) ? 2.0f : 0.0f) + (deep ? 4.0f : 0.0f));
@@ -3593,7 +3623,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
                 pc.color[3] = mode + 4.0f * exponent;
                 for (int c = 0; c < 3; ++c) pc.normal[c][3] = d.specular[c];
             }
-            vkCmdPushConstants(t.cmd, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+            vkCmdPushConstants(t.cmd, shading, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
             const VkDeviceSize zero = 0;
             const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
             const VkDeviceSize zeros[2] = {0, 0};
@@ -3608,9 +3638,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         clear[4].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.meshPass, t.fbMesh, w, h, clear, 5);
     }
-    shade(seen, seenNumber, scatters ? S.meshScatterPipeline : S.pipeline);
+    shade(seen, seenNumber, scatters ? (shadowRays ? S.rayShadowScatterPipeline : S.meshScatterPipeline) : (shadowRays ? S.rayShadowPipeline : S.pipeline));
     vkCmdEndRenderPass(t.cmd);
-    stamp("shading");
+    stamp(shadowRays ? "shading, shadows by rays" : "shading");
     if (scatters) { FullScreen(t.cmd, t, S.scatterPass, t.fbScatter, S.scatterPipeline, t.scatterSet); stamp("subsurface scattering"); }
     if (glass) {
         prepass(t.fbGlassDepth, seenClear);
@@ -3618,12 +3648,13 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         empty[3].color.float32[0] = 1.0f;
         empty[7].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.meshScatterPass, t.fbGlass, w, h, empty, 8);
-        shade(seenClear, seenClearNumber, S.meshScatterPipeline);
+        shade(seenClear, seenClearNumber, shadowRays ? S.rayShadowScatterPipeline : S.meshScatterPipeline);
         vkCmdEndRenderPass(t.cmd);
         stamp("see-through surfaces");
     }
     const VkDescriptorSet finished = scatters ? t.scatteredSet : VK_NULL_HANDLE;
-    const bool traced = rays && (mirrors || bent);
+    // (the ground shadow and the volumes find the shadows of lights shadowed by rays by rays too)
+    const bool traced = rays && (mirrors || bent || (shadowRays && (f.groundShadow || !S.volumes.empty())));
     if (rays && smoothed) {   // traced into an image, then filtered: 0 -> 1 -> 0 -> 1
         FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[0], S.reflectPipeline, finished, true);
         for (int i = 0; i < 3; ++i) FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[(i + 1) & 1], S.smoothPipeline[i], t.mirroredSet[i & 1]);
@@ -4253,6 +4284,8 @@ void InteropShutdown() {
         for (VkPipeline p : {S.denoiseTimePipeline, S.denoiseSpacePipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
         for (VkRenderPass p : {S.denoiseTimePass, S.denoiseSpacePass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         if (S.rayPipelineLayout) vkDestroyPipelineLayout(S.device, S.rayPipelineLayout, nullptr);
+        for (VkPipeline p : {S.rayShadowPipeline, S.rayShadowScatterPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
+        if (S.meshRayLayout) vkDestroyPipelineLayout(S.device, S.meshRayLayout, nullptr);
         if (S.rayLayout) vkDestroyDescriptorSetLayout(S.device, S.rayLayout, nullptr);
         if (S.postLayout) vkDestroyDescriptorSetLayout(S.device, S.postLayout, nullptr);
         if (S.pointSampler) vkDestroySampler(S.device, S.pointSampler, nullptr);

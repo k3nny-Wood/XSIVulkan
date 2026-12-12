@@ -7,6 +7,7 @@ struct GpuSurface {   // as in rt.glsl
     uint32_t range[4];
     float values[4];
     float tile[4], tileB[4], tileMask[4];
+    float cutout[4];
 };
 
 // A buffer on the GPU only, with an address.
@@ -130,7 +131,9 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 4; ++col) i.transform.matrix[r][col] = d.model[col * 4 + r];
         const bool glass = seeThrough && Transmits(d);
         i.instanceCustomIndex = uint32_t(surfaces.size()); i.mask = glass ? 2 : 1;   // only the rays through glass see glass
-        i.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        // (cut out by the alpha of its picture: not opaque, so that the shadow rays can look at it; the other rays ask for opaque hits)
+        const bool cut = Masks(d) || Blends(d);
+        i.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR | (cut ? VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR : 0);
         i.accelerationStructureReference = a.address;
         if (const PlaceSet* p = PlacesOf(d)) {   // an instanced item: one instance at each of its places (model * place), sharing its surface
             const size_t room = S.traceLimit - instances.size(), first = instances.size();
@@ -156,6 +159,11 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         std::memcpy(s.tile, d.tile, sizeof s.tile); std::memcpy(s.tileB, d.tileB, sizeof s.tileB); std::memcpy(s.tileMask, d.tileMask, sizeof s.tileMask);
         s.values[0] = d.roughness; s.values[1] = d.pbr ? d.metallic : 0.0f;
         s.values[2] = d.ior < 1.0f ? 1.45f : d.ior; s.values[3] = glass ? 1.0f : 0.0f;
+        if (cut) {   // the alpha as the depth passes read it (an alpha blended surface: -1, see rt.glsl's shadowBlocked)
+            const uint32_t alpha = d.alphaMap ? d.alphaMap : d.texture;
+            s.cutout[0] = Masks(d) ? d.alphaCutoff : -1.0f; s.cutout[1] = d.alpha; s.cutout[2] = d.alphaGrey ? 1.0f : 0.0f;
+            s.cutout[3] = float(slot.count(alpha) ? slot[alpha] : 0);
+        }
         surfaces.push_back(s);
     }
     PruneParts(S.targets.size());

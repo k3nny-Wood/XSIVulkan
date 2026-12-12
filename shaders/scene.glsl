@@ -1,5 +1,5 @@
 // What every pass knows about the view (included by tools/mkshaders.py). Matches SceneBlock in interop.cpp.
-// view space; w: type, cosine of half the cone; color.w: first shadow layer, -1 none. shape: 1 for light measured as
+// view space; w: type, cosine of half the cone; color.w: first shadow layer, -1 none, -2 shadows by rays. shape: 1 for light measured as
 // a path tracer does, spot blend, tan of half the spread, spread scale (0: none). axisU, axisV: half sides of an area
 // light; their w: radius of a point light, area of an area light
 struct Light { vec4 positionType; vec4 directionCone; vec4 color; vec4 shape; vec4 axisU; vec4 axisV; };
@@ -27,6 +27,8 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     vec4 sun;           // the sky's sun, if it has one: direction in the panorama, its share of the bright parts' light
     vec4 debug;         // x: the debug view, 0 none (mesh.frag: debugView)
     vec4 denoise;       // y: how far the bounce light's rays turn this frame while they are denoised (0..1)
+    vec4 shadowRays;    // lights shadowed by rays (Light.color.w -2): rays to each, tan of half the size of a light that has
+                        // none (degrees seen from the point lit), how far the rays turn this frame (0..1)
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
 layout(set = 1, binding = 2) uniform sampler2D panorama;         // full resolution
