@@ -23,8 +23,9 @@ inline void Normalise(float v[3]) {
 
 // The tubes, in the same form as the particle mesh (8 floats a vertex, triangles, a colour a vertex). A tube has 6 sides
 // when it fits, else 4, else 3; if even 3 sides are too many for `vertexBudget`, every k-th strand is drawn (spread over
-// the whole object, not only its first strands). `used` and `dropped` count strands.
-inline void Build(const Input& in, uint32_t vertexBudget, particles::Built& out) {
+// the whole object, not only its first strands). `used` and `dropped` count strands. With `later` (3 floats a point: where each
+// will be a little later), `out.later` has each vertex's place then: its ring moved with its point (motion blur).
+inline void Build(const Input& in, uint32_t vertexBudget, particles::Built& out, const std::vector<float>* later = nullptr) {
     out = particles::Built{};
     const size_t strands = in.starts.size() > 1 ? in.starts.size() - 1 : 0;
     size_t points = 0;
@@ -36,7 +37,9 @@ inline void Build(const Input& in, uint32_t vertexBudget, particles::Built& out)
     const bool coloured = in.colours.size() >= in.points.size() / 3 * 4;
     float ring[6][2];
     for (int k = 0; k < sides; ++k) { const float a = 6.28318531f * float(k) / float(sides); ring[k][0] = std::cos(a); ring[k][1] = std::sin(a); }
+    if (later && later->size() < in.points.size()) later = nullptr;
     out.vertices.reserve(points / step * size_t(sides) * 8);
+    if (later) out.later.reserve(points / step * size_t(sides) * 3);
     for (size_t s = 0; s < strands; s += step) {
         const uint32_t first = in.starts[s], count = in.starts[s + 1] - first;
         if (count < 2) { ++out.dropped; continue; }
@@ -69,6 +72,7 @@ inline void Build(const Input& in, uint32_t vertexBudget, particles::Built& out)
                 out.vertices.insert(out.vertices.end(), {p[i * 3] + r * n[0], p[i * 3 + 1] + r * n[1], p[i * 3 + 2] + r * n[2], n[0], n[1], n[2], float(k) / float(sides), v});
                 if (coloured) out.colours.insert(out.colours.end(), {in.colours[at * 4], in.colours[at * 4 + 1], in.colours[at * 4 + 2], in.colours[at * 4 + 3]});
                 else out.colours.insert(out.colours.end(), {255, 255, 255, 255});
+                if (later) { const float* q = &(*later)[at * 3]; out.later.insert(out.later.end(), {q[0] + r * n[0], q[1] + r * n[1], q[2] + r * n[2]}); }
             }
         }
         for (uint32_t i = 0; i + 1 < count; ++i)

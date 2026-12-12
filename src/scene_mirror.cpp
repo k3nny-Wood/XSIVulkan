@@ -132,6 +132,9 @@ struct Entry {
     std::string cloudNote;      // what the last read of a point cloud found (XsiVkStale tells)
     bool deforming = false;     // its points moved at the last frame change (skin, envelope, shapes...): motion blur reads them a little later too
     bool hasLater = false;      // the renderer has those later points
+    // hair, ICE strands and particles cannot be read at another time: their motion blur comes from how they moved (MotionAhead)
+    particles::Motion motion;
+    double laterAhead = 0.0, laterSeconds = 0.0;   // the later time their later points were made for (0: motion blur off)
     bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
     // nothing makes its shape change with time (ShapeFollowsTime): a frame change reads it only now and then, in case
     bool timeFixed = false;
@@ -2015,9 +2018,33 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
 // Reads the fully deformed mesh. Triangles are read when `topology` is set or the element counts changed;
 // otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
 // nor, with `watchUvs`, any UV.
-// The particles of a point cloud: each one's place, size, turn, colour and shape from the ICE attributes, made into one mesh.
-bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err);
+bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err,
+                   const std::vector<float>* flowing = nullptr);
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved, bool watchUvs);
+bool ForgetLater(uint32_t id, Entry& e, std::string& err);
+bool MotionAhead(double& frames, double& seconds, double& frame);
+
+// Strands and particles whose points are the same as at the last read: whether their motion blur still holds (else they are built
+// again). With motion blur off their later points go now, and nothing is kept for it.
+bool KeepsLater(uint32_t id, Entry& e, std::string& err, bool& keeps) {
+    keeps = true;
+    double ahead = 0.0, seconds = 0.0, frame = 0.0;
+    if (!MotionAhead(ahead, seconds, frame)) { e.motion = particles::Motion(); e.laterAhead = e.laterSeconds = 0.0; return ForgetLater(id, e, err); }
+    if (ahead != e.laterAhead || seconds != e.laterSeconds) { keeps = false; return true; }   // other motion blur settings
+    if (!e.motion.hasLast || e.motion.lastFrame == frame) return true;
+    e.motion.Stood(frame);   // another frame and the same points: they stand still now
+    return ForgetLater(id, e, err);
+}
+
+// Hands the later places of built strands or particles' vertices to the renderer; without them, the renderer's go.
+bool SendLater(uint32_t id, Entry& e, const particles::Built& built, double ahead, double seconds, std::string& err) {
+    e.laterAhead = ahead; e.laterSeconds = seconds;
+    if (built.later.empty() || built.later.size() / 3 != built.vertices.size() / 8) return ForgetLater(id, e, err);
+    e.hasLater = true;
+    return InteropSetMeshLater(id, built.later.data(), uint32_t(built.later.size() / 3), err);
+}
+
+// The particles of a point cloud: each one's place, size, turn, colour and shape from the ICE attributes, made into one mesh.
 bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
     const Geometry geom(e.object.GetActivePrimitive().GetGeometry());
     if (!geom.IsValid()) { e.cloudNote = "no geometry"; return true; }
@@ -2031,6 +2058,13 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     const bool hasSize = sizeAttr.IsValid() && sizeAttr.GetDataArray(sizes) == CStatus::OK, hasScale = scaleAttr.IsValid() && scaleAttr.GetDataArray(scales) == CStatus::OK,
                hasTurn = turnAttr.IsValid() && turnAttr.GetDataArray(turns) == CStatus::OK, hasColour = colourAttr.IsValid() && colourAttr.GetDataArray(colours) == CStatus::OK,
                hasShape = shapeAttr.IsValid() && shapeAttr.GetDataArray(shapes) == CStatus::OK;
+    // motion blur: where the particles will be a little later, by their PointVelocity (per second) when they have one
+    double ahead = 0.0, seconds = 0.0, frame = 0.0;
+    const bool blur = MotionAhead(ahead, seconds, frame);
+    const ICEAttribute velocityAttr = blur ? attribute(L"PointVelocity") : ICEAttribute();
+    CICEAttributeDataArrayVector3f velocities;
+    const bool hasVelocity = velocityAttr.IsValid() && velocityAttr.GetDataArray(velocities) == CStatus::OK && velocities.GetCount() == count;
+    bool moving = false;   // ... and some velocity is not 0
     // strands: each particle's strand starts at its position and goes through its StrandPosition array, as thick as its
     // StrandSize there (else its Size); the particle's own shape is then not drawn
     const ICEAttribute strandAttr = attribute(L"StrandPosition");
@@ -2040,8 +2074,15 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
         CICEAttributeDataArray2DFloat strandSizes;
         const bool hasStrandSize = strandSizeAttr.IsValid() && strandSizeAttr.GetDataArray2D(strandSizes) == CStatus::OK && strandSizes.GetCount() == count;
         strands::Input in;
+        std::vector<float> flowing;   // each point a little later, carried by its particle's velocity
         unsigned long long hash = 1469598103934665603ull;
         for (ULONG i = 0; i < count; ++i) {
+            float step[3] = {0, 0, 0};
+            if (hasVelocity) {
+                const MATH::CVector3f& v = velocities[i];
+                step[0] = float(v.GetX() * seconds); step[1] = float(v.GetY() * seconds); step[2] = float(v.GetZ() * seconds);
+                moving = moving || step[0] != 0.0f || step[1] != 0.0f || step[2] != 0.0f;
+            }
             CICEAttributeDataArrayVector3f along;
             CICEAttributeDataArrayFloat thick;
             strandPoints.GetSubArray(i, along);
@@ -2057,6 +2098,7 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
                 in.points.insert(in.points.end(), {p.GetX(), p.GetY(), p.GetZ()});
                 in.radius.push_back(r);
                 in.colours.insert(in.colours.end(), {colour[0], colour[1], colour[2], colour[3]});
+                if (hasVelocity) flowing.insert(flowing.end(), {p.GetX() + step[0], p.GetY() + step[1], p.GetZ() + step[2]});
             };
             add(where[i], sized && thick.GetCount() ? thick[0] : size);
             for (ULONG j = 0; j < along.GetCount(); ++j) add(along[j], sized && j < thick.GetCount() ? thick[j] : size);
@@ -2067,7 +2109,7 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
             for (size_t k = 0; k < bytes; ++k) { hash ^= b[k]; hash *= 1099511628211ull; }
         };
         mix(in.points.data(), in.points.size() * 4); mix(in.radius.data(), in.radius.size() * 4); mix(in.colours.data(), in.colours.size()); mix(in.starts.data(), in.starts.size() * 4);
-        return UploadStrands(id, e, in, hash, topology, onlyIfMoved, g_vertexColours && hasColour, "strands", err);
+        return UploadStrands(id, e, in, hash, topology, onlyIfMoved, g_vertexColours && hasColour, "strands", err, moving ? &flowing : nullptr);
     }
     std::vector<particles::Particle> list(count);
     unsigned long long hash = 1469598103934665603ull;
@@ -2078,6 +2120,12 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     std::vector<ParticleCopy> copies;
     std::map<uint32_t, ParticleMaster> masters;
     size_t kept = 0;
+    // without a velocity, motion blur goes by how the particles moved since the frame before, matched by their IDs when they have them
+    const ICEAttribute idAttr = blur && !hasVelocity ? attribute(L"ID") : ICEAttribute();
+    CICEAttributeDataArrayLong ids;
+    const bool hasId = idAttr.IsValid() && idAttr.GetDataArray(ids) == CStatus::OK && ids.GetCount() == count;
+    std::vector<float> later;      // (3 floats a particle drawn)
+    std::vector<uint32_t> keys;
     for (ULONG i = 0; i < count; ++i) {
         MATH::CShape shape = hasShape ? MATH::CShape(shapes[i]) : MATH::CShape();
         if (shape.GetType() == siICEShapeReference) {
@@ -2138,6 +2186,14 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
         q.shape = hasShape ? int(shape.GetType()) : int(particles::kPoint);
         if (q.shape >= 128) q.shape = particles::kSphere;   // an instance without an object (siICEShapeInstance): a sphere
         mix(&q, sizeof q);
+        if (hasVelocity) {
+            const MATH::CVector3f& v = velocities[i];
+            const float step[3] = {float(v.GetX() * seconds), float(v.GetY() * seconds), float(v.GetZ() * seconds)};
+            later.insert(later.end(), {q.position[0] + step[0], q.position[1] + step[1], q.position[2] + step[2]});
+            moving = moving || step[0] != 0.0f || step[1] != 0.0f || step[2] != 0.0f;
+            mix(step, sizeof step);
+        }
+        if (hasId) keys.push_back(uint32_t(ids[i]));
     }
     list.resize(kept);
     e.copies = std::move(copies);
@@ -2150,16 +2206,27 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
             shown.instanced = true;
             if (!Upload(member, shown, true, err, false, false)) return false;
         }
-    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) return true;
+    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) {
+        bool keeps = true;
+        if (!KeepsLater(id, e, err, keeps)) return false;
+        if (keeps) return true;
+    }
+    if (!blur || hasVelocity) e.motion = particles::Motion();
+    if (!moving) later.clear();
+    if (blur && !hasVelocity) {
+        std::vector<float> at(list.size() * 3);
+        for (size_t n = 0; n < list.size(); ++n) for (int k = 0; k < 3; ++k) at[n * 3 + k] = list[n].position[k];
+        e.motion.Later(at, keys, true, frame, ahead, later);
+    }
 
     particles::Built built;
-    particles::Build(list, 3000000u, built);
+    particles::Build(list, 3000000u, built, later.empty() ? nullptr : &later);
     e.parts.clear();
     e.cloudNote = std::to_string(count) + " particles, " + std::to_string(built.used) + " drawn" +
                   (e.copies.empty() ? "" : ", " + std::to_string(e.copies.size()) + " instances of " + std::to_string(e.masters.size()) + " objects");
     if (built.used == 0) {
         if (e.uploaded) InteropRemoveMesh(id);
-        e.uploaded = false; e.positionsHash = hash; e.vertexCount = long(count);
+        e.uploaded = false; e.hasLater = false; e.positionsHash = hash; e.vertexCount = long(count);
         return true;
     }
     Part part;
@@ -2175,6 +2242,7 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     const uint32_t nodes = uint32_t(built.vertices.size() / 8);
     if (!InteropSetMesh(id, built.vertices.data(), nodes, built.indices.data(), uint32_t(built.indices.size()), err)) { e.uploaded = false; return false; }
     if (!InteropSetMeshColours(id, g_vertexColours && hasColour ? built.colours.data() : nullptr, nodes, err)) { e.uploaded = false; return false; }
+    if (!SendLater(id, e, built, blur ? ahead : 0.0, blur ? seconds : 0.0, err)) { e.uploaded = false; return false; }
     if (built.dropped) Report("particles: " + std::to_string(built.dropped) + " of " + std::to_string(count) + " left out to stay within the vertex budget\n", true);
     e.nodeVertex.assign(nodes, 0); e.nodeUvSet.assign(nodes, 0);
     e.vertexCount = long(count); e.triangleCount = long(built.indices.size() / 3); e.nodeCount = long(nodes); e.positionsHash = hash; e.uploaded = true;
@@ -2183,11 +2251,23 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
 
 double Number(const Primitive& primitive, const wchar_t* name, double fallback);
 // Hands strands (hair or ICE) to the renderer as tubes, with the object's material and, if `colours`, the strands' own colours.
-bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err) {
+// Motion blur: where the points will be a little later, from how they moved since the frame before, else from `flowing` (each point
+// carried by its particle's velocity: ICE strands).
+bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err,
+                   const std::vector<float>* flowing) {
     const uint32_t count = uint32_t(in.starts.size() - 1);
-    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) return true;
+    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) {
+        bool keeps = true;
+        if (!KeepsLater(id, e, err, keeps)) return false;
+        if (keeps) return true;
+    }
+    std::vector<float> later;
+    double ahead = 0.0, seconds = 0.0, frame = 0.0;
+    const bool blur = MotionAhead(ahead, seconds, frame);
+    if (!blur) e.motion = particles::Motion();
+    else if (!e.motion.Later(in.points, in.starts, false, frame, ahead, later) && flowing && flowing->size() == in.points.size()) later = *flowing;
     particles::Built built;
-    strands::Build(in, 3000000u, built);
+    strands::Build(in, 3000000u, built, later.empty() ? nullptr : &later);
     e.parts.clear();
     e.cloudNote = std::to_string(count) + " " + what + ", " + std::to_string(built.used) + " drawn";
     if (in.points.size() >= 3) {
@@ -2197,7 +2277,7 @@ bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long
     }
     if (built.used == 0) {
         if (e.uploaded) InteropRemoveMesh(id);
-        e.uploaded = false; e.positionsHash = hash; e.vertexCount = long(count);
+        e.uploaded = false; e.hasLater = false; e.positionsHash = hash; e.vertexCount = long(count);
         return true;
     }
     Part part;
@@ -2209,6 +2289,7 @@ bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long
     const uint32_t nodes = uint32_t(built.vertices.size() / 8);
     if (!InteropSetMesh(id, built.vertices.data(), nodes, built.indices.data(), uint32_t(built.indices.size()), err)) { e.uploaded = false; return false; }
     if (!InteropSetMeshColours(id, colours ? built.colours.data() : nullptr, nodes, err)) { e.uploaded = false; return false; }
+    if (!SendLater(id, e, built, blur ? ahead : 0.0, blur ? seconds : 0.0, err)) { e.uploaded = false; return false; }
     if (built.dropped) Report(what + ": " + std::to_string(built.dropped) + " of " + std::to_string(count) + " left out to stay within the vertex budget\n", true);
     e.nodeVertex.assign(nodes, 0); e.nodeUvSet.assign(nodes, 0);
     e.vertexCount = long(count); e.triangleCount = long(built.indices.size() / 3); e.nodeCount = long(nodes); e.positionsHash = hash; e.uploaded = true;
@@ -2986,6 +3067,8 @@ struct MotionRead {
     float strength = 1.0f, longest = 96.0f;
     int samples = 16;
     float position = 2.0f;
+    bool strands = true;    // hair, ICE strands and particles blur by their own movement too (MotionAhead)
+    double rate = 30.0;     // the scene's frames a second (ICE velocities are a second)
 };
 MotionRead g_motion;
 
@@ -3012,12 +3095,23 @@ MotionRead ReadMotion() {
     m.strength = float(number(L"MotionStrength", 1.0));
     m.longest = float(number(L"MotionLongest", 96.0));
     m.samples = int(number(L"MotionSamples", 16));
+    m.strands = number(L"MotionStrands", 1.0) != 0.0;
+    const CValue rate = pc.GetParameterValue(L"Rate");
+    if (!rate.IsEmpty() && double(rate) > 0.0) m.rate = double(rate);
     return m;
 }
 
 bool MotionLaterTime(double& when) {
     if (!g_motion.on) return false;
     when = g_motion.frame + g_motion.later;
+    return true;
+}
+
+// Hair, ICE strands and particles cannot be read at another time: their later points are worked out from their velocity or how
+// they moved, `frames` (or `seconds`) after `frame`, the frame now. False when they are not blurred.
+bool MotionAhead(double& frames, double& seconds, double& frame) {
+    if (!g_motion.on || !g_motion.strands) return false;
+    frames = g_motion.later; seconds = g_motion.later / g_motion.rate; frame = g_motion.frame;
     return true;
 }
 

@@ -3,6 +3,7 @@
 #pragma once
 #include <cmath>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace particles {
@@ -159,9 +160,11 @@ inline UnitShape MakeShape(int shape, int detail) {
 
 // All the particles as one mesh: 8 floats a vertex (position, normal, u, v), the triangles, and a colour a vertex.
 // The shape's detail goes down as the particles go up, so that a cloud stays within `vertexBudget`.
-struct Built { std::vector<float> vertices; std::vector<uint32_t> indices; std::vector<uint8_t> colours; uint32_t used = 0, dropped = 0; };
+// With `later` (3 floats a particle, in the order of the list: where each will be a little later), `later` here has each vertex's
+// place then (3 floats a vertex): the same shape, size and turn, moved with its particle (motion blur, see InteropSetMeshLater).
+struct Built { std::vector<float> vertices; std::vector<uint32_t> indices; std::vector<uint8_t> colours; std::vector<float> later; uint32_t used = 0, dropped = 0; };
 
-inline void Build(const std::vector<Particle>& list, uint32_t vertexBudget, Built& out) {
+inline void Build(const std::vector<Particle>& list, uint32_t vertexBudget, Built& out, const std::vector<float>* later = nullptr) {
     out = Built{};
     UnitShape shapes[3][10];
     bool made[3][10] = {};
@@ -180,8 +183,10 @@ inline void Build(const std::vector<Particle>& list, uint32_t vertexBudget, Buil
     }
     out.used = uint32_t(count);
     out.dropped = uint32_t(list.size() - count);
+    if (later && later->size() < list.size() * 3) later = nullptr;
     out.vertices.reserve(size_t(total) * 8);
     out.colours.reserve(size_t(total) * 4);
+    if (later) out.later.reserve(size_t(total) * 3);
     for (size_t n = 0; n < count; ++n) {
         const Particle& p = list[n];
         const int k = p.shape < 0 || p.shape > 9 ? 0 : p.shape;
@@ -205,9 +210,68 @@ inline void Build(const std::vector<Particle>& list, uint32_t vertexBudget, Buil
                 m[2][0] * nx + m[2][1] * ny + m[2][2] * nz,
                 0.0f, 0.0f});
             out.colours.insert(out.colours.end(), {p.colour[0], p.colour[1], p.colour[2], p.colour[3]});
+            if (later) {
+                const float* to = &(*later)[n * 3];
+                const float* at = &out.vertices[out.vertices.size() - 8];
+                out.later.insert(out.later.end(), {at[0] + to[0] - p.position[0], at[1] + to[1] - p.position[1], at[2] + to[2] - p.position[2]});
+            }
         }
         for (uint32_t i : u.indices) out.indices.push_back(base + i);
     }
 }
+
+// Motion blur of what cannot be read at another time (hair, ICE strands, particles without a velocity): where its points will be
+// a little later, going on as they moved since the read at the frame before.
+struct Motion {
+    std::vector<float> last, before;            // the points (3 floats each) at the last read, and at a read before it at another frame
+    std::vector<uint32_t> lastKey, beforeKey;   // ... told apart by these (see Later)
+    double lastFrame = 0.0, beforeFrame = 0.0;
+    bool hasLast = false, hasBefore = false;
+    bool stood = false;                         // before is last: they did not move at the last frame change
+
+    // Keeps `points`, read at `frame`, and puts in `later` where each will be `ahead` frames on. `key` tells the points apart: with
+    // `byId` it is the particles' IDs (one a point; empty for none), and points are matched by them when they are not all the same;
+    // else (strands) it is the layout, which must not have changed. Only a read at most `gap` frames back counts. False when the
+    // movement cannot be told; true and `later` empty when nothing moved.
+    bool Later(const std::vector<float>& points, const std::vector<uint32_t>& key, bool byId, double frame, double ahead, std::vector<float>& later, double gap = 4.0) {
+        if (hasLast && frame != lastFrame) { before.swap(last); beforeKey.swap(lastKey); beforeFrame = lastFrame; hasBefore = true; }
+        last = points; lastKey = key; lastFrame = frame; hasLast = true; stood = false;
+        later.clear();
+        const double span = frame - beforeFrame;
+        if (!hasBefore || span == 0.0 || std::fabs(span) > gap) return false;
+        const size_t count = points.size() / 3;
+        const float k = float(ahead / span);
+        bool moved = false;
+        later.resize(count * 3);
+        if (byId && key.size() == count && beforeKey.size() * 3 == before.size() && key != beforeKey) {
+            std::unordered_map<uint32_t, size_t> where;
+            where.reserve(beforeKey.size());
+            for (size_t i = 0; i < beforeKey.size(); ++i) where[beforeKey[i]] = i;
+            for (size_t i = 0; i < count; ++i) {
+                const auto found = where.find(key[i]);
+                for (int c = 0; c < 3; ++c) {
+                    const float d = found == where.end() ? 0.0f : points[i * 3 + c] - before[found->second * 3 + c];   // (a new one: still)
+                    later[i * 3 + c] = points[i * 3 + c] + d * k;
+                    moved = moved || d != 0.0f;
+                }
+            }
+        } else {
+            if (key != beforeKey || before.size() != points.size()) { later.clear(); return false; }
+            for (size_t i = 0; i < count * 3; ++i) {
+                const float d = points[i] - before[i];
+                later[i] = points[i] + d * k;
+                moved = moved || d != 0.0f;
+            }
+        }
+        if (!moved) later.clear();
+        return true;
+    }
+    // The points were not read again, as they are the same as at the last read: they stand still at `frame`.
+    void Stood(double frame) {
+        if (!hasLast || frame == lastFrame) return;
+        if (!stood) { before = last; beforeKey = lastKey; stood = true; }
+        beforeFrame = lastFrame; lastFrame = frame; hasBefore = true;
+    }
+};
 
 }  // namespace particles
