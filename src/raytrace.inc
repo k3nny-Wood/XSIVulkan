@@ -108,7 +108,8 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
     BuildBarrier(t.cmd, shade | build, wrote, build, reads | wrote);
     for (const DrawItem& d : items) {
         const auto found = S.meshes.find(d.mesh);
-        if (found == S.meshes.end() || !found->second.indexCount) continue;
+        if (found == S.meshes.end() || !found->second.indexCount || !Copies(d)) continue;
+        if (instances.size() >= S.traceLimit) break;   // as many as the structure may hold
         Mesh& m = found->second;
         const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
         if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex || count < 3) continue;
@@ -131,7 +132,21 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         i.instanceCustomIndex = uint32_t(surfaces.size()); i.mask = glass ? 2 : 1;   // only the rays through glass see glass
         i.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
         i.accelerationStructureReference = a.address;
-        instances.push_back(i);
+        if (const PlaceSet* p = PlacesOf(d)) {   // an instanced item: one instance at each of its places (model * place), sharing its surface
+            const size_t room = S.traceLimit - instances.size(), first = instances.size();
+            const uint32_t n = uint32_t((std::min)(size_t(p->count), room));
+            instances.resize(first + n, i);
+            for (uint32_t k = 0; k < n; ++k) {
+                const float* place = &p->rows[size_t(k) * 12];
+                float (&out)[3][4] = instances[first + k].transform.matrix;
+                for (int r = 0; r < 3; ++r)
+                    for (int col = 0; col < 4; ++col) {
+                        float v = col == 3 ? d.model[12 + r] : 0.0f;
+                        for (int j = 0; j < 3; ++j) v += d.model[j * 4 + r] * place[j * 4 + col];
+                        out[r][col] = v;
+                    }
+            }
+        } else instances.push_back(i);
         GpuSurface s{};
         s.vertices = AddressOf(m.vertices); s.indices = AddressOf(m.indices);
         std::memcpy(s.color, d.color, 3 * sizeof(float));

@@ -109,6 +109,7 @@ struct LightBlock {   // std140, as in scene.glsl
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
+struct GpuPlace { float rows[3][4], later[3][4]; uint32_t item[4]; };   // as in place.glsl
 constexpr int kMaps = 13;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha; mask, and the upper layer's base, normal, roughness
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 12;
@@ -206,6 +207,8 @@ struct Target {
     VkDescriptorSet mirroredSet[2] = {};   // post sets whose second image is mirrored[0], mirrored[1]
     Structure scene;                   // over this frame's items
     Buffer instances, surfaces;
+    Buffer places;                     // the places of this frame's instanced items (set 2 of S.layout), made the first time a view has one
+    VkDescriptorSet placeSet{};
     VkDescriptorSet raySet{};
     VkFramebuffer framebuffer{};   // the last pass, into the shared images
     VkCommandBuffer cmd{};
@@ -232,6 +235,11 @@ struct Target {
 };
 
 struct Mesh { Buffer vertices, indices, colours, later; uint32_t colourCount = 0, laterCount = 0; bool coloured = false; uint32_t vertexCount = 0, indexCount = 0; float low[3] = {0, 0, 0}, high[3] = {0, 0, 0}; uint64_t version = 0; };
+
+// The places of instanced items (InteropSetInstances): the rows of each 3x4 matrix, now and a little later (empty: as now), and for each
+// mesh drawn at them the box around all of its places (in the item's space), kept while the mesh and the places stay the same.
+struct PlaceBox { uint64_t mesh = 0, places = 0; float low[3], high[3]; };
+struct PlaceSet { std::vector<float> rows, later; uint32_t count = 0; uint64_t version = 0; std::map<uint32_t, PlaceBox> boxes; };
 
 struct Texture { VkImage image{}; VkDeviceMemory memory{}; VkImageView view{}; };
 
@@ -301,10 +309,22 @@ struct State {
     uint64_t shadowLayersDrawn = 0, shadowLayersKept = 0;   // since GPU timing was switched on (XsiVkStats)
     uint64_t partsBuilt = 0, partTriangles = 0, sceneBuilds = 0, sceneInstances = 0;   // ray tracing structures made, likewise
     uint64_t viewDraws = 0, viewCulled = 0, shadowDraws = 0, shadowCulled = 0;   // and items drawn or left out as outside the view, a shadow map
+    uint64_t placedDraws = 0, placedCopies = 0;   // instanced items drawn in the views, and their instances
     VkCommandPool pool{};
     std::string deviceName;
     std::map<uint32_t, Mesh> meshes;
     Buffer white;   // opaque white vertex colours, for meshes that have none
+    // instancing: the places by id; the layout of a view's places (set 2 of `layout`); the pipelines that draw meshes made again with
+    // mesh_placed.vert (velocity_placed.vert), by the one each stands in for, the first time an item is instanced; while a frame is
+    // recorded, the set of its places and where each item's begin among them (by the item's number)
+    std::map<uint32_t, PlaceSet> placeSets;
+    uint64_t placeVersion = 0;
+    VkDescriptorSetLayout placeLayout{};
+    std::map<VkPipeline, VkPipeline> placed;
+    VkDescriptorSet placeSet{};
+    const DrawItem* placeItems = nullptr;
+    std::vector<uint32_t> firstPlace;
+    uint32_t traceLimit = 0;   // ray tracing: the most instances the scene's structure may hold
     struct VolumeGrid { int nx = 0, ny = 0, nz = 0; std::vector<float> data, colour, emission; uint32_t offset = 0, colourOffset = 0, emissionOffset = 0; };
     std::map<uint32_t, VolumeGrid> volumeGrids;
     Buffer volumeData;           // every grid, one after the other (always something in it: the shader's binding 11)
@@ -565,6 +585,10 @@ bool InitVulkan(std::string& err) {
             properties.limits.maxPerStageDescriptorSamplers >= kRayTextures + 32 && properties.limits.maxBoundDescriptorSets >= 3) {
             S.rays = true;
             exts.insert(exts.end(), wanted, wanted + 3);
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR most{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &most};
+            vkGetPhysicalDeviceProperties2(S.physical, &p2);
+            S.traceLimit = uint32_t((std::min)(most.maxInstanceCount ? most.maxInstanceCount : uint64_t(1) << 24, uint64_t(1) << 24));   // (instanced items can bring a great many)
         }
     }
     // host copy mode: the card can write into memory the processor side hands it (AMD's pinned memory then reads that very memory)
@@ -647,12 +671,15 @@ bool InitVulkan(std::string& err) {
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sl.bindingCount = kPostSlots;   // depth, raw occlusion, lit, reflect, normals, host depth; six of the see-through surfaces
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.postLayout));
+    const VkDescriptorSetLayoutBinding placeSlot{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    sl.bindingCount = 1; sl.pBindings = &placeSlot;   // the places of instanced items (place.glsl)
+    VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.placeLayout));
     // (+ 32 sets and their samplers: the bounce light denoiser's four of each of up to 8 targets)
     std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 3200 + 16 * kRayTextures + 32 * kFxInputs}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
-    poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64});
+    poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 + 8});   // (+ 8: the places of instanced items, one set for each target)
     if (S.rays) poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16});
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 384 + 32; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
+    dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 384 + 32 + 8; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
     VKCHECK(vkCreateDescriptorPool(S.device, &dp, nullptr, &S.descriptors));
     if (S.rays) {
         const VkDescriptorSetLayoutBinding raySlots[3] = {{0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -677,10 +704,11 @@ bool InitVulkan(std::string& err) {
     sci.compareEnable = VK_FALSE; sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VKCHECK(vkCreateSampler(S.device, &sci, nullptr, &S.linearClamp));
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    const VkDescriptorSetLayout setLayouts[2] = {S.setLayout, S.lightLayout};   // a material's maps; the view's lights
-    pl.setLayoutCount = 2; pl.pSetLayouts = setLayouts;
+    const VkDescriptorSetLayout setLayouts[3] = {S.setLayout, S.lightLayout, S.placeLayout};   // a material's maps; the view's lights; its instances' places
+    pl.setLayoutCount = 3; pl.pSetLayouts = setLayouts;
     pl.pushConstantRangeCount = 1; pl.pPushConstantRanges = &range;
     VKCHECK(vkCreatePipelineLayout(S.device, &pl, nullptr, &S.layout));
+    pl.setLayoutCount = 2;
     const VkDescriptorSetLayout postSets[2] = {S.postLayout, S.lightLayout};
     pl.pSetLayouts = postSets; pl.pushConstantRangeCount = 0;
     VKCHECK(vkCreatePipelineLayout(S.device, &pl, nullptr, &S.postPipelineLayout));
@@ -894,6 +922,8 @@ void DestroyTarget(Target& t) {
         DestroyImage(t.mirrored[i]);
     }
     if (S.rays) { DestroyStructure(t.scene); DestroyBuffer(t.instances); DestroyBuffer(t.surfaces); }
+    if (t.placeSet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.placeSet);
+    DestroyBuffer(t.places);
     if (t.pinned || t.pinMemory[0][0]) ReleasePinned(t);
     for (auto& set : t.readback) for (Buffer& b : set) DestroyBuffer(b);
     for (Shared& s : t.img) { if (s.view) vkDestroyImageView(S.device, s.view, nullptr); if (s.image) vkDestroyImage(S.device, s.image, nullptr); if (s.memory) vkFreeMemory(S.device, s.memory, nullptr); }
@@ -2091,6 +2121,54 @@ bool Inverse(const float m[16], float out[16]) {
     return true;
 }
 
+// Instanced items (DrawItem::instances): their places, or none when they are not known.
+const PlaceSet* PlacesOf(const DrawItem& d) {
+    if (!d.instances) return nullptr;
+    const auto found = S.placeSets.find(d.instances);
+    return found == S.placeSets.end() ? nullptr : &found->second;
+}
+// How many times an item is drawn: once, or at each of its places.
+uint32_t Copies(const DrawItem& d) {
+    if (!d.instances) return 1;
+    const PlaceSet* p = PlacesOf(d);
+    return p ? p->count : 0;
+}
+
+// The box an item's mesh fills in the item's own space: the mesh's bounds, or the box around all of an instanced item's places (each
+// takes the mesh's box to the box around it: its middle placed, its half sides by the absolute values of the matrix), kept until the
+// mesh or the places change. False when it has nothing to draw.
+bool ItemBox(const DrawItem& d, const Mesh& m, float low[3], float high[3]) {
+    if (!d.instances) {
+        for (int k = 0; k < 3; ++k) { low[k] = m.low[k]; high[k] = m.high[k]; }
+        return true;
+    }
+    const auto found = S.placeSets.find(d.instances);
+    if (found == S.placeSets.end() || !found->second.count) return false;
+    PlaceSet& p = found->second;
+    PlaceBox& b = p.boxes[d.mesh];
+    if (b.mesh != m.version || b.places != p.version) {
+        float middle[3], half[3];
+        for (int k = 0; k < 3; ++k) { middle[k] = (m.low[k] + m.high[k]) * 0.5f; half[k] = (m.high[k] - m.low[k]) * 0.5f; b.low[k] = 1e30f; b.high[k] = -1e30f; }
+        for (uint32_t i = 0; i < p.count; ++i)
+            for (int k = 0; k < 3; ++k) {
+                const float* row = &p.rows[size_t(i) * 12 + size_t(k) * 4];
+                const float c = row[0] * middle[0] + row[1] * middle[1] + row[2] * middle[2] + row[3];
+                const float e = std::fabs(row[0]) * half[0] + std::fabs(row[1]) * half[1] + std::fabs(row[2]) * half[2];
+                b.low[k] = (std::min)(b.low[k], c - e); b.high[k] = (std::max)(b.high[k], c + e);
+            }
+        b.mesh = m.version; b.places = p.version;
+    }
+    for (int k = 0; k < 3; ++k) { low[k] = b.low[k]; high[k] = b.high[k]; }
+    return true;
+}
+
+// Where an instanced item's places begin among the frame's (the first instance of its draws); 0 for any other item.
+uint32_t FirstPlace(const DrawItem& d) {
+    if (!d.instances || !S.placeItems) return 0;
+    const size_t n = size_t(&d - S.placeItems);
+    return n < S.firstPlace.size() ? S.firstPlace[n] : 0;
+}
+
 #include "raytrace.inc"
 #include "gpu_split.inc"
 
@@ -2119,9 +2197,10 @@ void SceneBounds(const std::vector<DrawItem>& items, float centre[3], float& rad
     float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
     for (const DrawItem& d : items) {
         const auto m = S.meshes.find(d.mesh);
-        if (m == S.meshes.end() || !m->second.indexCount) continue;
+        float boxLow[3], boxHigh[3];
+        if (m == S.meshes.end() || !m->second.indexCount || !ItemBox(d, m->second, boxLow, boxHigh)) continue;
         for (int corner = 0; corner < 8; ++corner) {
-            const float p[3] = {corner & 1 ? m->second.high[0] : m->second.low[0], corner & 2 ? m->second.high[1] : m->second.low[1], corner & 4 ? m->second.high[2] : m->second.low[2]};
+            const float p[3] = {corner & 1 ? boxHigh[0] : boxLow[0], corner & 2 ? boxHigh[1] : boxLow[1], corner & 4 ? boxHigh[2] : boxLow[2]};
             for (int r = 0; r < 3; ++r) {
                 const float w = d.model[r] * p[0] + d.model[4 + r] * p[1] + d.model[8 + r] * p[2] + d.model[12 + r];
                 low[r] = (std::min)(low[r], w); high[r] = (std::max)(high[r], w);
@@ -2247,6 +2326,10 @@ uint64_t CasterKey(const DrawItem& d) {
     k.Of(d.mesh); k.Of(m.version); k.Of(m.vertexCount); k.Of(m.indexCount); k.Of(m.vertices.buffer); k.Of(m.indices.buffer);
     k.Of(d.firstIndex); k.Of(d.indexCount);
     k.Add(d.model, sizeof d.model);
+    if (d.instances) {   // all of an instanced item's places are one caster
+        const PlaceSet* p = PlacesOf(d);
+        k.Of(d.instances); k.Of(p ? p->version : uint64_t(0));
+    }
     if (Masks(d)) {   // the picture whose alpha cuts it out, and how
         k.Of(d.alphaMap); k.Of(d.texture); k.Of(d.alphaGrey); k.Of(d.alpha); k.Of(d.alphaCutoff);
         k.Add(d.tile, sizeof d.tile);
@@ -2271,13 +2354,13 @@ uint64_t ShadowKey(const float world[16], const std::vector<uint64_t>& casters) 
 // nothing to draw (which the passes leave out anyway).
 bool MayShow(const float clip[16], const DrawItem& d) {
     const auto found = S.meshes.find(d.mesh);
-    if (found == S.meshes.end() || !found->second.indexCount) return false;
-    const Mesh& m = found->second;
+    float low[3], high[3];   // (an instanced item: the box around all of its places, tested as one)
+    if (found == S.meshes.end() || !found->second.indexCount || !ItemBox(d, found->second, low, high)) return false;
     float to[16];
     Multiply(clip, d.model, to);
     int beyond[6] = {};
     for (int corner = 0; corner < 8; ++corner) {
-        const float p[3] = {corner & 1 ? m.high[0] : m.low[0], corner & 2 ? m.high[1] : m.low[1], corner & 4 ? m.high[2] : m.low[2]};
+        const float p[3] = {corner & 1 ? high[0] : low[0], corner & 2 ? high[1] : low[1], corner & 4 ? high[2] : low[2]};
         float c[4];
         for (int r = 0; r < 4; ++r) c[r] = to[r] * p[0] + to[4 + r] * p[1] + to[8 + r] * p[2] + to[12 + r];
         beyond[0] += c[0] < -c[3]; beyond[1] += c[0] > c[3];
@@ -2292,7 +2375,7 @@ bool MayShow(const float clip[16], const DrawItem& d) {
 // pipeline is bound and the item's picture cuts it out).
 void DepthItem(VkCommandBuffer c, const DrawItem& d, const float mvp[16], bool masked) {
     const auto found = S.meshes.find(d.mesh);
-    if (found == S.meshes.end() || !found->second.indexCount) return;
+    if (found == S.meshes.end() || !found->second.indexCount || !Copies(d)) return;
     const Mesh& m = found->second;
     const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
     if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) return;
@@ -2311,7 +2394,7 @@ void DepthItem(VkCommandBuffer c, const DrawItem& d, const float mvp[16], bool m
     const VkDeviceSize zeros[2] = {0, 0};
     vkCmdBindVertexBuffers(c, 0, 2, both, zeros);
     vkCmdBindIndexBuffer(c, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(c, count, 1, d.firstIndex, 0, 0);
+    vkCmdDrawIndexed(c, count, Copies(d), d.firstIndex, 0, FirstPlace(d));
 }
 
 bool AnyMasked(const std::vector<const DrawItem*>& items) {
@@ -2319,14 +2402,31 @@ bool AnyMasked(const std::vector<const DrawItem*>& items) {
     return false;
 }
 
-// The items of a list that are (or, with `masked`, are not) alpha masked; `to` takes world space to the pass's clip space.
-void DrawDepth(VkCommandBuffer c, const std::vector<const DrawItem*>& items, const float to[16], bool masked = false) {
-    for (const DrawItem* d : items) {
-        if (Masks(*d) != masked) continue;
+// Draws the items of a list with `pipeline` (`draw(k)` draws the k-th, if it is one the pass wants): those drawn once, then the
+// instanced ones with its instanced version (EnsurePlaced) and the frame's places.
+template <class Draw> void DrawBoth(VkCommandBuffer c, VkPipeline pipeline, const std::vector<const DrawItem*>& list, const Draw& draw) {
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    bool placed = false;
+    for (size_t k = 0; k < list.size(); ++k) {
+        if (list[k]->instances) placed = true;
+        else draw(k);
+    }
+    const auto variant = S.placed.find(pipeline);
+    if (!placed || variant == S.placed.end() || !S.placeSet) return;
+    vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, variant->second);
+    vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 2, 1, &S.placeSet, 0, nullptr);
+    for (size_t k = 0; k < list.size(); ++k) if (list[k]->instances) draw(k);
+}
+
+// The items of a list that are (or, with `masked`, are not) alpha masked, with `pipeline`; `to` takes world space to the pass's clip space.
+void DrawDepth(VkCommandBuffer c, const std::vector<const DrawItem*>& items, const float to[16], VkPipeline pipeline, bool masked = false) {
+    DrawBoth(c, pipeline, items, [&](size_t k) {
+        const DrawItem* d = items[k];
+        if (Masks(*d) != masked) return;
         float mvp[16];
         Multiply(to, d->model, mvp);
         DepthItem(c, *d, mvp, masked);
-    }
+    });
 }
 
 void BeginPass(VkCommandBuffer c, VkRenderPass pass, VkFramebuffer framebuffer, uint32_t w, uint32_t h, const VkClearValue* clear, uint32_t clears) {
@@ -2881,6 +2981,38 @@ unsigned long long TemporalSettings(const ViewFrame& f) {
     return k.h;
 }
 
+// Instanced items: the pipelines that draw meshes, made again the first time a frame has one, each vertex placed by its instance's
+// place first (mesh_placed.vert, velocity_placed.vert); by the pipeline each stands in for (DrawBoth).
+bool EnsurePlaced(std::string& err) {
+    if (!S.placed.empty()) return true;
+    const ShaderCode placed = Code(k_mesh_placed_vert);
+    //                     vertex shader                fragment shader              layout    pass               vertices colours depth bias        stands in for
+    struct Variant { PipelineSpec spec; VkPipeline of; };
+    const Variant variants[10] = {
+        {{placed,                       {},                          S.layout, S.depthPass,       true, 0, DepthFarthest, false, nullptr}, S.backPipeline},
+        {{placed,                       Code(k_mesh_frag),           S.layout, S.meshScatterPass, true, 7, DepthTest,     false, nullptr}, S.meshScatterPipeline},
+        {{placed,                       Code(k_mesh_frag),           S.layout, S.meshPass,        true, 4, DepthTest,     false, nullptr}, S.pipeline},
+        {{placed,                       {},                          S.layout, S.depthPass,       true, 0, DepthWrite,    false, nullptr}, S.depthPipeline},
+        {{placed,                       {},                          S.layout, S.depthPass,       true, 0, DepthWrite,    true,  nullptr}, S.shadowPipeline},
+        {{placed,                       Code(k_depth_mask_frag),     S.layout, S.depthPass,       true, 0, DepthWrite,    false, nullptr}, S.depthMaskPipeline},
+        {{placed,                       Code(k_depth_mask_frag),     S.layout, S.depthPass,       true, 0, DepthWrite,    true,  nullptr}, S.shadowMaskPipeline},
+        {{placed,                       Code(k_host_depth_frag),     S.layout, S.unshiftedPass,   true, 1, DepthWrite,    false, nullptr}, S.unshiftedPipeline},
+        {{placed,                       Code(k_host_depth_mask_frag), S.layout, S.unshiftedPass,  true, 1, DepthWrite,    false, nullptr}, S.unshiftedMaskPipeline},
+        {{Code(k_velocity_placed_vert), Code(k_velocity_frag),       S.layout, S.velocityPass,    true, 1, DepthWrite,    false, nullptr, true}, S.velocityPipeline}};
+    for (Variant v : variants) {
+        if (!v.of) continue;
+        VkPipeline made{};
+        v.spec.out = &made;
+        if (!BuildPipeline(v.spec, err)) {   // (none is in use yet)
+            for (const auto& p : S.placed) vkDestroyPipeline(S.device, p.second, nullptr);
+            S.placed.clear();
+            return false;
+        }
+        S.placed[v.of] = made;
+    }
+    return true;
+}
+
 bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>& items, std::string& err) {
     S.recording = false;
     VKCHECK(vkWaitForFences(S.device, 1, &t.fence, VK_TRUE, 2000000000ull));
@@ -2988,6 +3120,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         (through ? clear_ : opaque).push_back(&items[i]);
         if (!MayShow(viewProjection, items[i])) { ++S.viewCulled; continue; }
         ++S.viewDraws;
+        if (items[i].instances) { ++S.placedDraws; S.placedCopies += Copies(items[i]); }
         (through ? seenClear : seen).push_back(&items[i]);
         (through ? seenClearNumber : seenNumber).push_back(uint32_t(i));
     }
@@ -3070,6 +3203,41 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     VkWriteDescriptorSet extraWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     extraWrite.dstSet = t.lightSet; extraWrite.dstBinding = 6; extraWrite.descriptorCount = 1; extraWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; extraWrite.pBufferInfo = &extraInfo;
     vkUpdateDescriptorSets(S.device, 1, &extraWrite, 0, nullptr);
+    // instanced items: the places of each, one after the other with the item's number, read by the instance index from where the item's
+    // begin (the first instance of its draws); a frame without one leaves this out
+    S.placeItems = items.data();
+    S.firstPlace.clear();
+    S.placeSet = VK_NULL_HANDLE;
+    if (std::any_of(items.begin(), items.end(), [](const DrawItem& d) { return d.instances != 0; })) {
+        if (!EnsurePlaced(err)) return false;
+        std::vector<GpuPlace> places;
+        S.firstPlace.assign(items.size(), 0);
+        for (size_t i = 0; i < items.size(); ++i) {
+            const PlaceSet* p = PlacesOf(items[i]);
+            if (!p || !p->count) continue;
+            const size_t first = places.size();
+            S.firstPlace[i] = uint32_t(first);
+            places.resize(first + p->count);
+            for (uint32_t k = 0; k < p->count; ++k) {
+                GpuPlace& g = places[first + k];
+                std::memcpy(g.rows, &p->rows[size_t(k) * 12], sizeof g.rows);
+                std::memcpy(g.later, &(p->later.empty() ? p->rows : p->later)[size_t(k) * 12], sizeof g.later);
+                g.item[0] = uint32_t(i);
+            }
+        }
+        if (places.empty()) places.resize(1);   // (the binding holds something)
+        if (!t.placeSet) {
+            VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            da.descriptorPool = S.descriptors; da.descriptorSetCount = 1; da.pSetLayouts = &S.placeLayout;
+            VKCHECK(vkAllocateDescriptorSets(S.device, &da, &t.placeSet));
+        }
+        if (!Fill(t.places, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, places.data(), places.size() * sizeof(GpuPlace), err)) return false;
+        const VkDescriptorBufferInfo placeInfo{t.places.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet placeWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        placeWrite.dstSet = t.placeSet; placeWrite.dstBinding = 0; placeWrite.descriptorCount = 1; placeWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; placeWrite.pBufferInfo = &placeInfo;
+        vkUpdateDescriptorSets(S.device, 1, &placeWrite, 0, nullptr);
+        S.placeSet = t.placeSet;
+    }
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));
@@ -3133,12 +3301,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         S.shadowDraws += inLight.size();
         S.shadowCulled += opaque.size() - inLight.size();
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowPipeline);
-        DrawDepth(t.cmd, inLight, plan.world[i]);
-        if (AnyMasked(inLight)) {
-            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
-            DrawDepth(t.cmd, inLight, plan.world[i], true);
-        }
+        DrawDepth(t.cmd, inLight, plan.world[i], S.shadowPipeline);
+        if (AnyMasked(inLight)) DrawDepth(t.cmd, inLight, plan.world[i], S.shadowMaskPipeline, true);
         vkCmdEndRenderPass(t.cmd);
     }
     S.shadowLayersDrawn += uint64_t(drawnLayers);
@@ -3151,7 +3315,6 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         VkClearValue start = far_;
         if (farthest) start.depthStencil.depth = 0.0f;
         BeginPass(t.cmd, S.depthPass, framebuffer, w, h, &start, 1);
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, farthest ? S.backPipeline : S.depthPipeline);
         placedMvp.resize(list.size() * 16);
         bool masked = false;
         for (size_t k = 0; k < list.size(); ++k) {
@@ -3160,12 +3323,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             Multiply(f.view, d.model, modelView);
             Multiply(f.projection, modelView, &placedMvp[k * 16]);
             if (Masks(d)) masked = true;
-            else DepthItem(t.cmd, d, &placedMvp[k * 16], false);
         }
-        if (!farthest && masked) {   // alpha masked surfaces cut out by their picture's alpha
-            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.depthMaskPipeline);
-            for (size_t k = 0; k < list.size(); ++k) if (Masks(*list[k])) DepthItem(t.cmd, *list[k], &placedMvp[k * 16], true);
-        }
+        DrawBoth(t.cmd, farthest ? S.backPipeline : S.depthPipeline, list, [&](size_t k) { if (!Masks(*list[k])) DepthItem(t.cmd, *list[k], &placedMvp[k * 16], false); });
+        if (!farthest && masked)   // alpha masked surfaces cut out by their picture's alpha
+            DrawBoth(t.cmd, S.depthMaskPipeline, list, [&](size_t k) { if (Masks(*list[k])) DepthItem(t.cmd, *list[k], &placedMvp[k * 16], true); });
         vkCmdEndRenderPass(t.cmd);
     };
     prepass(t.fbDepth, seen);
@@ -3174,14 +3335,13 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         VkClearValue starts[2] = {};
         starts[1].depthStencil.depth = 1.0f;
         BeginPass(t.cmd, S.velocityPass, t.fbVelocity, w, h, starts, 2);
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.velocityPipeline);
-        for (const DrawItem* item : seen) {
-            const DrawItem& d = *item;
+        DrawBoth(t.cmd, S.velocityPipeline, seen, [&](size_t k) {   // (an instanced item: each instance from its place to its later one)
+            const DrawItem& d = *seen[k];
             const auto found = S.meshes.find(d.mesh);
-            if (found == S.meshes.end() || !found->second.indexCount) continue;
+            if (found == S.meshes.end() || !found->second.indexCount || !Copies(d)) return;
             const Mesh& m = found->second;
             const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
-            if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
+            if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) return;
             float pc[32], modelView[16];
             Multiply(f.view, d.model, modelView);
             Multiply(f.projection, modelView, pc);
@@ -3193,8 +3353,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const VkDeviceSize zeros[2] = {0, 0};
             vkCmdBindVertexBuffers(t.cmd, 0, 2, both, zeros);
             vkCmdBindIndexBuffer(t.cmd, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(t.cmd, count, 1, d.firstIndex, 0, 0);
-        }
+            vkCmdDrawIndexed(t.cmd, count, Copies(d), d.firstIndex, 0, FirstPlace(d));
+        });
         vkCmdEndRenderPass(t.cmd);
         stamp("motion vectors");
     }
@@ -3255,13 +3415,11 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     clear[7].depthStencil.depth = 1.0f;
     // the meshes of a list, with their materials; `numbers` are their places among all items (for the extra values)
     auto shade = [&](const std::vector<const DrawItem*>& list, const std::vector<uint32_t>& numbers, VkPipeline pipeline) {
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 1, 1, &t.lightSet, 0, nullptr);
-        for (size_t k_ = 0; k_ < list.size(); ++k_) {
-            const size_t k = k_;
+        DrawBoth(t.cmd, pipeline, list, [&](size_t k) {   // (an instanced item's number comes with its places)
             const DrawItem& d = *list[k];
             const auto found = S.meshes.find(d.mesh);
-            if (found == S.meshes.end() || !found->second.indexCount) continue;
+            if (found == S.meshes.end() || !found->second.indexCount || !Copies(d)) return;
             const Mesh& m = found->second;
             Push pc{};
             float modelView[16];
@@ -3270,11 +3428,11 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             NormalMatrix(modelView, pc.normal);
             std::memcpy(pc.color, d.color, sizeof pc.color);
             const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
-            if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
+            if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) return;
             const bool bumped = d.normalMap && S.textures.count(d.normalMap) && (d.pbr || d.color[3] > 0.5f);
             const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap, d.alphaMap ? d.alphaMap : d.texture,
                                                        d.mask, d.textureB, d.normalB, d.roughnessB});
-            if (!maps) continue;
+            if (!maps) return;
             vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
             if (d.pbr) {
                 const bool deep = d.heightMap && S.textures.count(d.heightMap);
@@ -3292,8 +3450,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             const VkDeviceSize zeros[2] = {0, 0};
             vkCmdBindVertexBuffers(t.cmd, 0, 2, both, zeros);
             vkCmdBindIndexBuffer(t.cmd, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(t.cmd, count, 1, d.firstIndex, 0, numbers[k]);
-        }
+            vkCmdDrawIndexed(t.cmd, count, Copies(d), d.firstIndex, 0, d.instances ? FirstPlace(d) : numbers[k]);
+        });
     };
     if (scatters) {
         BeginPass(t.cmd, S.meshScatterPass, t.fbMeshScatter, w, h, clear, 8);
@@ -3333,14 +3491,14 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         all.insert(all.end(), seenClear.begin(), seenClear.end());
         for (int masked = 0; masked < 2; ++masked) {
             if (masked && !AnyMasked(all)) break;
-            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, masked ? S.unshiftedMaskPipeline : S.unshiftedPipeline);
-            for (const DrawItem* d : all) {
-                if (Masks(*d) != (masked != 0)) continue;
+            DrawBoth(t.cmd, masked ? S.unshiftedMaskPipeline : S.unshiftedPipeline, all, [&](size_t k) {
+                const DrawItem* d = all[k];
+                if (Masks(*d) != (masked != 0)) return;
                 float modelView[16], mvp[16];
                 Multiply(asked.view, d->model, modelView);
                 Multiply(asked.projection, modelView, mvp);   // (multiplied as the shading pass does)
                 DepthItem(t.cmd, *d, mvp, masked != 0);
-            }
+            });
         }
         vkCmdEndRenderPass(t.cmd);
         stamp("depth for the host, without the shift");
@@ -3584,12 +3742,35 @@ void InteropRemoveMesh(uint32_t id) {
     ++S.content;
 }
 
+// (no Vulkan needed: the places go to the card with each frame that draws them)
+void InteropSetInstances(uint32_t id, const float* places, const float* later, uint32_t count) {
+    if (!places) count = 0;
+    std::vector<float> rows(size_t(count) * 12), after(later ? size_t(count) * 12 : 0);
+    for (size_t i = 0; i < count; ++i)
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c) {
+                rows[i * 12 + r * 4 + c] = places[i * 16 + c * 4 + r];
+                if (later) after[i * 12 + r * 4 + c] = later[i * 16 + c * 4 + r];
+            }
+    PlaceSet& p = S.placeSets[id];
+    if (p.version && p.rows == rows && p.later == after) return;   // the same as before: nothing changes
+    p.rows.swap(rows); p.later.swap(after);
+    p.count = count;
+    p.version = ++S.placeVersion;
+    ++S.content;
+}
+
+void InteropRemoveInstances(uint32_t id) {
+    if (S.placeSets.erase(id)) ++S.content;
+}
+
 int InteropRefined() { return S.refined; }
 bool InteropWantsMore() { return S.wantsMore; }
 int InteropSkippedFrames() { return g_skipped; }
 
 void InteropClearMeshes() {
     while (!S.meshes.empty()) InteropRemoveMesh(S.meshes.begin()->first);
+    if (!S.placeSets.empty()) { S.placeSets.clear(); ++S.content; }
     if (S.device) {
         FreeGpuWork();
         Idle();        // a new scene: one wait, then what the old one left is freed rather than kept for reuse
@@ -3784,6 +3965,7 @@ void InteropSetGpuTiming(bool on) {
     S.shadowLayersDrawn = S.shadowLayersKept = 0;
     S.partsBuilt = S.partTriangles = S.sceneBuilds = S.sceneInstances = 0;
     S.viewDraws = S.viewCulled = S.shadowDraws = S.shadowCulled = 0;
+    S.placedDraws = S.placedCopies = 0;
     S.stagedBytes = 0;
     for (auto& t : S.targets) t->stamped.clear();   // (frames from before do not count)
 }
@@ -3825,6 +4007,11 @@ std::string InteropGpuTimes() {
     if (S.shadowDraws + S.shadowCulled) {
         snprintf(line, sizeof line, "frustum culling: %llu items drawn in shadow map layers, %llu left out as outside the light's frustum\n",
                  (unsigned long long)S.shadowDraws, (unsigned long long)S.shadowCulled);
+        o << line;
+    }
+    if (S.placedDraws) {
+        snprintf(line, sizeof line, "instancing: %llu of the items drawn in the views were instanced, %.0f instances each on average (one draw each)\n",
+                 (unsigned long long)S.placedDraws, double(S.placedCopies) / double(S.placedDraws));
         o << line;
     }
     const double mb = 1.0 / (1024.0 * 1024.0);
@@ -3916,6 +4103,8 @@ void InteropShutdown() {
         if (S.descriptors) vkDestroyDescriptorPool(S.device, S.descriptors, nullptr);
         if (S.setLayout) vkDestroyDescriptorSetLayout(S.device, S.setLayout, nullptr);
         if (S.lightLayout) vkDestroyDescriptorSetLayout(S.device, S.lightLayout, nullptr);
+        for (const auto& p : S.placed) vkDestroyPipeline(S.device, p.second, nullptr);
+        if (S.placeLayout) vkDestroyDescriptorSetLayout(S.device, S.placeLayout, nullptr);
         if (S.pool) vkDestroyCommandPool(S.device, S.pool, nullptr);
         if (S.pipeline) vkDestroyPipeline(S.device, S.pipeline, nullptr);
         if (S.layout) vkDestroyPipelineLayout(S.device, S.layout, nullptr);

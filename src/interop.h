@@ -146,7 +146,16 @@ struct DrawItem {
     bool moving = false;        // modelLater differs from model (an animated object); else the object stands still for the velocity pass
     float modelLater[16];       // the object's place a little later (see ViewFrame::motionBlur)
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them
+    // instancing: an id given to InteropSetInstances. The item is drawn once at each of those places, each taking the mesh into the
+    // item's own space first (model * place; modelLater * the place's later one). 0: drawn once, at model; an unknown id: not drawn.
+    uint32_t instances = 0;
 };
+
+// Places for instanced items (DrawItem::instances): `count` matrices (16 floats each, column major), and where each will be a little
+// later for motion blur (null: where it is now). Replaces the places with this id; the renderer keeps a copy (InteropClearMeshes
+// lets them all go).
+void InteropSetInstances(uint32_t id, const float* places, const float* later, uint32_t count);
+void InteropRemoveInstances(uint32_t id);
 
 // vertices: 8 floats each (position, normal, u, v). indices == nullptr keeps the mesh's current triangles.
 // True displacement on the graphics card: the mesh is split and moved there (arguments as for Subdivide and Displace,
