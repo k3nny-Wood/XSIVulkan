@@ -199,6 +199,7 @@ PLUGIN_EXPORT XSI::CStatus XSILoadPlugin(XSI::PluginRegistrar& reg) {
     reg.RegisterCommand(L"XsiVkStale", L"XsiVkStale");
     reg.RegisterCommand(L"XsiVkStats", L"XsiVkStats");
     reg.RegisterCommand(L"XsiVkFlipNormals", L"XsiVkFlipNormals");
+    reg.RegisterCommand(L"XsiVkFrameRate", L"XsiVkFrameRate");
     reg.RegisterShader(L"XsiVkPBR", 1, 0);                  // defined in xsi_definitions.cpp
     reg.RegisterProperty(L"XsiVkEnvironment");
     reg.RegisterCommand(L"XsiVkSyncBackground", L"XsiVkSyncBackground");
@@ -308,6 +309,71 @@ private:
     static Rect last_;
 };
 Rect WholeView::last_{};
+}  // namespace
+
+// ---- the frame rate in a view's top left corner (Vulkan View Options > Frame rate on / off) ----
+namespace {
+bool g_showFps = false;
+struct FpsView { std::vector<double> starts; double spent = 0.0; };   // redraws of the last second; the view's own time, smoothed
+std::map<HDC, FpsView> g_fps;
+std::map<HGLRC, GLuint> g_fontLists;   // 96 characters from the space on, per OpenGL context (~0u: could not be made)
+
+// Drawn after XSI's overlay with plain OpenGL bitmaps; every state touched is read first and put back by hand (no
+// attribute pushes: XSI's stacks can be full).
+void DrawFps(double start, double spentMs) {
+    const HDC dc = wglGetCurrentDC();
+    const HGLRC rc = wglGetCurrentContext();
+    FpsView& v = g_fps[dc];
+    v.starts.push_back(start);
+    v.starts.erase(v.starts.begin(), std::find_if(v.starts.begin(), v.starts.end() - 1, [&](double at) { return start - at <= 1000.0; }));
+    v.spent = v.spent == 0.0 ? spentMs : v.spent * 0.9 + spentMs * 0.1;
+    char text[128];
+    if (v.starts.size() >= 2) {
+        const double each = (v.starts.back() - v.starts.front()) / double(v.starts.size() - 1);
+        snprintf(text, sizeof text, "%.0f fps   %.1f ms a frame   (Vulkan view %.1f ms)", 1000.0 / each, each, v.spent);
+    } else snprintf(text, sizeof text, "still   (Vulkan view %.1f ms a frame)", v.spent);
+
+    GLuint& base = g_fontLists[rc];
+    if (!base) {
+        const HFONT font = CreateFontW(-15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+        const HGDIOBJ old = SelectObject(dc, font);
+        base = glGenLists(96);
+        // (the first call fails now and then on some drivers: once more before giving up)
+        if (!base || (!wglUseFontBitmapsA(dc, 32, 96, base) && !wglUseFontBitmapsA(dc, 32, 96, base))) { if (base) glDeleteLists(base, 96); base = ~0u; }
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+    typedef void(APIENTRY * WindowPos)(GLint, GLint);
+    static const WindowPos windowPos = reinterpret_cast<WindowPos>(wglGetProcAddress("glWindowPos2i"));
+    if (base == ~0u || !windowPos) return;
+
+    GLint vp[4] = {}, program = 0, listBase = 0;
+    glGetIntegerv(GL_VIEWPORT, vp);
+    if (glUseProgram) { glGetIntegerv(GL_CURRENT_PROGRAM, &program); if (program) glUseProgram(0); }
+    const GLenum switches[] = {GL_DEPTH_TEST, GL_LIGHTING, GL_TEXTURE_2D, GL_BLEND, GL_FOG, GL_ALPHA_TEST, GL_STENCIL_TEST, GL_SCISSOR_TEST};
+    GLboolean was[sizeof switches / sizeof switches[0]];
+    for (size_t i = 0; i < sizeof switches / sizeof switches[0]; ++i) { was[i] = glIsEnabled(switches[i]); glDisable(switches[i]); }
+    GLfloat colour[4];
+    glGetFloatv(GL_CURRENT_COLOR, colour);
+    GLboolean mask[4];
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    glGetIntegerv(GL_LIST_BASE, &listBase);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glListBase(base - 32);
+    const GLsizei length = GLsizei(strlen(text));
+    const GLint x = vp[0] + 12, y = vp[1] + vp[3] - 22;
+    glColor3f(0.0f, 0.0f, 0.0f);   // a shadow first, readable on light and dark pictures alike (the colour is taken at the position)
+    windowPos(x + 1, y - 1);
+    glCallLists(length, GL_UNSIGNED_BYTE, text);
+    glColor3f(1.0f, 0.85f, 0.25f);
+    windowPos(x, y);
+    glCallLists(length, GL_UNSIGNED_BYTE, text);
+    glListBase(GLuint(listBase));
+    glColorMask(mask[0], mask[1], mask[2], mask[3]);
+    glColor4fv(colour);
+    for (size_t i = 0; i < sizeof switches / sizeof switches[0]; ++i) if (was[i]) glEnable(switches[i]);
+    if (program) glUseProgram(GLuint(program));
+}
 }  // namespace
 
 // ---- spike 2: what does the viewport's context offer? ----
@@ -427,6 +493,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
     else {
         const XSI::CRefArray overlay = MirrorOverlayObjects();
         if (overlay.GetCount() > 0) seq.RenderListUsingMode(overlay, XSI::siWireframe);
+        if (g_showFps && wglGetCurrentContext()) DrawFps(start, NowMs() - start);
     }
     CountRedraw(work, start, synced - start, rendered - synced, NowMs() - rendered);
 }
@@ -568,6 +635,7 @@ PLUGIN_EXPORT XSI::CStatus XsiVkViewMenu_Init(XSI::CRef& ref) {
     menu.AddCommandItem(L"Environment (HDR lighting, background)...", L"XsiVkEnvironmentSettings", item);
     menu.AddCommandItem(L"Post effects (glow, depth of field, color)...", L"XsiVkPostSettings", item);
     menu.AddSeparatorItem();
+    menu.AddCommandItem(L"Frame rate on / off", L"XsiVkFrameRate", item);
     menu.AddCommandItem(L"Flip normal map green", L"XsiVkFlipNormals", item);
     menu.AddCommandItem(L"Re-read the scene", L"XsiVkRefresh", item);
     return XSI::CStatus::OK;
@@ -652,6 +720,16 @@ PLUGIN_EXPORT XSI::CStatus XsiVkStats_Execute(XSI::CRef&) {
 }
 
 PLUGIN_EXPORT XSI::CStatus XsiVkFlipNormals_Init(XSI::CRef&) { return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkFrameRate_Init(XSI::CRef&) { return XSI::CStatus::OK; }
+PLUGIN_EXPORT XSI::CStatus XsiVkFrameRate_Execute(XSI::CRef&) {
+    g_showFps = !g_showFps;
+    g_fps.clear();
+    Log(g_showFps ? "frame rate shown in the Vulkan views (top left)" : "frame rate hidden");
+    XSI::CValue unused;
+    XSI::Application().ExecuteCommand(L"Refresh", XSI::CValueArray(), unused);   // (shows or hides it at once)
+    return XSI::CStatus::OK;
+}
+
 PLUGIN_EXPORT XSI::CStatus XsiVkFlipNormals_Execute(XSI::CRef&) {
     g_invertNormalY = !g_invertNormalY;
     Report(std::string("normal map green channel ") + (g_invertNormalY ? "inverted" : "as stored") + " (move the view to see it)\n", true);

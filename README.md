@@ -48,8 +48,13 @@ Close Softimage (or unload the add-on) before rebuilding, because it keeps the D
 
 ## Menu, hotkey and commands
 
-**Menu:** a viewport's display mode menu has **Vulkan View Options**: the effects and environment settings, flipping
-normal maps and re-reading the scene.
+**Menu:** a viewport's display mode menu has **Vulkan View Options**: the effects and environment settings, the frame
+rate readout, flipping normal maps and re-reading the scene.
+
+**Frame rate:** Vulkan View Options > **Frame rate on / off** (`Application.XsiVkFrameRate()`) shows in the top left
+corner of every Vulkan view the redraws per second over the last second, the milliseconds between them, and the time
+the Vulkan view itself took (reading the scene, rendering, Softimage's overlay; smoothed). A view that has nothing new
+to draw does not redraw, so it says "still". Off when Softimage starts.
 
 **Hotkey:** bind the command `XsiVkSetView` in Softimage's keyboard mapping; it puts the view under the mouse in the
 XsiVulkan mode.
