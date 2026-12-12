@@ -240,6 +240,17 @@ ground shadow.
   and for the first two lights that cast shadows: where stones, creases and objects meet a surface, which the shadow
   maps and the half size traced shadows miss. They reach 48 pixels and only know what the view sees. How much they show
   depends on the light: a low or side light shows them clearly, a high sun on rounded shapes hardly at all.
+- **Many lights** (light culling, on by default): up to 1024 scene lights. Up to 16 are drawn as before, every pixel
+  taking all of them. With more, the screen is cut into tiles (16 pixels, larger on very large views) and each frame
+  lists the lights that may reach each tile; a pixel takes only those. A light that falls off with distance (Match Cycles'
+  point, spot and area lights) is left out where it would add less than **Left out below** to the picture (a share of
+  white after the exposure, 0.001 by default), fading to nothing there rather than stopping at an edge; each such light
+  is that much darker everywhere it reaches, so where very many overlap, lower it (or switch culling off) if they look
+  darker than without culling. Lights without falloff (Softimage's own lights outside Match Cycles, infinite lights) reach
+  everywhere and are taken by every pixel, so culling only speeds up scenes of lights with falloff. Shadow maps still go
+  to the first lights that cast shadows (eight maps); the rest light without shadows. Volumes take the first four lights
+  that may reach the pixel. Bounce light and traced reflections light what they hit with every light (with the same
+  falloff cut-off), one shadow ray each, so a thousand lights there are slow. Off: every pixel takes every light.
 
 ## Debug views
 
@@ -457,8 +468,8 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
   read (a cycNormalMap's Strength and the Vulkan PBR node's Normal scale are). `Application.XsiVkFlipNormals()` turns the green channel over.
 - Phong highlights for Phong and Blinn materials: XSI's specular colour and decay, or an image wired to the surface
   shader's `specular` input; the shader's "Enable Specular" switch is honoured.
-- Up to 16 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
-  headlight when the scene has none.
+- Up to 1024 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
+  headlight when the scene has none. Past 16, see [Many lights](#shadows-occlusion-reflections-and-bounce-light).
 - Without bounce light the environment reaches surfaces even where they are hidden from the sky.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
 - A frame change, a transform or a visibility change looks at every visible mesh's points and updates those that moved.

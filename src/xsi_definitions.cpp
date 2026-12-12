@@ -342,6 +342,8 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"Refine", L"Refine when still", true);
     whole(L"RefineSamples", L"Frames averaged", 64, 4, 256);
     flag(L"TemporalAA", L"Temporal anti-aliasing", true);
+    flag(L"LightCulling", L"Light culling", true);
+    real(L"LightCutoff", L"Left out below (share of white)", 0.001, 0.0001, 0.05);
     flag(L"Shadows", L"Shadows", true);
     whole(L"ShadowLights", L"Lights casting shadows", 3, 0, 8);
     real(L"ShadowSoftness", L"Softness", 2.0, 0.0, 16.0);
@@ -396,6 +398,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Cycles renderer: its lights, world, exposure and view transform", {L"MatchCycles"});
     group(L"Still views: frames are averaged while nothing changes, which clears grain and smooths edges", {L"Refine", L"RefineSamples"});
     group(L"Moving views: each frame is shifted by a part of a pixel and blended with the ones before, which smooths edges (FXAA is left out)", {L"TemporalAA"});
+    group(L"Many lights (more than 16): each pixel takes only those that may reach its part of the screen", {L"LightCulling", L"LightCutoff"});
     group(L"Shadows", {L"Shadows", L"ShadowLights", L"ShadowSoftness", L"ShadowStrength", L"ContactShadows", L"GroundShadow", L"GroundHeight"});
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength", L"BounceDenoise"});

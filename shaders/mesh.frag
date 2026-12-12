@@ -150,18 +150,19 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
     vec3 colour = vec3(0.0), coatColour = vec3(0.0);
     diffuse = vec3(0.0);
     gMirrorRough = roughness;
-    const int count = int(scene.info.z);
+    const int count = int(scene.info.z), near = lightsNear(gl_FragCoord.xy / scene.info.xy);
     const float direct = mix(1.0, occlusion, scene.sizes.w);
     // light strengths are XSI's colours times pi, so a white matt surface facing a white light comes out white
-    for (int i = 0; i < count; ++i) {
+    for (int k = 0; k < near; ++k) {
+        const int i = lightNear(k);
         float reach;
         const vec3 l = towardsLight(i, p, reach);
         if (dot(n, l) <= 0.0 || reach <= 0.0) continue;
         const float open = shadowAt(i, p, n) * direct;
         vec3 s = l;
         float wider = 0.0, shown = 1.0;   // how much of the highlight is worked out here
-        if (int(scene.lights[i].positionType.w + 0.5) == 3) {
-            const Light light = scene.lights[i];
+        const Light light = lightAt(i);
+        if (int(light.positionType.w + 0.5) == 3) {
             const vec3 centre = light.positionType.xyz, across = light.axisU.xyz, down = light.axisV.xyz, r = reflect(-v, n);
             const float along = dot(r, light.directionCone.xyz), t = abs(along) > 1e-5 ? dot(centre - p, light.directionCone.xyz) / along : -1.0;
             const vec3 hit = t > 0.0 ? p + r * t - centre : vec3(0.0);
@@ -170,7 +171,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
             wider = sqrt(light.axisV.w / kPi) / (2.0 * length(to));
             if (light.shape.x > 0.5) shown = 1.0 - lampShare(roughness);   // the rest is what the surface mirrors
         }
-        const vec3 radiance = scene.lights[i].color.rgb * (kPi * reach * open);
+        const vec3 radiance = light.color.rgb * (kPi * reach * open);
         colour += shown * reflectance(n, v, l, s, wider, radiance, f0, roughness, metallic, diffuse);
         if (gSheen > 0.0) colour += sheenLobe(n, v, l, radiance);
         if (gCoat > 0.0) coatColour += coatLobe(n, v, l, radiance);   // the area light's own shape is not followed here
@@ -231,12 +232,13 @@ void thinParts(vec3 n, vec3 p, vec3 radius, vec3 colour, float metallic, float o
     diffuse *= 1.0 - exp(-0.65 * depths);
     if (through.r + through.g + through.b < 0.002) return;
     vec3 back = scene.environment.x > 0.5 ? irradiance(-n) : vec3(kAmbient * occlusion);
-    const int count = int(scene.info.z);
-    for (int i = 0; i < count; ++i) {
+    const int near = lightsNear(uv);   // (the far side is along the same ray)
+    for (int k = 0; k < near; ++k) {
+        const int i = lightNear(k);
         float reach;
         const vec3 l = towardsLight(i, behind, reach);
         const float facing = dot(-n, l);
-        if (facing > 0.0 && reach > 0.0) back += scene.lights[i].color.rgb * (facing * reach * shadowOf(i, behind, -n));
+        if (facing > 0.0 && reach > 0.0) back += lightAt(i).color.rgb * (facing * reach * shadowOf(i, behind, -n));
     }
     // the surface colour is put on later: divided by it here
     diffuse += back * through * ((1.0 - metallic) / max(colour, vec3(0.02)));
@@ -419,14 +421,17 @@ void main() {
         if (scene.environment.x > 0.5 && scene.skyInfo.x > 0.5) light = toScreen(clamp(fromAround(n, occlusion, false), 0.0, 1.0));
         else light = !bouncing ? ambient * occlusion : scene.environment.x > 0.5 ? toScreen(clamp(bounced(), 0.0, 1.0)) : bounced();
         vec3 measured = vec3(0.0);   // physical lights are linear light: added up first, then made a screen colour
-        for (int i = 0; i < count; ++i) {
+        const int near = lightsNear(gl_FragCoord.xy / scene.info.xy);
+        for (int k = 0; k < near; ++k) {
+            const int i = lightNear(k);
             float reach;
             const vec3 l = towardsLight(i, p, reach);
             if (reach <= 0.0) continue;
             const float shadow = dot(n, l) > 0.0 ? shadowAt(i, p, n) : 1.0;
-            const vec3 arriving = scene.lights[i].color.rgb * (max(dot(n, l), 0.0) * reach * shadow * direct);
-            if (scene.lights[i].shape.x > 0.5) measured += arriving; else light += arriving;
-            shine += scene.lights[i].color.rgb * (highlight(n, l, toEye, exponent) * min(reach, 1.0) * shadow);
+            const Light lamp = lightAt(i);
+            const vec3 arriving = lamp.color.rgb * (max(dot(n, l), 0.0) * reach * shadow * direct);
+            if (lamp.shape.x > 0.5) measured += arriving; else light += arriving;
+            shine += lamp.color.rgb * (highlight(n, l, toEye, exponent) * min(reach, 1.0) * shadow);
         }
         light += toScreen(clamp(measured, 0.0, 1.0));
     }

@@ -103,15 +103,17 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
         }
         light += lampLight(viewNormal) * (all > 0.0 ? open / all : 1.0);
     }
+    // (every light: the point met may be anywhere; culled lights reach nothing beyond their cut-off, see towardsLight)
     const int count = int(scene.info.z);
     for (int i = 0; i < count; ++i) {
         float reach;
         const vec3 l = towardsLight(i, seen, reach);
         const float facing = dot(viewNormal, l);
         if (facing <= 0.0 || reach <= 0.0) continue;
-        const int type = int(scene.lights[i].positionType.w + 0.5);
-        const float distance_ = type == 0 || type == 2 || type == 3 ? length(scene.lights[i].positionType.xyz - seen) : 1e30;
-        if (!blocked(p, toWorld(l), distance_)) light += scene.lights[i].color.rgb * (facing * reach);
+        const Light lamp = lightAt(i);
+        const int type = int(lamp.positionType.w + 0.5);
+        const float distance_ = type == 0 || type == 2 || type == 3 ? length(lamp.positionType.xyz - seen) : 1e30;
+        if (!blocked(p, toWorld(l), distance_)) light += lamp.color.rgb * (facing * reach);
     }
     if (count == 0 && scene.environment.x < 0.5) light += vec3(0.5 * max(dot(n, -direction), 0.0));
     return lamps_ + kept * min(albedo * light, vec3(16.0));
