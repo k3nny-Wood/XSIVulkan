@@ -101,7 +101,8 @@ struct DisplaceInput {
 // ICE instances: a particle whose shape refers to an object shows that object's meshes (with the object's children when
 // the reference is a branch one), placed by the particle (Sycles' way: see UploadCloud and MirrorSync's draw list)
 struct ParticleMaster { X3DObject root; std::vector<uint32_t> members; };
-struct ParticleCopy { uint32_t master = 0; MATH::CMatrix4 local; };   // the particle's place in the cloud
+// the particle's place in the cloud, and where it will be a little later (motion blur; `moves`: not where it is now)
+struct ParticleCopy { uint32_t master = 0; MATH::CMatrix4 local, later; bool moves = false; };
 
 struct Entry {
     X3DObject object;
@@ -134,6 +135,7 @@ struct Entry {
     bool hasLater = false;      // the renderer has those later points
     // hair, ICE strands and particles cannot be read at another time: their motion blur comes from how they moved (MotionAhead)
     particles::Motion motion;
+    particles::Motion copyMotion;   // ... and a point cloud's instances (without a velocity), by their positions
     double laterAhead = 0.0, laterSeconds = 0.0;   // the later time their later points were made for (0: motion blur off)
     bool coloursRead = false;   // the vertex colours were looked at (they are read again when the topology or the setting changes)
     // nothing makes its shape change with time (ShapeFollowsTime): a frame change reads it only now and then, in case
@@ -158,6 +160,10 @@ struct PhaseTimer {   // adds the time from here to the end of the scope (or to 
 struct DisplaceSettings { bool on = true, cycles = true; size_t budget = 1000000; };
 DisplaceSettings g_displace;
 bool g_vertexColours = true;
+bool g_instancing = true;   // a point cloud's ICE instances of a mesh are one instanced draw item (else one item each)
+// the renderer's instance sets (InteropSetInstances), by point cloud and instanced mesh; the ones not drawn go after each sync
+std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_placeIds;
+uint32_t g_nextPlaceId = 1;
 bool g_volumesOn = true;
 int g_volumeSteps = 40, g_volumeResolution = 64;
 // The camera meshes are split for: that of one perspective view, taken anew when it has come to rest somewhere else.
@@ -2126,6 +2132,9 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     const bool hasId = idAttr.IsValid() && idAttr.GetDataArray(ids) == CStatus::OK && ids.GetCount() == count;
     std::vector<float> later;      // (3 floats a particle drawn)
     std::vector<uint32_t> keys;
+    std::vector<float> copyAt;     // ... and the same for the instances, which move on their own
+    std::vector<uint32_t> copyKeys;
+    std::vector<MATH::CTransformation> copyPlaces;
     for (ULONG i = 0; i < count; ++i) {
         MATH::CShape shape = hasShape ? MATH::CShape(shapes[i]) : MATH::CShape();
         if (shape.GetType() == siICEShapeReference) {
@@ -2165,7 +2174,21 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
             place.SetTranslationFromValues(at.GetX(), at.GetY(), at.GetZ());
             ParticleCopy copy;
             copy.master = master;
-            copy.local = place.GetMatrix4();
+            copy.local = copy.later = place.GetMatrix4();
+            if (hasVelocity) {   // carried by its velocity (turned as it is now)
+                const MATH::CVector3f& v = velocities[i];
+                const float step[3] = {float(v.GetX() * seconds), float(v.GetY() * seconds), float(v.GetZ() * seconds)};
+                if (step[0] != 0.0f || step[1] != 0.0f || step[2] != 0.0f) {
+                    MATH::CTransformation moved = place;
+                    moved.SetTranslationFromValues(at.GetX() + step[0], at.GetY() + step[1], at.GetZ() + step[2]);
+                    copy.later = moved.GetMatrix4();
+                    copy.moves = true;
+                }
+            } else if (blur) {
+                copyAt.insert(copyAt.end(), {at.GetX(), at.GetY(), at.GetZ()});
+                if (hasId) copyKeys.push_back(uint32_t(ids[i]));
+                copyPlaces.push_back(place);
+            }
             copies.push_back(copy);
             const float key[11] = {float(master), float(branch), at.GetX(), at.GetY(), at.GetZ(), size * scale.GetX(), size * scale.GetY(), size * scale.GetZ(), turn.GetX(), turn.GetY(), turn.GetZ()};
             mix(key, sizeof key);
@@ -2196,6 +2219,19 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
         if (hasId) keys.push_back(uint32_t(ids[i]));
     }
     list.resize(kept);
+    // instances without a velocity: by how they moved since the frame before, as the particles below
+    if (!copyPlaces.empty()) {
+        std::vector<float> copyLater;
+        e.copyMotion.Later(copyAt, copyKeys, true, frame, ahead, copyLater);
+        if (copyLater.size() == copyAt.size())
+            for (size_t n = 0; n < copies.size(); ++n) {
+                const float* to = &copyLater[n * 3];
+                if (to[0] == copyAt[n * 3] && to[1] == copyAt[n * 3 + 1] && to[2] == copyAt[n * 3 + 2]) continue;
+                copyPlaces[n].SetTranslationFromValues(to[0], to[1], to[2]);
+                copies[n].later = copyPlaces[n].GetMatrix4();
+                copies[n].moves = true;
+            }
+    } else e.copyMotion = particles::Motion();
     e.copies = std::move(copies);
     e.masters = std::move(masters);
     // the instanced meshes are read now if they were not (a hidden one is not otherwise)
@@ -2962,6 +2998,7 @@ bool MirrorReleased() { return g_released; }
 // scene is not followed until a view draws again (which reads everything, as after MirrorReset).
 void MirrorRelease() {
     InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
+    g_placeIds.clear();
     g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
     g_environmentFile.clear();
     g_changedNames.clear();
@@ -3138,6 +3175,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_released = false;
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
+        g_placeIds.clear();
         g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
@@ -3151,6 +3189,8 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         bool colours = true;
         const Property effects(Application().GetActiveSceneRoot().GetProperties().GetItem(L"XsiVkEffects"));
         if (effects.IsValid()) { const CValue v = effects.GetParameterValue(L"VertexColours"); if (!v.IsEmpty()) colours = bool(v); }
+        g_instancing = true;
+        if (effects.IsValid()) { const CValue v = effects.GetParameterValue(L"Instancing"); if (!v.IsEmpty()) g_instancing = bool(v); }
         bool volumesOn = true;
         int volumeSteps = 40, volumeResolution = 64;
         if (effects.IsValid()) {
@@ -3233,9 +3273,10 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     g_volumeItems.clear();
     long vertices = 0, triangles = 0;
     size_t meshes = 0;
-    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const KinematicState* mover = nullptr) {
+    auto add = [&](uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const KinematicState* mover = nullptr, uint32_t instances = 0) {
         DrawItem d{};
         d.mesh = id;
+        d.instances = instances;
         Columns(matrix, d.model);
         if (g_motion.on && mover) {   // where the object will be a little later
             Columns(mover->GetTransform(CTime(g_motion.frame + g_motion.later)).GetMatrix4(), d.modelLater);
@@ -3292,6 +3333,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     }
     // ICE instances: each instanced mesh where its particle puts it. A mesh keeps its place relative to the instanced
     // object (its root), and the root's place is replaced by the particle's in the cloud: member * root^-1 * particle * cloud.
+    // With instancing a mesh's instances in a cloud are one item at the cloud's place, drawn at each of the places
+    // member * root^-1 * particle in it, and blurred by how the cloud moves and how each particle does (UploadCloud).
+    std::set<uint32_t> placesDrawn;
     for (auto& m : g_meshes) {
         Entry& e = m.second;
         if (e.copies.empty() || !e.visible || !e.object.IsValid() || g_leftOut.count(m.first)) continue;
@@ -3312,6 +3356,55 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
                 list.push_back({member, at});
             }
         }
+        if (g_instancing) {
+            std::map<uint32_t, std::vector<const ParticleCopy*>> byMaster;
+            for (const ParticleCopy& copy : e.copies) byMaster[copy.master].push_back(&copy);
+            const bool blur = g_motion.on && g_motion.strands;
+            std::vector<float> places, later;
+            for (const auto& master : relative) {
+                const auto found = byMaster.find(master.first);
+                if (found == byMaster.end()) continue;
+                const std::vector<const ParticleCopy*>& copies = found->second;
+                bool moves = false;
+                if (blur) for (const ParticleCopy* copy : copies) moves = moves || copy->moves;
+                for (const auto& member : master.second) {
+                    const Entry& shown = g_meshes[member.first];
+                    bool volume = false;   // (a volume's box is placed on its own: such a mesh is not instanced)
+                    for (const Part& part : shown.parts) {
+                        const auto info = g_materials.find(part.material);
+                        if (info != g_materials.end() && info->second.volume) volume = true;
+                    }
+                    if (volume) {
+                        for (const ParticleCopy* copy : copies) {
+                            MATH::CMatrix4 placed, matrix;
+                            placed.Mul(copy->local, cloud);
+                            matrix.Mul(member.second, placed);
+                            add(member.first, shown, matrix);
+                        }
+                        continue;
+                    }
+                    places.resize(copies.size() * 16);
+                    later.resize(moves ? copies.size() * 16 : 0);
+                    for (size_t k = 0; k < copies.size(); ++k) {
+                        MATH::CMatrix4 at;
+                        at.Mul(member.second, copies[k]->local);
+                        Columns(at, &places[k * 16]);
+                        if (!moves) continue;
+                        at.Mul(member.second, copies[k]->later);
+                        Columns(at, &later[k * 16]);
+                    }
+                    uint32_t& place = g_placeIds[{m.first, member.first}];
+                    if (!place) place = g_nextPlaceId++;
+                    placesDrawn.insert(place);
+                    InteropSetInstances(place, places.data(), moves ? later.data() : nullptr, uint32_t(copies.size()));
+                    add(member.first, shown, cloud, std::addressof(e.global), place);
+                    // (counted as the items they stand for)
+                    const size_t more = copies.size() - 1;
+                    meshes += more; vertices += long(more) * shown.vertexCount; triangles += long(more) * shown.triangleCount;
+                }
+            }
+            continue;
+        }
         for (const ParticleCopy& copy : e.copies) {
             const auto found = relative.find(copy.master);
             if (found == relative.end()) continue;
@@ -3323,6 +3416,11 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
                 add(member.first, g_meshes[member.first], matrix);
             }
         }
+    }
+    for (auto p = g_placeIds.begin(); p != g_placeIds.end();) {   // clouds and meshes no longer drawn so
+        if (placesDrawn.count(p->second)) { ++p; continue; }
+        InteropRemoveInstances(p->second);
+        p = g_placeIds.erase(p);
     }
     // what the instances show: the same meshes, each at the place its instance gives it
     for (const auto& i : g_instances) {

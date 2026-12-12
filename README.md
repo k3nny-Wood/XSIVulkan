@@ -318,8 +318,11 @@ moved since the read at the frame before (particles matched by `ID` when they ha
 strands when their layout is unchanged, else an ICE strand goes with its particle's `PointVelocity`). Each shape or tube ring keeps
 its size and turn and moves with its particle or point. So after a jump of more than 4 frames, or at the first frame after switching
 the blur on, they are sharp until the next frame step; things that stand still cost nothing. The later points take one more vertex
-buffer of the mesh's size, and the last two reads of the points are kept on the processor. Not blurred: instances (ICE instances
-of objects too), displaced meshes, NURBS surfaces, the sky, see-through surfaces and orthographic views.
+buffer of the mesh's size, and the last two reads of the points are kept on the processor. ICE instances of objects blur with
+their cloud's movement and, under **MotionStrands**, their particles' in the same way (each instance moves with its particle and
+keeps its size and turn; a particle's `AngularVelocity` is not followed); this needs **Instancing** on (see
+[ICE particles](#ice-particles)). Not blurred: model instances, displaced meshes, NURBS surfaces, the sky, see-through surfaces and
+orthographic views.
 
 ### FX Tree over the viewport
 
@@ -363,7 +366,17 @@ materials, placed as Sycles renders them: the object's meshes keep their place r
 `Size` times `Scale`, turned by `Orientation` and put at `PointPosition` in the cloud. A branch reference brings the object's
 children too. A hidden object is still instanced. As in Sycles, a cloud without a `Size` attribute shows no instances, and the
 older instance shape type (an index without an object) is a sphere. Not followed: `ShapeInstanceTime` (animated instances show
-the object as it is now), particle colour on instances, motion blur.
+the object as it is now), particle colour on instances.
+
+With **Instancing** (on by default, in the effects settings under Volumes) all the instances of one mesh in a cloud are drawn
+together: one draw a pass for each mesh and material of the instanced object, however many particles show it, with each
+instance's place read on the graphics card. A mesh is then tested against the view and the lights once, by the box around
+all its instances, so a cloud partly out of view still draws all of them (the graphics card drops the ones outside), and it
+counts as one caster for the shadow maps. Ray tracing still sees every instance on its own, up to the card's limit of ray
+tracing instances. The places take 112 bytes an instance, sent to the card with each frame drawn. Switched off, each instance
+is an object of its own as before, without motion blur (worth trying if instances look wrong). A mesh whose material is a
+volume is never instanced. `Application.XsiVkStats()` says how many of the items drawn were instanced and how many instances
+each had on average.
 
 ## Hair and ICE strands
 
@@ -501,6 +514,7 @@ After editing a shader: `python tools/mkshaders.py`.
 | `src/match_cycles.*`, `src/color_lut.*` | Match Cycles: the render's light units and view transform |
 | `src/xsi_definitions.cpp` | The "Vulkan PBR" Render Tree node and the environment settings property |
 | `src/raytrace.inc` | Acceleration structures for the ray traced effects |
+| `shaders/place.glsl`, `shaders/*_placed.vert` | Instanced items (ICE instances): each instance's place, read by the vertex shaders built with `PLACED` |
 | `src/environment.*` | Reads .hdr panoramas and prepares diffuse and specular environment light |
 | `src/scene_timing.*` | Spike 5: timing of geometry reads and counting of scene events |
 | `src/interop_test.cpp` | Standalone pixel-checked test, no Softimage needed |

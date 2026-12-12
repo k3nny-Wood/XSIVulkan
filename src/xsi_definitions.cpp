@@ -369,6 +369,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"Volumes", L"Show volumes (Cycles Principled Volume)", true);
     whole(L"VolumeSteps", L"Steps along each ray (more: smoother, slower)", 40, 8, 128);
     whole(L"VolumeResolution", L"Density grid cells along the longest side", 64, 16, 128);
+    flag(L"Instancing", L"Draw ICE instances together (GPU instancing)", true);
     flag(L"Displacement", L"True displacement", true);
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
@@ -404,6 +405,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     group(L"Vertex colours (multiply the surface colour; not on displaced meshes)", {L"VertexColours"});
     group(L"Volumes (a mesh whose material has a Principled Volume; display only)", {L"Volumes", L"VolumeSteps", L"VolumeResolution"});
+    group(L"ICE instances (off: each instance is drawn on its own, without motion blur)", {L"Instancing"});
     group(L"True displacement (Cycles Displacement node, or the PBR node set to it)", {L"Displacement", L"DisplacementTriangles"});
     return CStatus::OK;
 }

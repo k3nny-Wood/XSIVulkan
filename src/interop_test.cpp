@@ -322,6 +322,134 @@ static void VertexColourChecks(unsigned fbo, BindFn bindF) {
     Check(at(-0.9f).c[1] > 240 && at(0.9f).c[0] > 240, "the surface is white again");
 }
 
+// ICE instances drawn as one instanced item (DrawItem::instances): the same picture as each instance drawn as an item of its own,
+// in the passes that draw meshes, and with motion blur from each instance's later place.
+static void InstanceChecks(unsigned fbo, BindFn bindF) {
+    const int w = 640, h = 360;
+    std::string err;
+    auto at = [&](float x, float y) { return Read(int((x * 0.5f + 0.5f) * w), int((y * 0.5f + 0.5f) * h)); };
+    ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
+    f.projection[10] = -0.1f;   // orthographic, looking along -z
+    f.shadowStrength = 1.0f; f.shadowSoftness = 1.0f;
+    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    auto draw = [&](const std::vector<DrawItem>& items) {
+        bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+        glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+        glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        const bool ok = InteropRender(f, items, err);
+        if (!ok) printf("FAIL: %s\n", err.c_str());
+        Check(ok, "an instancing frame renders");
+    };
+    auto quad = [&](uint32_t id, const float c[4][3]) {
+        float v[32] = {};
+        for (int i = 0; i < 4; ++i) { for (int k = 0; k < 3; ++k) v[i * 8 + k] = c[i][k]; v[i * 8 + 5] = 1.0f; }
+        const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
+        Check(InteropSetMesh(id, v, 4, two, 6, err), "instancing quad uploads");
+    };
+    const float floor_[4][3] = {{-0.9f, -0.9f, 0}, {0.9f, -0.9f, 0}, {0.9f, 0.9f, 0}, {-0.9f, 0.9f, 0}};
+    const float small_[4][3] = {{-0.1f, -0.1f, 0}, {0.1f, -0.1f, 0}, {0.1f, 0.1f, 0}, {-0.1f, 0.1f, 0}};
+    quad(70, floor_); quad(71, small_);
+    auto mul = [](const float* a, const float* b, float* c) {
+        for (int col = 0; col < 4; ++col) for (int r = 0; r < 4; ++r) {
+            float v = 0.0f;
+            for (int k = 0; k < 4; ++k) v += a[k * 4 + r] * b[col * 4 + k];
+            c[col * 4 + r] = v;
+        }
+    };
+    // three places in a row over the floor, each stretched along x and turned 30 degrees about y (their normals turn too), and
+    // a little later each a quarter further along x
+    const int n = 3;
+    float places[n * 16], later[n * 16];
+    for (int k = 0; k < n; ++k) {
+        float* p = &places[k * 16];
+        Identity(p);
+        p[0] = 1.5f * 0.8660254f; p[2] = -1.5f * 0.5f; p[8] = 0.5f; p[10] = 0.8660254f;
+        p[12] = -0.5f + 0.5f * float(k); p[13] = 0.1f; p[14] = 0.5f;
+        std::memcpy(&later[k * 16], p, sizeof(float) * 16);
+        later[k * 16 + 12] += 0.25f;
+    }
+    float model[16]; Identity(model); model[0] = 1.1f; model[13] = -0.1f;   // the cloud: stretched and moved too
+    const DrawItem ground = Item(70, 200, 200, 200);
+    DrawItem one = Item(71, 200, 60, 60);
+    std::memcpy(one.model, model, sizeof model);
+    std::vector<DrawItem> separate{ground};
+    for (int k = 0; k < n; ++k) { DrawItem d = one; mul(model, &places[k * 16], d.model); separate.push_back(d); }
+    DrawItem group = one; group.instances = 7;
+    InteropSetInstances(7, places, nullptr, n);
+    const std::vector<DrawItem> together{ground, group};
+    auto picture = [&]() {
+        std::vector<Px> grid;
+        for (int y = 0; y < 18; ++y) for (int x = 0; x < 32; ++x) grid.push_back(Read((x * 2 + 1) * w / 64, (y * 2 + 1) * h / 36));
+        return grid;
+    };
+    // drawn twice each, for what carries on from frame to frame (temporal anti-aliasing); points on an edge may differ a little
+    auto alike = [&](const char* what) {
+        draw(separate); draw(separate);
+        const std::vector<Px> a = picture();
+        draw(together); draw(together);
+        const std::vector<Px> b = picture();
+        int off = 0;
+        long sum = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            int most = 0;
+            for (int c = 0; c < 3; ++c) { const int d = abs(int(a[i].c[c]) - int(b[i].c[c])); most = (std::max)(most, d); sum += d; }
+            if (most > 6) ++off;
+        }
+        Check(off <= 3, what);
+        if (off > 3) printf("  %d of %d points differ (%.2f on average)\n", off, int(a.size()), double(sum) / double(a.size() * 3));
+    };
+    draw({ground});
+    const Px bare = at(0.0f, 0.0f);
+    draw(together);
+    for (float x : {-0.55f, 0.0f, 0.55f}) Check(at(x, 0.0f).c[0] > at(x, 0.0f).c[1] + 40, "each instance shows at its place");
+    Check(Near(at(0.0f, 0.6f), bare.c[0], bare.c[1], bare.c[2]), "and nowhere else");
+    alike("instances drawn as one item look as the items they stand for");
+    f.shadowLights = 1; alike("and so do their shadows");
+    f.occlusionRadius = 0.25f; f.occlusionStrength = 1.0f; f.occlusionOnDirect = 1.0f; f.occlusion = 1; alike("and their ambient occlusion");
+    f.occlusion = 0; f.shadowLights = 0;
+    f.temporalAA = 1; alike("with temporal anti-aliasing (its unshifted depth too)");
+    f.temporalAA = 0;
+    {   // motion blur: each instance from its place to its later one
+        draw(together);
+        const Px before = at(0.2f, 0.0f);
+        f.motionBlur = 2.0f; f.motionLongest = 400.0f; f.motionSamples = 24; f.motionPosition = 1.0f;
+        std::memcpy(f.viewLater, f.view, sizeof f.viewLater);
+        InteropSetInstances(7, places, later, n);
+        for (int k = 0; k < n; ++k) { DrawItem& d = separate[1 + k]; d.moving = true; mul(model, &later[k * 16], d.modelLater); }
+        draw(together);
+        Check(at(0.2f, 0.0f).c[0] > before.c[0] + 25, "instances that move streak along their movement");
+        alike("as the items they stand for do");
+        f.motionBlur = 0.0f;
+        for (int k = 0; k < n; ++k) separate[1 + k].moving = false;
+        InteropSetInstances(7, places, nullptr, n);
+    }
+    if (InteropHasRayTracing()) {   // bounce light: the instances are in the ray tracing scene one by one
+        f.bounceRays = 8; f.bounceStrength = 1.0f;
+        alike("ray traced bounce light finds the instances");
+        f.bounceRays = 0;
+    }
+    {   // other places: drawn there now
+        float up[n * 16];
+        std::memcpy(up, places, sizeof up);
+        for (int k = 0; k < n; ++k) up[k * 16 + 13] += 0.4f;
+        InteropSetInstances(7, up, nullptr, n);
+        draw(together);
+        Check(at(0.0f, 0.4f).c[0] > at(0.0f, 0.4f).c[1] + 40 && Near(at(0.0f, 0.0f), bare.c[0], bare.c[1], bare.c[2]), "instances follow their new places");
+    }
+    group.instances = 8;   // not given
+    draw({ground, group});
+    Check(Near(at(0.0f, 0.4f), bare.c[0], bare.c[1], bare.c[2]), "an item with unknown instances is not drawn");
+    InteropSetInstances(7, places, nullptr, 0);
+    draw(together);
+    Check(Near(at(0.0f, 0.0f), bare.c[0], bare.c[1], bare.c[2]), "nor one with none");
+    InteropSetInstances(7, places, nullptr, n);
+    InteropRemoveInstances(7);
+    draw(together);
+    Check(Near(at(0.0f, 0.0f), bare.c[0], bare.c[1], bare.c[2]), "nor one whose instances were taken away");
+    InteropClearMeshes();
+    printf("instancing checks done\n");
+}
+
 // Two layers of pictures blended by a mask, and their tiling.
 static void LayerChecks(unsigned fbo, BindFn bindF) {
     const int w = 640, h = 360;
@@ -2106,6 +2234,7 @@ int main(int argc, char** argv) {
     LayerChecks(fbo[0], bindF);
     VertexColourChecks(fbo[0], bindF);
     VolumeChecks(fbo[0], bindF);
+    InstanceChecks(fbo[0], bindF);
     {   // XsiVkStats' GPU times: every rendered frame was timed (unless the queue has no timestamps)
         const std::string times = InteropGpuTimes();
         printf("%s", times.c_str());
