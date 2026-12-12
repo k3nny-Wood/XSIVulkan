@@ -98,8 +98,15 @@ struct DisplaceInput {
     uint64_t stamp = 0;                  // another for every mesh read
 };
 
+// ICE instances: a particle whose shape refers to an object shows that object's meshes (with the object's children when
+// the reference is a branch one), placed by the particle (Sycles' way: see UploadCloud and MirrorSync's draw list)
+struct ParticleMaster { X3DObject root; std::vector<uint32_t> members; };
+struct ParticleCopy { uint32_t master = 0; MATH::CMatrix4 local; };   // the particle's place in the cloud
+
 struct Entry {
     X3DObject object;
+    std::map<uint32_t, ParticleMaster> masters;   // a point cloud's instanced objects, by object id
+    std::vector<ParticleCopy> copies;             // ... and its particles showing them
     Parameter visibility;   // cached: looking the property up again is slow
     long vertexCount = -1, triangleCount = -1, nodeCount = -1;
     std::vector<uint32_t> nodeVertex;   // a renderer vertex is an XSI node (a polygon corner: one normal, one UV)
@@ -1690,6 +1697,11 @@ template <class Visit> void WalkInstance(const Instance& instance, const Placed*
 // Which meshes are to be kept current although they may not be drawn themselves.
 void MarkInstanced() {
     for (auto& m : g_meshes) { m.second.instanced = false; m.second.viewVisible = IsVisible(m.second.visibility); }
+    for (const auto& m : g_meshes) {   // what ICE instances show is kept current too, a hidden object included (as Sycles renders it)
+        if (m.second.copies.empty() || !IsVisible(m.second.visibility)) continue;
+        for (const auto& master : m.second.masters)
+            for (uint32_t id : master.second.members) { const auto found = g_meshes.find(id); if (found != g_meshes.end()) found->second.instanced = true; }
+    }
     for (auto& i : g_instances) i.second.visible = IsVisible(i.second.visibility);
     for (auto& m : g_models)
         for (auto& s : m.second.scaling) s.second.softimage = !s.second.parameter.IsValid() || bool(s.second.parameter.GetValue());
@@ -2005,6 +2017,7 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
 // nor, with `watchUvs`, any UV.
 // The particles of a point cloud: each one's place, size, turn, colour and shape from the ICE attributes, made into one mesh.
 bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err);
+bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved, bool watchUvs);
 bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
     const Geometry geom(e.object.GetActivePrimitive().GetGeometry());
     if (!geom.IsValid()) { e.cloudNote = "no geometry"; return true; }
@@ -2062,8 +2075,55 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
         const unsigned char* b = static_cast<const unsigned char*>(data);
         for (size_t i = 0; i < bytes; ++i) { hash ^= b[i]; hash *= 1099511628211ull; }
     };
+    std::vector<ParticleCopy> copies;
+    std::map<uint32_t, ParticleMaster> masters;
+    size_t kept = 0;
     for (ULONG i = 0; i < count; ++i) {
-        particles::Particle& q = list[i];
+        MATH::CShape shape = hasShape ? MATH::CShape(shapes[i]) : MATH::CShape();
+        if (shape.GetType() == siICEShapeReference) {
+            // an instance of an object: placed as Sycles places it, scaled by Size times Scale (1: the object's own size),
+            // turned by Orientation, at PointPosition, in the cloud's space
+            const ULONG master = shape.GetReferenceID();
+            const bool branch = shape.IsBranchSelected();
+            if (!masters.count(master)) {
+                ParticleMaster& m = masters[master];
+                const auto known = e.masters.find(master);
+                if (known != e.masters.end() && !topology) m = known->second;
+                else {
+                    m.root = X3DObject(Application().GetObjectFromID(master));
+                    if (m.root.IsValid()) {
+                        if (g_meshes.count(master) && master != id) m.members.push_back(master);
+                        if (branch) {
+                            const CRefArray below = m.root.FindChildren2(L"", L"", CStringArray(), true);
+                            for (LONG k = 0; k < below.GetCount(); ++k) {
+                                const uint32_t child = uint32_t(ProjectItem(below[k]).GetObjectID());
+                                if (child != id && child != master && g_meshes.count(child)) m.members.push_back(child);
+                            }
+                        }
+                    }
+                }
+            }
+            // (without a Size attribute Sycles renders none of them: nor does the view)
+            const float size = hasSize ? sizes[i] : 0.0f;
+            if (size == 0.0f) { mix(&size, sizeof size); continue; }
+            MATH::CVector3f scale(1.0f, 1.0f, 1.0f);
+            if (hasScale) scale = scales[i];
+            MATH::CQuaternionf turn;
+            if (hasTurn) turn = MATH::CRotationf(turns[i]).GetQuaternion();
+            const MATH::CVector3f& at = where[i];
+            MATH::CTransformation place;
+            place.SetScalingFromValues(size * scale.GetX(), size * scale.GetY(), size * scale.GetZ());
+            place.SetRotationFromQuaternion(MATH::CQuaternion(turn.GetW(), turn.GetX(), turn.GetY(), turn.GetZ()));
+            place.SetTranslationFromValues(at.GetX(), at.GetY(), at.GetZ());
+            ParticleCopy copy;
+            copy.master = master;
+            copy.local = place.GetMatrix4();
+            copies.push_back(copy);
+            const float key[11] = {float(master), float(branch), at.GetX(), at.GetY(), at.GetZ(), size * scale.GetX(), size * scale.GetY(), size * scale.GetZ(), turn.GetX(), turn.GetY(), turn.GetZ()};
+            mix(key, sizeof key);
+            continue;
+        }
+        particles::Particle& q = list[kept++];
         const MATH::CVector3f& at = where[i];
         q.position[0] = at.GetX(); q.position[1] = at.GetY(); q.position[2] = at.GetZ();
         const float size = hasSize ? sizes[i] : 0.1f;
@@ -2075,16 +2135,28 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
             auto byte = [](float v) { return uint8_t((std::min)((std::max)(v, 0.0f), 1.0f) * 255.0f + 0.5f); };
             q.colour[0] = byte(c.GetR()); q.colour[1] = byte(c.GetG()); q.colour[2] = byte(c.GetB()); q.colour[3] = byte(c.GetA());
         }
-        q.shape = hasShape ? int(MATH::CShape(shapes[i]).GetType()) : int(particles::kPoint);
-        if (q.shape >= 128) q.shape = particles::kSphere;   // an instance or a reference: its own geometry is not drawn yet
+        q.shape = hasShape ? int(shape.GetType()) : int(particles::kPoint);
+        if (q.shape >= 128) q.shape = particles::kSphere;   // an instance without an object (siICEShapeInstance): a sphere
         mix(&q, sizeof q);
     }
+    list.resize(kept);
+    e.copies = std::move(copies);
+    e.masters = std::move(masters);
+    // the instanced meshes are read now if they were not (a hidden one is not otherwise)
+    for (const auto& m : e.masters)
+        for (uint32_t member : m.second.members) {
+            Entry& shown = g_meshes[member];
+            if (shown.uploaded || !shown.object.IsValid()) continue;
+            shown.instanced = true;
+            if (!Upload(member, shown, true, err, false, false)) return false;
+        }
     if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) return true;
 
     particles::Built built;
     particles::Build(list, 3000000u, built);
     e.parts.clear();
-    e.cloudNote = std::to_string(count) + " particles, " + std::to_string(built.used) + " drawn";
+    e.cloudNote = std::to_string(count) + " particles, " + std::to_string(built.used) + " drawn" +
+                  (e.copies.empty() ? "" : ", " + std::to_string(e.copies.size()) + " instances of " + std::to_string(e.masters.size()) + " objects");
     if (built.used == 0) {
         if (e.uploaded) InteropRemoveMesh(id);
         e.uploaded = false; e.positionsHash = hash; e.vertexCount = long(count);
@@ -3123,6 +3195,40 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             matrix = haveFrame ? e.global.GetTransform(CTime(frameNow)).GetMatrix4() : e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
         }
         add(m.first, e, matrix, std::addressof(e.global));
+    }
+    // ICE instances: each instanced mesh where its particle puts it. A mesh keeps its place relative to the instanced
+    // object (its root), and the root's place is replaced by the particle's in the cloud: member * root^-1 * particle * cloud.
+    for (auto& m : g_meshes) {
+        Entry& e = m.second;
+        if (e.copies.empty() || !e.visible || !e.object.IsValid() || g_leftOut.count(m.first)) continue;
+        if (!e.global.IsValid()) e.global = e.object.GetKinematics().GetGlobal();
+        const MATH::CMatrix4 cloud = haveFrame ? e.global.GetTransform(CTime(frameNow)).GetMatrix4() : e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+        std::map<uint32_t, std::vector<std::pair<uint32_t, MATH::CMatrix4>>> relative;   // by master: its meshes, placed relative to it
+        for (const auto& master : e.masters) {
+            if (!master.second.root.IsValid()) continue;
+            MATH::CMatrix4 rootInverse = master.second.root.GetKinematics().GetGlobal().GetTransform().GetMatrix4();   // (asked anew: the current place)
+            if (!rootInverse.InvertInPlace()) continue;
+            auto& list = relative[master.first];
+            for (uint32_t member : master.second.members) {
+                Entry& shown = g_meshes[member];
+                if (!shown.uploaded || !shown.object.IsValid()) continue;
+                if (!shown.global.IsValid()) shown.global = shown.object.GetKinematics().GetGlobal();
+                MATH::CMatrix4 at;
+                at.Mul((haveFrame ? shown.global.GetTransform(CTime(frameNow)) : shown.object.GetKinematics().GetGlobal().GetTransform()).GetMatrix4(), rootInverse);
+                list.push_back({member, at});
+            }
+        }
+        for (const ParticleCopy& copy : e.copies) {
+            const auto found = relative.find(copy.master);
+            if (found == relative.end()) continue;
+            MATH::CMatrix4 placed;
+            placed.Mul(copy.local, cloud);
+            for (const auto& member : found->second) {
+                MATH::CMatrix4 matrix;
+                matrix.Mul(member.second, placed);
+                add(member.first, g_meshes[member.first], matrix);
+            }
+        }
     }
     // what the instances show: the same meshes, each at the place its instance gives it
     for (const auto& i : g_instances) {

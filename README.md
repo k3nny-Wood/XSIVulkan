@@ -325,9 +325,16 @@ correction come after, unless *Tone map and color correction after the tree* is 
 Point clouds are drawn with their particles' shapes: each particle's `PointPosition`, `Size` (times `Scale`), `Orientation`,
 `Color` and `Shape` place a copy of a small shape, and a cloud's copies are one mesh with the cloud's material (the colour
 multiplies it, like vertex colours). Shapes: sphere, box, cylinder, capsule, cone, disc, rectangle and blob; points and
-segments are small octahedra; instance and reference shapes show as spheres for now. The shapes get coarser as a cloud grows,
-and a cloud stops at 3 million vertices (the report says how many particles were left out). `Application.XsiVkStale()` lists
-each cloud with what was read. Not drawn yet: instanced geometry; the capsule's length is a guess.
+segments are small octahedra. The shapes get coarser as a cloud grows, and a cloud stops at 3 million vertices (the report
+says how many particles were left out). `Application.XsiVkStale()` lists each cloud with what was read. The capsule's length is
+a guess.
+
+ICE instances (Set Instance Geometry, Instance Shape: an object or a group) show the instanced object's own meshes with their own
+materials, placed as Sycles renders them: the object's meshes keep their place relative to it, and it is scaled by the particle's
+`Size` times `Scale`, turned by `Orientation` and put at `PointPosition` in the cloud. A branch reference brings the object's
+children too. A hidden object is still instanced. As in Sycles, a cloud without a `Size` attribute shows no instances, and the
+older instance shape type (an index without an object) is a sphere. Not followed: `ShapeInstanceTime` (animated instances show
+the object as it is now), particle colour on instances, motion blur.
 
 ## Hair and ICE strands
 
@@ -403,7 +410,7 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
 - Pictures are shown at their full size. Plain JPEG, PNG and BMP files are read from disk, several at once, which is
   much faster than going through Softimage; other file types, image sequences and clips with edits (crop, flip, colour
   correction and the like) are read through Softimage. Painting that has not been saved to the file does not show.
-- Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). NURBS surfaces are drawn as XSI's own tessellation with smooth normals (no subdivision level, UVs only when XSI gives them); no ICE instances.
+- Polygon mesh subdivision follows the viewport level (numpad + and -, up to 6). NURBS surfaces are drawn as XSI's own tessellation with smooth normals (no subdivision level, UVs only when XSI gives them).
 - Normal maps connected to a material's `normal` port through a normal map shader (`XSINormalMap2`, also inside a
   compound), as tangent-space maps with per-triangle tangents taken from the UVs; those shaders' own settings are not
   read (a cycNormalMap's Strength and the Vulkan PBR node's Normal scale are). `Application.XsiVkFlipNormals()` turns the green channel over.
