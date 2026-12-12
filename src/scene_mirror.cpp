@@ -8,6 +8,9 @@
 #include <xsi_geometry.h>
 #include <xsi_iceattribute.h>
 #include <xsi_iceattributedataarray.h>
+#include <xsi_iceattributedataarray2D.h>
+#include <xsi_hairprimitive.h>
+#include <xsi_renderhairaccessor.h>
 #include <xsi_shape.h>
 #include <xsi_vector3f.h>
 #include <xsi_rotationf.h>
@@ -53,6 +56,7 @@
 #include <xsi_x3dobject.h>
 #include "scene_mirror.h"
 #include "particle_mesh.h"
+#include "strand_mesh.h"
 #include "fx_tree.h"
 #include "instance_place.h"
 #include "environment.h"
@@ -162,7 +166,9 @@ std::map<uint32_t, Entry> g_meshes;   // by object id
 bool IsSurface(const X3DObject& o) { return o.GetType() == L"surfmsh"; }
 // An ICE point cloud is drawn as a mesh of its particles' shapes (particle_mesh.h).
 bool IsCloud(const X3DObject& o) { return o.GetType() == L"pointcloud"; }
-bool IsMeshObject(const X3DObject& o) { return o.GetType() == siPolyMeshType || IsSurface(o) || IsCloud(o); }
+// A hair object is drawn as tubes along its hairs, an ICE strand as one along its strand positions (strand_mesh.h).
+bool IsHair(const X3DObject& o) { return o.GetType() == L"hair"; }
+bool IsMeshObject(const X3DObject& o) { return o.GetType() == siPolyMeshType || IsSurface(o) || IsCloud(o) || IsHair(o); }
 
 std::wstring g_environmentFile;       // the panorama that is loaded (or failed to load)
 std::set<uint32_t> g_unknown;         // selected objects that already asked for a new list and were not in it
@@ -1598,6 +1604,14 @@ const MaterialInfo& MaterialOfBase(const Material& material) {
         SayWarnings(material);
         return g_materials[id] = info;
     }
+    if (program.find("rh_renderer") != std::string::npos) {
+        // the Hair Renderer: Sycles renders it as Cycles' hair reflection (glossy only, tinted by the hair colour), so a
+        // tinted metal here; the colours themselves are the hairs' vertex colours (UploadHair)
+        info.pbr = true; info.metallic = 1.0f; info.roughness = 0.45f;
+        info.color[0] = info.color[1] = info.color[2] = 1.0f;
+        if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) Report(std::string("material ") + material.GetName().GetAsciiString() + ": Hair Renderer, as Cycles hair reflection\n", true);
+        return g_materials[id] = info;
+    }
     const OGLMaterial ogl = material.GetOGLMaterial();
     if (ogl.IsValid()) {
         CColor c = ogl.GetDiffuse();
@@ -1990,6 +2004,7 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
 // otherwise only positions, normals and UVs are. With `onlyIfMoved` nothing more is done when no point has moved,
 // nor, with `watchUvs`, any UV.
 // The particles of a point cloud: each one's place, size, turn, colour and shape from the ICE attributes, made into one mesh.
+bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err);
 bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
     const Geometry geom(e.object.GetActivePrimitive().GetGeometry());
     if (!geom.IsValid()) { e.cloudNote = "no geometry"; return true; }
@@ -2003,6 +2018,44 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     const bool hasSize = sizeAttr.IsValid() && sizeAttr.GetDataArray(sizes) == CStatus::OK, hasScale = scaleAttr.IsValid() && scaleAttr.GetDataArray(scales) == CStatus::OK,
                hasTurn = turnAttr.IsValid() && turnAttr.GetDataArray(turns) == CStatus::OK, hasColour = colourAttr.IsValid() && colourAttr.GetDataArray(colours) == CStatus::OK,
                hasShape = shapeAttr.IsValid() && shapeAttr.GetDataArray(shapes) == CStatus::OK;
+    // strands: each particle's strand starts at its position and goes through its StrandPosition array, as thick as its
+    // StrandSize there (else its Size); the particle's own shape is then not drawn
+    const ICEAttribute strandAttr = attribute(L"StrandPosition");
+    CICEAttributeDataArray2DVector3f strandPoints;
+    if (strandAttr.IsValid() && strandAttr.GetDataArray2D(strandPoints) == CStatus::OK && strandPoints.GetCount() == count) {
+        const ICEAttribute strandSizeAttr = attribute(L"StrandSize");
+        CICEAttributeDataArray2DFloat strandSizes;
+        const bool hasStrandSize = strandSizeAttr.IsValid() && strandSizeAttr.GetDataArray2D(strandSizes) == CStatus::OK && strandSizes.GetCount() == count;
+        strands::Input in;
+        unsigned long long hash = 1469598103934665603ull;
+        for (ULONG i = 0; i < count; ++i) {
+            CICEAttributeDataArrayVector3f along;
+            CICEAttributeDataArrayFloat thick;
+            strandPoints.GetSubArray(i, along);
+            const bool sized = hasStrandSize && strandSizes.GetSubArray(i, thick) == CStatus::OK;
+            const float size = hasSize ? sizes[i] : 0.1f;
+            uint8_t colour[4] = {255, 255, 255, 255};
+            if (hasColour) {
+                MATH::CColor4f c = colours[i];
+                auto byte = [](float v) { return uint8_t((std::min)((std::max)(v, 0.0f), 1.0f) * 255.0f + 0.5f); };
+                colour[0] = byte(c.GetR()); colour[1] = byte(c.GetG()); colour[2] = byte(c.GetB()); colour[3] = byte(c.GetA());
+            }
+            auto add = [&](const MATH::CVector3f& p, float r) {
+                in.points.insert(in.points.end(), {p.GetX(), p.GetY(), p.GetZ()});
+                in.radius.push_back(r);
+                in.colours.insert(in.colours.end(), {colour[0], colour[1], colour[2], colour[3]});
+            };
+            add(where[i], sized && thick.GetCount() ? thick[0] : size);
+            for (ULONG j = 0; j < along.GetCount(); ++j) add(along[j], sized && j < thick.GetCount() ? thick[j] : size);
+            in.starts.push_back(uint32_t(in.points.size() / 3));
+        }
+        auto mix = [&](const void* data, size_t bytes) {
+            const unsigned char* b = static_cast<const unsigned char*>(data);
+            for (size_t k = 0; k < bytes; ++k) { hash ^= b[k]; hash *= 1099511628211ull; }
+        };
+        mix(in.points.data(), in.points.size() * 4); mix(in.radius.data(), in.radius.size() * 4); mix(in.colours.data(), in.colours.size()); mix(in.starts.data(), in.starts.size() * 4);
+        return UploadStrands(id, e, in, hash, topology, onlyIfMoved, g_vertexColours && hasColour, "strands", err);
+    }
     std::vector<particles::Particle> list(count);
     unsigned long long hash = 1469598103934665603ull;
     auto mix = [&](const void* data, size_t bytes) {
@@ -2056,6 +2109,113 @@ bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool on
     return true;
 }
 
+double Number(const Primitive& primitive, const wchar_t* name, double fallback);
+// Hands strands (hair or ICE) to the renderer as tubes, with the object's material and, if `colours`, the strands' own colours.
+bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err) {
+    const uint32_t count = uint32_t(in.starts.size() - 1);
+    if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) return true;
+    particles::Built built;
+    strands::Build(in, 3000000u, built);
+    e.parts.clear();
+    e.cloudNote = std::to_string(count) + " " + what + ", " + std::to_string(built.used) + " drawn";
+    if (in.points.size() >= 3) {
+        char first[96];
+        snprintf(first, sizeof first, "; first point %.3f %.3f %.3f", in.points[0], in.points[1], in.points[2]);
+        e.cloudNote += first;
+    }
+    if (built.used == 0) {
+        if (e.uploaded) InteropRemoveMesh(id);
+        e.uploaded = false; e.positionsHash = hash; e.vertexCount = long(count);
+        return true;
+    }
+    Part part;
+    part.count = uint32_t(built.indices.size());
+    const Material material(e.object.GetMaterial());
+    if (material.IsValid()) { part.material = uint32_t(material.GetObjectID()); part.source = material.GetRef(); }
+    e.parts.push_back(part);
+    e.split.reset(); e.input.reset();
+    const uint32_t nodes = uint32_t(built.vertices.size() / 8);
+    if (!InteropSetMesh(id, built.vertices.data(), nodes, built.indices.data(), uint32_t(built.indices.size()), err)) { e.uploaded = false; return false; }
+    if (!InteropSetMeshColours(id, colours ? built.colours.data() : nullptr, nodes, err)) { e.uploaded = false; return false; }
+    if (built.dropped) Report(what + ": " + std::to_string(built.dropped) + " of " + std::to_string(count) + " left out to stay within the vertex budget\n", true);
+    e.nodeVertex.assign(nodes, 0); e.nodeUvSet.assign(nodes, 0);
+    e.vertexCount = long(count); e.triangleCount = long(built.indices.size() / 3); e.nodeCount = long(nodes); e.positionsHash = hash; e.uploaded = true;
+    return true;
+}
+
+bool ShapeFollowsTime(const X3DObject& o);
+// A hair object: the hairs Cycles renders (Total Hairs), as tubes as thick as the hair's
+// radius, coloured from root to tip like its Hair Renderer shader (the tip colours A and B spread by Tip Balance).
+bool UploadHair(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
+    const HairPrimitive hair(e.object.GetActivePrimitive());
+    if (!hair.IsValid()) { e.cloudNote = "no hair primitive"; return true; }
+    // as many as Sycles renders: Total Hairs times Strand Multiplicity
+    const LONG wanted = LONG(Number(hair, L"TotalHairs", 0.0) + 0.5) * (std::max)(LONG(Number(hair, L"StrandMult", 1.0) + 0.5), LONG(1));
+    strands::Input in;
+    unsigned long long hash = 1469598103934665603ull;
+    auto mix = [&](const void* data, size_t bytes) {
+        const unsigned char* b = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < bytes; ++i) { hash ^= b[i]; hash *= 1099511628211ull; }
+    };
+    // the shader's colours (none: white hair, the material colour then shows)
+    float root[3] = {1, 1, 1}, tipA[3] = {1, 1, 1}, tipB[3] = {1, 1, 1}, balance = 0.5f, centre = 0.5f, range = 1.0f;
+    bool coloured = false;
+    const Material material(e.object.GetMaterial());
+    const Shader surface = material.IsValid() ? SurfaceShader(material) : Shader();
+    if (surface.IsValid() && std::string(surface.GetProgID().GetAsciiString()).find("rh_renderer") != std::string::npos) {
+        coloured = true;
+        ColourOf(surface.GetParameter(L"DiffuseRoot"), root);
+        ColourOf(surface.GetParameter(L"DiffuseTipA"), tipA);
+        ColourOf(surface.GetParameter(L"DiffuseTipB"), tipB);
+        balance = NumberOf(surface.GetParameter(L"TipBalance"), 0.5f);
+        centre = NumberOf(surface.GetParameter(L"DiffuseCrossoverCenter"), 0.5f);
+        range = NumberOf(surface.GetParameter(L"DiffuseCrossoverRange"), 1.0f);
+        mix(root, sizeof root); mix(tipA, sizeof tipA); mix(tipB, sizeof tipB); mix(&balance, 4); mix(&centre, 4); mix(&range, 4);
+    }
+    if (wanted > 0) {
+        CRenderHairAccessor hairs = hair.GetRenderHairAccessor(wanted, (std::min)(wanted, LONG(10000)));
+        uint32_t index = 0;
+        while (hairs.IsValid() && hairs.Next()) {
+            CLongArray counts; CFloatArray positions, radii;
+            hairs.GetVerticesCount(counts);
+            hairs.GetVertexPositions(positions);
+            hairs.GetVertexRadiusValues(radii);
+            LONG at = 0;
+            for (LONG h = 0; h < counts.GetCount(); ++h, ++index) {
+                const LONG n = counts[h];
+                if (n < 0 || (at + n) * 3 > positions.GetCount()) break;
+                // Sycles' graph for the shader: the tip colour is A..B by 1 - random^(balance / (1 - balance)) (a fixed random a
+                // hair, so that it keeps its colour), and root..tip by the intercept I along the hair:
+                // clamp(I / W - (C - C W) / W, 0, 1), and 0 before C - C W (C the crossover centre, W its range)
+                uint32_t r = index * 2654435761u; r ^= r >> 15; r *= 2246822519u; r ^= r >> 13;
+                const float random = (std::min)((std::max)(float(r & 0xffff) / 65535.0f, 0.0001f), 0.9999f);
+                const float b = (std::min)((std::max)(balance, 0.0001f), 0.9999f), c = (std::min)((std::max)(centre, 0.0f), 1.0f), w = (std::min)((std::max)(range, 0.0001f), 0.9999f);
+                const float toB = 1.0f - std::pow(random, b / (1.0f - b)), start = c - c * w;
+                float tip[3];
+                for (int k = 0; k < 3; ++k) tip[k] = tipA[k] + (tipB[k] - tipA[k]) * toB;
+                for (LONG j = 0; j < n; ++j, ++at) {
+                    in.points.insert(in.points.end(), {positions[at * 3], positions[at * 3 + 1], positions[at * 3 + 2]});
+                    in.radius.push_back(at < radii.GetCount() ? radii[at] : 0.001f);
+                    const float t = n > 1 ? float(j) / float(n - 1) : 0.0f;
+                    const float f = t > start ? (std::min)((std::max)(t / w - start / w, 0.0f), 1.0f) : 0.0f;
+                    for (int k = 0; k < 3; ++k) in.colours.push_back(uint8_t((std::min)((std::max)(root[k] + (tip[k] - root[k]) * f, 0.0f), 1.0f) * 255.0f + 0.5f));
+                    in.colours.push_back(255);
+                }
+                in.starts.push_back(uint32_t(in.points.size() / 3));
+            }
+        }
+    }
+    mix(in.points.data(), in.points.size() * 4);
+    mix(in.radius.data(), in.radius.size() * 4);
+    // whether a frame change can change the hairs (as for meshes: else they are read at a frame change only now and then)
+    if (e.classify || !e.uploaded) { e.classify = false; e.timeFixed = !ShapeFollowsTime(e.object); }
+    else if (onlyIfMoved && e.timeFixed && hash != e.positionsHash) {
+        e.timeFixed = false;
+        Report(std::string("hair ") + e.object.GetName().GetAsciiString() + " changes with time though nothing seemed to animate it: it is read at every frame now\n", true);
+    }
+    return UploadStrands(id, e, in, hash, topology, onlyIfMoved, coloured, "hairs", err);
+}
+
 // Motion blur of a deforming mesh: where its points will be at the shutter time the camera and objects are read at (MirrorSync).
 // --- whether a mesh's shape can change with time alone ---
 // The C++ ConstructionHistory class is not implemented: the operators are listed through the object model, with plain
@@ -2106,10 +2266,12 @@ struct Dispatch {
 // One operator of the stack: whether its result can change with time when nothing of it is animated. Markers and the
 // primitive's own generator cannot; an ICE tree can (it may read the time), and so can any operator reading something
 // that is not part of the mesh: a deformer, a bone (an envelope), a simulation, the object's own transform (bend, twist...).
+bool ShapeFollowsTime(const X3DObject& o);
 bool OperatorFollowsTime(const Dispatch& op, const std::wstring& own) {
     const std::wstring type = op.Text(L"Type");
     if (type == L"geom" || (type.size() > 6 && type.compare(type.size() - 6, 6, L"marker") == 0)) return false;
     if (type.empty() || type == L"ICETree") return true;
+    const bool hair = type == L"hairGenOp";
     std::unique_ptr<Dispatch> ports(op.Object(L"InputPorts"));
     if (!ports) return true;
     const long count = ports->Number(L"Count", -1);
@@ -2119,8 +2281,19 @@ bool OperatorFollowsTime(const Dispatch& op, const std::wstring& own) {
         std::unique_ptr<Dispatch> port(ports->Object(L"Item", &index));
         if (!port) return true;
         std::unique_ptr<Dispatch> target(port->Object(L"Target2"));
-        if (!target) return true;
+        if (!target) { if (hair) continue; return true; }   // (the hair generator has a port connected to nothing)
         const std::wstring name = target->Text(L"FullName");
+        if (hair) {
+            // the hair generator reads its emitter's shape and the transforms of both; the hair is the emitter's child, so its
+            // hairs (in its own space) change only with the emitter's shape
+            if (name.compare(0, own.size(), own) == 0 || name.find(L".kine.") != std::wstring::npos) continue;
+            const size_t dot = name.rfind(L'.');
+            CRef emitter;
+            if (dot == std::wstring::npos || emitter.Set(CString(name.substr(0, dot).c_str())) != CStatus::OK) return true;
+            const X3DObject from(emitter);
+            if (!from.IsValid() || ShapeFollowsTime(from)) return true;
+            continue;
+        }
         if (name.compare(0, own.size(), own) != 0 || name.find(L".kine.") != std::wstring::npos) return true;
     }
     return false;
@@ -2185,6 +2358,7 @@ bool ForgetLater(uint32_t id, Entry& e, std::string& err) {
 
 bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved = false, bool watchUvs = false) {
     if (IsCloud(e.object)) return UploadCloud(id, e, topology, err, onlyIfMoved);
+    if (IsHair(e.object)) return UploadHair(id, e, topology, err, onlyIfMoved);
     if (IsSurface(e.object)) return UploadSurface(id, e, topology, err, onlyIfMoved);
     if (g_phases.on) ++g_phases.meshesRead;
     PhaseTimer timer(kGeometry);

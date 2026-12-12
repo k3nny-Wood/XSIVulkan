@@ -4,6 +4,7 @@
 #include "gl_api.h"
 #include "interop.h"
 #include "particle_mesh.h"
+#include "strand_mesh.h"
 #include "fx_graph.h"
 #include "color_lut.h"
 #include "match_cycles.h"
@@ -1494,6 +1495,28 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
             for (size_t i = 0; i < many.size(); ++i) { many[i].shape = particles::kSphere; many[i].position[0] = float(i); }
             particles::Build(many, 100000u, built);
             Check(built.used > 0 && built.used < many.size() && built.vertices.size() / 8 <= 100000u && built.dropped == many.size() - built.used, "a vertex budget holds the cloud back");
+            // strands: a bent one of 3 points (with a repeated point) and one of a single point (left out)
+            strands::Input in;
+            in.points = {0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 2, 0, 5, 5, 5};
+            in.radius = {0.1f, 0.1f, 0.1f, 0.05f, 0.1f};
+            in.starts = {0, 4, 5};
+            strands::Build(in, 1000000u, built);
+            bool round = built.vertices.size() / 8 == 4 * 6 && built.indices.size() == 3 * 6 * 6 && built.used == 1 && built.dropped == 1;
+            for (size_t v = 0; round && v < built.vertices.size() / 8; ++v) {   // every vertex a radius away from its point, its normal pointing out
+                const float* q = &built.vertices[v * 8];
+                const size_t p = v / 6;
+                const float d[3] = {q[0] - in.points[p * 3], q[1] - in.points[p * 3 + 1], q[2] - in.points[p * 3 + 2]};
+                const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                round = std::fabs(len - in.radius[p]) < 1e-4f && std::fabs(d[0] * q[3] + d[1] * q[4] + d[2] * q[5] - len) < 1e-4f;
+            }
+            Check(round, "a strand becomes a tube round its points");
+            strands::Input lots;
+            for (uint32_t s = 0; s < 100000; ++s) {
+                for (int k = 0; k < 10; ++k) { lots.points.insert(lots.points.end(), {float(s), float(k), 0}); lots.radius.push_back(0.01f); }
+                lots.starts.push_back(uint32_t(lots.points.size() / 3));
+            }
+            strands::Build(lots, 2000000u, built);
+            Check(built.vertices.size() / 8 <= 2000000u && built.used >= 50000 && built.used < 100000 && built.used + built.dropped == 100000, "a vertex budget thins the strands out");
         }
         f = keep; reset();
     }
