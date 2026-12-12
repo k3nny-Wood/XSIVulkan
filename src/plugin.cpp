@@ -56,7 +56,7 @@
 #pragma comment(lib, "shell32.lib")
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
-constexpr const char* const kBuildLabel = "1.4";   // the release; tools/package.py names the package after it
+constexpr const char* const kBuildLabel = "1.4.1";   // the release; tools/package.py names the package after it
 void Report(const std::string& text, bool append);   // defined below; shared with scene_timing.cpp
 
 namespace {

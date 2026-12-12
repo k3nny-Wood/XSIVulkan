@@ -2364,21 +2364,29 @@ void Perspective(float fov, float nearZ, float farZ, float m[16]) {
     std::memcpy(m, out, sizeof out);
 }
 
-// The sphere around everything that is drawn.
-void SceneBounds(const std::vector<DrawItem>& items, float centre[3], float& radius) {
+constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 11;
+
+// The sphere around everything that is drawn; with `volumes`, around the volume boxes too (the shadow maps must reach through
+// them: a point of a volume beyond a map's far plane would count as lit, and its shadows would stop short).
+void SceneBounds(const std::vector<DrawItem>& items, float centre[3], float& radius, bool volumes = false) {
     float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
+    auto add = [&](const float model[16], const float boxLow[3], const float boxHigh[3]) {
+        for (int corner = 0; corner < 8; ++corner) {
+            const float p[3] = {corner & 1 ? boxHigh[0] : boxLow[0], corner & 2 ? boxHigh[1] : boxLow[1], corner & 4 ? boxHigh[2] : boxLow[2]};
+            for (int r = 0; r < 3; ++r) {
+                const float w = model[r] * p[0] + model[4 + r] * p[1] + model[8 + r] * p[2] + model[12 + r];
+                low[r] = (std::min)(low[r], w); high[r] = (std::max)(high[r], w);
+            }
+        }
+    };
     for (const DrawItem& d : items) {
         const auto m = S.meshes.find(d.mesh);
         float boxLow[3], boxHigh[3];
         if (m == S.meshes.end() || !m->second.indexCount || !ItemBox(d, m->second, boxLow, boxHigh)) continue;
-        for (int corner = 0; corner < 8; ++corner) {
-            const float p[3] = {corner & 1 ? boxHigh[0] : boxLow[0], corner & 2 ? boxHigh[1] : boxLow[1], corner & 4 ? boxHigh[2] : boxLow[2]};
-            for (int r = 0; r < 3; ++r) {
-                const float w = d.model[r] * p[0] + d.model[4 + r] * p[1] + d.model[8 + r] * p[2] + d.model[12 + r];
-                low[r] = (std::min)(low[r], w); high[r] = (std::max)(high[r], w);
-            }
-        }
+        add(d.model, boxLow, boxHigh);
     }
+    if (volumes)
+        for (size_t k = 0; k < (std::min)(S.volumes.size(), kMaxVolumes); ++k) add(S.volumes[k].model, S.volumes[k].low, S.volumes[k].high);
     radius = 0;
     for (int r = 0; r < 3; ++r) { centre[r] = low[r] <= high[r] ? (low[r] + high[r]) * 0.5f : 0.0f; if (low[r] <= high[r]) radius += (high[r] - low[r]) * (high[r] - low[r]); }
     radius = (std::max)(std::sqrt(radius) * 0.5f, 1e-3f);
@@ -2438,7 +2446,11 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     block.sizes[0] = radius; block.sizes[1] = (std::max)(f.occlusionRadius, 0.0f) * radius; block.sizes[2] = f.occlusionStrength; block.sizes[3] = f.occlusion ? f.occlusionOnDirect : 0.0f;
     block.shadowing[0] = (std::max)(f.shadowSoftness, 0.0f); block.shadowing[1] = f.shadowStrength; block.shadowing[2] = float(kShadowSize);
     block.exposure[2] = f.showBackground && lit && f.projection[15] < 0.5f ? 1.0f : 0.0f;   // an orthographic view has no sky to look at
-    const float reach = radius * (f.groundShadow ? 2.0f : 1.05f);   // shadows on the ground fall outside the scene itself
+    // the shadow maps cover the surfaces and the volumes (debug views draw no volumes)
+    float shadowCentre[3], shadowRadius = radius;
+    std::copy(centre, centre + 3, shadowCentre);
+    if (!S.volumes.empty() && !f.debugView) SceneBounds(items, shadowCentre, shadowRadius, true);
+    const float reach = shadowRadius * (f.groundShadow ? 2.0f : 1.05f);   // shadows on the ground fall outside the scene itself
     // shadows by rays instead: the shadow casting lights take no maps (and a point light takes no more room than any other)
     const bool traced = S.rays && f.rayShadows;
     if (traced) {
@@ -2455,7 +2467,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
         const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
         for (int k = 0; k < 3 && length > 1e-12f; ++k) direction[k] /= length;
         float apart = 0;
-        for (int k = 0; k < 3; ++k) apart += (in.position[k] - centre[k]) * (in.position[k] - centre[k]);
+        for (int k = 0; k < 3; ++k) apart += (in.position[k] - shadowCentre[k]) * (in.position[k] - shadowCentre[k]);
         apart = std::sqrt(apart);
         const float farZ = apart + reach * 1.5f, nearZ = (std::max)((std::max)(apart - reach * 1.5f, farZ * 0.001f), 1e-4f);
         all[i].color[3] = float(plan.layers);
@@ -2466,7 +2478,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
                 static const float axes[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
                 static const float ups[6][3] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
                 const float fov = 92.0f * 3.14159265f / 180.0f;
-                LookAt(in.position, axes[face], ups[face], view); Perspective(fov, (std::max)(radius * 0.01f, 1e-4f), farZ, projection);
+                LookAt(in.position, axes[face], ups[face], view); Perspective(fov, (std::max)(shadowRadius * 0.01f, 1e-4f), farZ, projection);
                 texel = 2.0f * std::tan(fov * 0.5f) / kShadowSize; grows = 1;
             } else if (in.type == 2 || in.type == 3) {   // an area light casts its shadows from its middle, over a wide cone
                 const float half = std::acos((std::max)(-1.0f, (std::min)(1.0f, in.cosHalfCone)));
@@ -2474,7 +2486,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
                 LookAt(in.position, direction, std::fabs(direction[1]) > 0.99f ? side : up, view); Perspective(fov, nearZ, farZ, projection);
                 texel = 2.0f * std::tan(fov * 0.5f) / kShadowSize; grows = 1;
             } else {
-                const float eye[3] = {centre[0] - direction[0] * reach * 2.0f, centre[1] - direction[1] * reach * 2.0f, centre[2] - direction[2] * reach * 2.0f};
+                const float eye[3] = {shadowCentre[0] - direction[0] * reach * 2.0f, shadowCentre[1] - direction[1] * reach * 2.0f, shadowCentre[2] - direction[2] * reach * 2.0f};
                 LookAt(eye, direction, std::fabs(direction[1]) > 0.99f ? side : up, view); Orthographic(reach, 0.0f, reach * 4.0f, projection);
                 texel = 2.0f * reach / kShadowSize;
             }
@@ -3130,7 +3142,6 @@ void DenoisePass(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFrameb
 }
 
 // ---- volumes: the boxes (binding 10, rebuilt for each frame as the view moves) and their density grids (binding 11) ----
-constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 11;
 
 bool PackVolumeGrids(std::string& err) {
     Idle();
