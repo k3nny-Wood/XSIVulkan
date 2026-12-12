@@ -585,6 +585,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
             std::ostringstream o;
             o << "--- custom view mode ---\nVulkan device  " << InteropDeviceName() << "\nviewport       " << vp[0] << " " << vp[1] << " " << vp[2] << " " << vp[3] << "\n";
             if (!InteropPinnedNote().empty()) o << InteropPinnedNote() << "\n";
+            o << "colour         " << InteropColourNote() << "\n";
             o << "ray tracing    " << (InteropHasRayTracing() ? "available" : "not available: bounce light and traced reflections are off") << "\n";
             Report(o.str(), true);
         }

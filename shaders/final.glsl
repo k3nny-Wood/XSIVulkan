@@ -6,6 +6,7 @@
 #ifdef RAY_TRACED
 #include "rt.glsl"
 #endif
+#include "dither.glsl"
 layout(set = 0, binding = 0) uniform sampler2D depthMap;
 layout(set = 0, binding = 2) uniform sampler2D litMap;
 layout(set = 0, binding = 3) uniform sampler2D reflectMap;
@@ -325,7 +326,7 @@ void shadePixel() {
 
 // The pixel, then the volumes in front of it: what they add and how much of the pixel still shows. The colour is not premultiplied:
 // the host blends it by its alpha, the coverage.
-void main() {
+void shadeWithVolumes() {
     shadePixel();
 #ifndef REFLECT_ONLY
     if (volumeBoxes.v[0].x < 0.5) return;
@@ -342,4 +343,10 @@ void main() {
     const vec3 added = post ? fog.rgb : toScreen(filmic(fog.rgb / max(1.0 - fog.a, 1e-4))) * (1.0 - fog.a);
     oColor = vec4((added + fogRGB * cover * oColor.rgb) / max(seen, 1e-4), seen + (plain ? 2.0 : 0.0));
 #endif
+}
+
+// Into the shared image: dithered when it is rounded to 8 or 10 bits here (without post effects; with them the last step dithers)
+void main() {
+    shadeWithVolumes();
+    if (scene.shadowing.w < 0.5) oColor = dithered(oColor);
 }

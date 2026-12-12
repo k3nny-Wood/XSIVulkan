@@ -256,6 +256,36 @@ and see-through surfaces are drawn as opaque. **Off** brings the lit picture bac
 - **Texel density:** texels of the albedo picture across one pixel of the view. Green is about one, blue fewer (the
   picture is stretched and looks soft), red more (finer than the view shows). Surfaces without a picture are grey.
 
+## Colour precision
+
+Rounded straight to 8 bits a channel, as the picture used to reach Softimage's OpenGL view, dark gradients and smooth
+HDR skies show bands. **Colour precision** in the effects settings (`Application.XsiVkEffectsSettings()`) sets how the
+finished picture is handed over:
+
+- **Automatic** (default): 16-bit float where Vulkan and OpenGL share the picture in video memory (NVIDIA and others),
+  8-bit dithered on the host copy path (AMD), where every extra byte is copied down and up again each frame. On an
+  ordinary 8-bit display both show the same smooth gradients.
+- **8-bit, dithered:** the same 8 bits as before, with a triangular dither of one step added just before they are
+  rounded (in the last pass, or the last post effect step). Bands become an even fine grain, fixed to the pixel so a
+  still view stays still. No extra memory or copying. The coverage (alpha) is dithered too, but only inside 0..1.
+- **10-bit:** RGB10_A2, the same 4 bytes a pixel as 8 bits, dithered to 10 bits. Its alpha has 2 bits, and the alpha is
+  the coverage Softimage blends the picture by over its own background (anti-aliased edges, glass, fog, glow, the
+  vignette and the ground shadow over Softimage's background): these get four levels. Good where the view shows the
+  HDR background (every pixel fully covered); otherwise use 16-bit float or 8-bit dithered.
+- **16-bit float:** RGBA16F; colour and coverage keep their precision up to Softimage's framebuffer, where the
+  compositing quad dithers the colour to the framebuffer's own steps (8 bits normally, 10 on a 30-bit display, none on
+  a float one). The colour image has twice the bytes: on the card that is a fraction of a millisecond even at 4K; on the
+  host copy path it adds 4 bytes a pixel each way (8 MB a frame at 1080p, about 1 GB/s of bus traffic at 60 frames a
+  second), which is why Automatic does not use it there.
+- **8-bit (as before):** no dither: the picture exactly as it was.
+
+A finer format is checked before it is used (`vkGetPhysicalDeviceImageFormatProperties2` with the Win32 external memory
+handle, or the plain query on the host copy path; OpenGL's version, extensions and `glGetInternalformativ` where
+offered). One that is not offered, or fails when the images are made, falls back to 8-bit dithered; the report's
+`colour` line says which format is in use and why. Changing the setting makes the view's images again (refinement and
+temporal anti-aliasing start over). Rendering frames to files reads its own 8-bit framebuffer back, so a finer picture
+is dithered there too. The depth handed over stays `R32F`.
+
 ## Shadows from the HDR
 
 With ray tracing, the bright parts of an environment (sun, lamps, windows) cast shadows. They are split off the sky

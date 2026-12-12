@@ -373,6 +373,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     whole(L"DisplacementTriangles", L"Most triangles a mesh (thousands)", 1000, 10, 8000);
     flag(L"ContactShadows", L"Contact shadows (small ones, from the screen)", true);
     whole(L"DebugView", L"Debug view", 0, 0, 6);   // interop.h: DebugView
+    whole(L"ColourPrecision", L"Colour precision", 1, 0, 4);   // interop.h: ViewFrame::colourPrecision (1 automatic)
     // (the "lower quality while the view moves" settings were removed: the view could fail with them; a scene saved
     // with them keeps the three parameters, which nothing reads and the layout does not show)
     return CStatus::OK;
@@ -405,6 +406,13 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Vertex colours (multiply the surface colour; not on displaced meshes)", {L"VertexColours"});
     group(L"Volumes (a mesh whose material has a Principled Volume; display only)", {L"Volumes", L"VolumeSteps", L"VolumeResolution"});
     group(L"True displacement (Cycles Displacement node, or the PBR node set to it)", {L"Displacement", L"DisplacementTriangles"});
+    layout.AddGroup(L"Picture handed to Softimage's view: finer than 8 bits, or dithered, dark gradients and HDR skies show no bands");
+    CValueArray precisions(10);
+    const wchar_t* precisionNames[5] = {L"Automatic (16-bit float, or 8-bit dithered on AMD's host copy)", L"8-bit, dithered", L"10-bit (only 4 levels of edge coverage over Softimage's background)", L"16-bit float", L"8-bit (as before: no dither)"};
+    const LONG precisionValues[5] = {1, 2, 3, 4, 0};   // (listed in this order; the values are ViewFrame::colourPrecision's)
+    for (LONG i = 0; i < 5; ++i) { precisions[2 * i] = precisionNames[i]; precisions[2 * i + 1] = precisionValues[i]; }
+    layout.AddEnumControl(L"ColourPrecision", precisions, L"Colour precision", siControlCombo);
+    layout.EndGroup();
     return CStatus::OK;
 }
 
