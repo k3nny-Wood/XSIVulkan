@@ -2031,33 +2031,44 @@ bool MayShow(const float clip[16], const DrawItem& d) {
     return true;
 }
 
-// Positions only, for the depth passes: `to` takes a mesh from world space to the pass's clip space.
+// Positions only, for the depth passes: one item, with `mvp` taking its mesh to the pass's clip space (with `masked`, the alpha masked
+// pipeline is bound and the item's picture cuts it out).
+void DepthItem(VkCommandBuffer c, const DrawItem& d, const float mvp[16], bool masked) {
+    const auto found = S.meshes.find(d.mesh);
+    if (found == S.meshes.end() || !found->second.indexCount) return;
+    const Mesh& m = found->second;
+    const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
+    if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) return;
+    Push pc{};
+    std::memcpy(pc.mvp, mvp, sizeof pc.mvp);
+    if (masked) {   // the base picture's alpha decides
+        const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture});
+        if (!maps) return;
+        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
+        pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
+        for (int k = 0; k < 3; ++k) pc.normal[0][k] = d.tile[k];
+        pc.normal[1][0] = d.tile[3];
+    }
+    vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
+    const VkDeviceSize zeros[2] = {0, 0};
+    vkCmdBindVertexBuffers(c, 0, 2, both, zeros);
+    vkCmdBindIndexBuffer(c, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(c, count, 1, d.firstIndex, 0, 0);
+}
+
+bool AnyMasked(const std::vector<const DrawItem*>& items) {
+    for (const DrawItem* d : items) if (Masks(*d)) return true;
+    return false;
+}
+
+// The items of a list that are (or, with `masked`, are not) alpha masked; `to` takes world space to the pass's clip space.
 void DrawDepth(VkCommandBuffer c, const std::vector<const DrawItem*>& items, const float to[16], bool masked = false) {
-    for (const DrawItem* item : items) {
-        const DrawItem& d = *item;
-        if (Masks(d) != masked) continue;
-        const auto found = S.meshes.find(d.mesh);
-        if (found == S.meshes.end() || !found->second.indexCount) continue;
-        const Mesh& m = found->second;
-        const uint32_t count = d.indexCount ? d.indexCount : m.indexCount;
-        if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) continue;
-        Push pc{};
-        Multiply(to, d.model, pc.mvp);
-        if (masked) {   // the base picture's alpha decides
-            const VkDescriptorSet maps = MaterialSet({d.alphaMap ? d.alphaMap : d.texture});
-            if (!maps) continue;
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
-            pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
-            for (int k = 0; k < 3; ++k) pc.normal[0][k] = d.tile[k];
-            pc.normal[1][0] = d.tile[3];
-        }
-        vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        const VkDeviceSize zero = 0;
-        const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
-        const VkDeviceSize zeros[2] = {0, 0};
-        vkCmdBindVertexBuffers(c, 0, 2, both, zeros);
-        vkCmdBindIndexBuffer(c, m.indices.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(c, count, 1, d.firstIndex, 0, 0);
+    for (const DrawItem* d : items) {
+        if (Masks(*d) != masked) continue;
+        float mvp[16];
+        Multiply(to, d->model, mvp);
+        DepthItem(c, *d, mvp, masked);
     }
 }
 
@@ -2792,40 +2803,36 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowPipeline);
         DrawDepth(t.cmd, inLight, plan.world[i]);
-        vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
-        DrawDepth(t.cmd, inLight, plan.world[i], true);
+        if (AnyMasked(inLight)) {
+            vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.shadowMaskPipeline);
+            DrawDepth(t.cmd, inLight, plan.world[i], true);
+        }
         vkCmdEndRenderPass(t.cmd);
     }
     S.shadowLayersDrawn += uint64_t(drawnLayers);
     if (drawnLayers) stamp("shadow maps");
+    // depth only, with the same matrices as the shading pass (projection * (view * model)), so that the depths agree exactly; each
+    // item's matrix is made once, for both its draws (a masked one is drawn in the second, by the masked pipeline). `farthest`: the
+    // far side (the subsurface pass's back faces), which leaves masked surfaces out.
+    std::vector<float> placedMvp;
     auto prepass = [&](VkFramebuffer framebuffer, const std::vector<const DrawItem*>& list, bool farthest = false) {
         VkClearValue start = far_;
         if (farthest) start.depthStencil.depth = 0.0f;
         BeginPass(t.cmd, S.depthPass, framebuffer, w, h, &start, 1);
         vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, farthest ? S.backPipeline : S.depthPipeline);
-        for (const DrawItem* item : list) {   // the same matrices as the shading pass, so that the depths agree exactly
-            const DrawItem& d = *item;
-            float modelView[16], whole[16];
+        placedMvp.resize(list.size() * 16);
+        bool masked = false;
+        for (size_t k = 0; k < list.size(); ++k) {
+            const DrawItem& d = *list[k];
+            float modelView[16];
             Multiply(f.view, d.model, modelView);
-            Multiply(f.projection, modelView, whole);
-            DrawItem placed = d;
-            const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            std::memcpy(placed.model, identity, sizeof identity);
-            DrawDepth(t.cmd, {&placed}, whole);
+            Multiply(f.projection, modelView, &placedMvp[k * 16]);
+            if (Masks(d)) masked = true;
+            else DepthItem(t.cmd, d, &placedMvp[k * 16], false);
         }
-        if (!farthest) {   // alpha masked surfaces cut out by their picture's alpha
+        if (!farthest && masked) {   // alpha masked surfaces cut out by their picture's alpha
             vkCmdBindPipeline(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, S.depthMaskPipeline);
-            for (const DrawItem* item : list) {
-                const DrawItem& d = *item;
-                if (!Masks(d)) continue;
-                float modelView[16], whole[16];
-                Multiply(f.view, d.model, modelView);
-                Multiply(f.projection, modelView, whole);
-                DrawItem placed = d;
-                const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-                std::memcpy(placed.model, identity, sizeof identity);
-                DrawDepth(t.cmd, {&placed}, whole, true);
-            }
+            for (size_t k = 0; k < list.size(); ++k) if (Masks(*list[k])) DepthItem(t.cmd, *list[k], &placedMvp[k * 16], true);
         }
         vkCmdEndRenderPass(t.cmd);
     };
