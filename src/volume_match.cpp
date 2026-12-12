@@ -69,8 +69,7 @@ int main(int argc, char** argv) {
     memcpy(sun.matrix, sm, sizeof sm);
     area.kind = kRenderArea; area.colour[0] = area.colour[1] = area.colour[2] = opt["area"]; area.power = 250.0f; area.width = area.height = 1.0f; area.spreadDegrees = 180.0f;
     Identity(area.matrix); area.matrix[14] = 2.86643272216018f;
-    f.lightCount = 2;
-    f.lights[0] = ToViewportLight(sun); f.lights[1] = ToViewportLight(area);
+    f.lights = {ToViewportLight(sun), ToViewportLight(area)};
 
     VolumeItem v{};
     Identity(v.model);

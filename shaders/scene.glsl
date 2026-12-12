@@ -29,9 +29,34 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     vec4 denoise;       // y: how far the bounce light's rays turn this frame while they are denoised (0..1)
     vec4 shadowRays;    // lights shadowed by rays (Light.color.w -2): rays to each, tan of half the size of a light that has
                         // none (degrees seen from the point lit), how far the rays turn this frame (0..1)
+    vec4 tiling;        // x: 1 when the lights are in manyLights, y: 1 when they are culled by tiles, z: tile size in pixels,
+                        // w: the cut-off level of a culled light (towardsLight)
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
 layout(set = 1, binding = 2) uniform sampler2D panorama;         // full resolution
+// Up to 16 lights are in the block above, and every pixel takes all of them. More are all here, and when they are culled a
+// pixel takes the ones that reach everywhere and those of its tile of the screen (CullLights in interop.cpp): lightTiles
+// holds how many reach everywhere and their indices, then the first entry and count of each tile's list, then the lists.
+layout(std430, set = 1, binding = 12) readonly buffer ManyLights { Light all[]; } manyLights;
+layout(std430, set = 1, binding = 13) readonly buffer LightTiles { uint t[]; } lightTiles;
+Light lightAt(int i) {
+    if (scene.tiling.x > 0.5) return manyLights.all[i];
+    return scene.lights[i];
+}
+int gTileFirst = 0, gEverywhere = 0;   // of the last lightsNear
+// how many lights may reach the pixel at uv (0..1 across the view); lightNear(k) is the index of the k-th
+int lightsNear(vec2 uv) {
+    if (scene.tiling.y < 0.5) return int(scene.info.z);
+    const ivec2 tiles = ivec2(ceil(scene.info.xy / scene.tiling.z)), tile = clamp(ivec2(uv * scene.info.xy / scene.tiling.z), ivec2(0), tiles - 1);
+    gEverywhere = int(lightTiles.t[0]);
+    const int k = 1 + gEverywhere + 2 * (tile.y * tiles.x + tile.x);
+    gTileFirst = int(lightTiles.t[k]);
+    return gEverywhere + int(lightTiles.t[k + 1]);
+}
+int lightNear(int k) {
+    if (scene.tiling.y < 0.5) return k;
+    return int(k < gEverywhere ? lightTiles.t[1 + k] : lightTiles.t[gTileFirst + k - gEverywhere]);
+}
 
 const float kAmbient = 0.15;   // stands in for the scene's ambient light when there is no environment
 const float kPi = 3.14159265358979;
@@ -128,7 +153,7 @@ float lampShare(float roughness) {
 vec3 lampsAlong(vec3 p, vec3 r, float farthest) {
     vec3 sum = vec3(0.0);
     for (int i = 0; i < int(scene.info.z); ++i) {
-        const Light light = scene.lights[i];
+        const Light light = lightAt(i);
         if (int(light.positionType.w + 0.5) != 3 || light.shape.x < 0.5 || light.axisV.w <= 0.0) continue;
         const vec3 centre = light.positionType.xyz, d = light.directionCone.xyz, u = light.axisU.xyz, v = light.axisV.xyz;
         const float facing = dot(r, d);
@@ -149,7 +174,7 @@ vec3 lampsAlong(vec3 p, vec3 r, float farthest) {
 
 // direction to light i from p, and how much of it arrives (distance, a spot's cone)
 vec3 towardsLight(int i, vec3 p, out float reach) {
-    const Light light = scene.lights[i];
+    const Light light = lightAt(i);
     const int type = int(light.positionType.w + 0.5);
     if (type == 3) return towardsArea(light, p, reach);
     const bool placed = type == 0 || type == 2, physical = light.shape.x > 0.5;
@@ -160,6 +185,11 @@ vec3 towardsLight(int i, vec3 p, out float reach) {
         const float edge = light.directionCone.w;
         reach = smoothstep(edge, edge + max((1.0 - edge) * (physical ? light.shape.y : 0.15), 1e-5), dot(-l, light.directionCone.xyz));
     }
-    if (physical && placed) reach /= max(dot(to, to), max(light.axisU.w * light.axisU.w, 1e-8));   // inverse square
+    if (physical && placed) {
+        const float shaped = reach;
+        reach /= max(dot(to, to), max(light.axisU.w * light.axisU.w, 1e-8));   // inverse square
+        // culled: less by the level where it is left out, so that it fades to nothing there (CullLights)
+        if (scene.tiling.y > 0.5) reach = max(reach - shaped * scene.tiling.w / max(max(abs(light.color.r), max(abs(light.color.g), abs(light.color.b))), 1e-20), 0.0);
+    }
     return l;
 }

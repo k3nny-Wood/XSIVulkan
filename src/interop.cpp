@@ -104,12 +104,15 @@ const HandoffFormat kHandoffFormats[kHandoffs] = {
     {VK_FORMAT_R8G8B8A8_UNORM, GL_RGBA8, GL_UNSIGNED_BYTE, 4, 8, 1.0f / 255.0f, 1.0f / 255.0f, "8-bit, dithered"},
     {VK_FORMAT_A2B10G10R10_UNORM_PACK32, GL_RGB10_A2, GL_UNSIGNED_INT_2_10_10_10_REV, 4, 10, 1.0f / 1023.0f, 0.0f, "10-bit (2-bit alpha)"},
     {VK_FORMAT_R16G16B16A16_SFLOAT, GL_RGBA16F, GL_HALF_FLOAT, 8, 16, 0.0f, 0.0f, "16-bit float"}};
-struct GpuLight { float positionType[4], directionCone[4], color[4], shape[4], axisU[4], axisV[4]; };
+struct GpuLight { float positionType[4], directionCone[4], color[4], shape[4], axisU[4], axisV[4]; };   // std140 and std430 alike
 constexpr int kShadowLayers = 8, kShadowSize = 2048;
+// Up to this many lights live in the view's block, and every pixel takes all of them. More go into a storage buffer, all of
+// them, and are culled by tiles of the screen (CullLights).
+constexpr int kPlainLights = 16;
 struct LightBlock {   // std140, as in scene.glsl
     float projection[16], inverseProjection[16], inverseView[16];
     float info[4], environment[4], exposure[4], effects[4], sizes[4], shadowing[4], harmonics[9][4];
-    GpuLight lights[kMaxLights];
+    GpuLight lights[kPlainLights];
     float shadows[kShadowLayers][16];
     float shadowInfo[kShadowLayers][4];
     float view[16], trace[4], trace2[4];
@@ -118,6 +121,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float debug[4];   // x: the debug view (ViewFrame::debugView), 0 none
     float denoise[4]; // y: the bounce light's rays turned this frame (ViewFrame::denoise)
     float shadowRays[4];   // lights shadowed by rays: rays to each, tan of half a light's size, how far they turn this frame
+    float tiling[4];  // x: 1 when the lights are in the storage buffer, y: 1 when they are culled by tiles, z: tile size in pixels, w: cut-off (CullLights)
 };
 constexpr uint32_t kRayTextures = 256;
 struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
@@ -233,6 +237,9 @@ struct Target {
     unsigned long long lastUse = 0;
     Buffer lightBuffer;
     VkDescriptorSet lightSet{};
+    Buffer manyLights, lightTiles;  // more than kPlainLights lights: all of them, and the tiles' lists (bindings 12 and 13 of lightSet)
+    std::vector<GpuLight> allLights;   // this frame's lights in view space (FillScene)
+    std::vector<uint32_t> tileLists;   // and the tiles' lists (CullLights)
     Buffer volumeHeader;            // this frame's volumes (binding 10 of lightSet)
     Buffer fxProgram;               // the FX graph's programs for this frame (binding 9 of lightSet), made with the first FX run
     // motion blur, made the first time a view blurs: the velocity of each pixel (and the depth it was drawn with), the blurred picture
@@ -681,7 +688,7 @@ bool InitVulkan(std::string& err) {
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.bindingCount = kMaps; sl.pBindings = slots;
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.setLayout));
-    VkDescriptorSetLayoutBinding sceneSlots[kPostSlots];
+    VkDescriptorSetLayoutBinding sceneSlots[kPostSlots + 2];
     sceneSlots[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 1; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -690,7 +697,9 @@ bool InitVulkan(std::string& err) {
     sceneSlots[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[10] = {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // volumes
     sceneSlots[11] = {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // their density grids
-    sl.bindingCount = 12; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
+    sceneSlots[12] = {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // many lights
+    sceneSlots[13] = {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // their tiles' lists
+    sl.bindingCount = 14; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.lightLayout));
     for (uint32_t i = 0; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -701,7 +710,7 @@ bool InitVulkan(std::string& err) {
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.placeLayout));
     // (+ 32 sets and their samplers: the bounce light denoiser's four of each of up to 8 targets)
     std::vector<VkDescriptorPoolSize> poolSizes = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaterialSets * kMaps + 3200 + 16 * kRayTextures + 32 * kFxInputs}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16}};
-    poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 + 8});   // (+ 8: the places of instanced items, one set for each target)
+    poolSizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96 + 8});   // (+ 8: the places of instanced items, one set for each target)
     if (S.rays) poolSizes.push_back({VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 16});
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; dp.maxSets = kMaterialSets + 384 + 32 + 8; dp.poolSizeCount = uint32_t(poolSizes.size()); dp.pPoolSizes = poolSizes.data();
@@ -962,6 +971,7 @@ void DestroyTarget(Target& t) {
     for (Shared& s : t.img) { if (s.view) vkDestroyImageView(S.device, s.view, nullptr); if (s.image) vkDestroyImage(S.device, s.image, nullptr); if (s.memory) vkFreeMemory(S.device, s.memory, nullptr); }
     if (t.lightSet) vkFreeDescriptorSets(S.device, S.descriptors, 1, &t.lightSet);
     DestroyBuffer(t.lightBuffer);
+    DestroyBuffer(t.manyLights); DestroyBuffer(t.lightTiles);
     DestroyBuffer(t.fxProgram);
     DestroyBuffer(t.volumeHeader);
     if (t.cmd) vkFreeCommandBuffers(S.device, S.pool, 1, &t.cmd);
@@ -2007,7 +2017,11 @@ unsigned long long Signature(const ViewFrame& f, const std::vector<DrawItem>& it
         }
         for (; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ull;
     };
-    mix(&f, sizeof f);
+    // (the frame's bytes but those of its list of lights, which say where the lights are kept; then the lights themselves)
+    const size_t lights = offsetof(ViewFrame, lights), after = lights + sizeof f.lights;
+    mix(&f, lights);
+    mix(reinterpret_cast<const uint8_t*>(&f) + after, sizeof f - after);
+    if (!f.lights.empty()) mix(f.lights.data(), f.lights.size() * sizeof(SceneLight));
     if (!items.empty()) mix(items.data(), items.size() * sizeof(DrawItem));
     mix(&S.content, sizeof S.content);
     return h;
@@ -2372,16 +2386,19 @@ void SceneBounds(const std::vector<DrawItem>& items, float centre[3], float& rad
 
 struct ShadowPlan { int layers = 0; float world[kShadowLayers][16]; };   // projection * view of every map, from world space
 
-// The view's block: camera, lights in view space, the maps the first lights cast their shadows into.
-void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBlock& block, ShadowPlan& plan) {
+// The view's block: camera, lights in view space, the maps the first lights cast their shadows into. `all` gets every light
+// (the block holds the first kPlainLights of them).
+void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBlock& block, ShadowPlan& plan, std::vector<GpuLight>& all) {
     block = LightBlock{};
     plan.layers = 0;
+    all.clear();
     std::memcpy(block.projection, f.projection, sizeof block.projection);
     std::memcpy(block.view, f.view, sizeof block.view);
     if (!Inverse(f.projection, block.inverseProjection)) return;   // no lights then: the headlight
     float centre[3], radius;
     SceneBounds(items, centre, radius);
-    const int count = f.lightCount < 0 ? 0 : f.lightCount > kMaxLights ? kMaxLights : f.lightCount;
+    const int count = int((std::min)(f.lights.size(), size_t(kMaxLights)));
+    all.resize(size_t(count));
     block.info[0] = float(f.width); block.info[1] = float(f.height); block.info[2] = float(count);
     block.info[3] = f.projection[15] > 0.5f ? 1.0f : 0.0f;
     block.debug[0] = float(f.debugView > 0 && f.debugView < kDebugViews ? f.debugView : 0);
@@ -2395,7 +2412,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     block.exposure[1] = f.backgroundBlur < 0.0f ? 0.0f : f.backgroundBlur > 1.0f ? 1.0f : f.backgroundBlur;
     for (int i = 0; i < count; ++i) {
         const SceneLight& in = f.lights[i];
-        GpuLight& out = block.lights[i];
+        GpuLight& out = all[i];
         float length = 0;
         for (int r = 0; r < 3; ++r) {
             out.positionType[r] = v[r] * in.position[0] + v[4 + r] * in.position[1] + v[8 + r] * in.position[2] + v[12 + r];
@@ -2431,7 +2448,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
     int casting = 0;
     for (int i = 0; i < count && casting < f.shadowLights && !items.empty(); ++i) {
         const SceneLight& in = f.lights[i];
-        if (traced) { block.lights[i].color[3] = -2.0f; ++casting; continue; }
+        if (traced) { all[i].color[3] = -2.0f; ++casting; continue; }
         const int layers = in.type == 0 ? 6 : 1;
         if (plan.layers + layers > kShadowLayers) continue;
         float direction[3] = {in.direction[0], in.direction[1], in.direction[2]};
@@ -2441,7 +2458,7 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
         for (int k = 0; k < 3; ++k) apart += (in.position[k] - centre[k]) * (in.position[k] - centre[k]);
         apart = std::sqrt(apart);
         const float farZ = apart + reach * 1.5f, nearZ = (std::max)((std::max)(apart - reach * 1.5f, farZ * 0.001f), 1e-4f);
-        block.lights[i].color[3] = float(plan.layers);
+        all[i].color[3] = float(plan.layers);
         for (int face = 0; face < layers; ++face) {
             float view[16], projection[16], texel = 0, grows = 0;
             const float up[3] = {0, 1, 0}, side[3] = {1, 0, 0};
@@ -2467,6 +2484,78 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
             ++plan.layers;
         }
         ++casting;
+    }
+    std::copy(all.begin(), all.begin() + (std::min)(count, kPlainLights), block.lights);
+}
+
+// More than kPlainLights lights: which of them may reach each tile of the screen, `size` pixels square, into `out`. First the
+// number of lights that reach everywhere and their indices, then the first entry and count of each tile's list (row by row, as
+// gl_FragCoord.xy / size counts them), then the lists. Infinite lights and those without falloff reach everywhere. Any other
+// is left out beyond the distance where it falls below `cut` (ViewFrame::lightCutoff over the exposure; scene.glsl takes that
+// much off it, so that it fades to nothing there instead of stopping at an edge), and the box around that sphere, projected,
+// gives its tiles. One covering a quarter of the screen or more is listed with those that reach everywhere. The tiles have no
+// depth range: a list holds for any point along a pixel's ray (glass, the ground shadow, volumes and the far side of thin
+// parts are lit along it too), and nothing waits for the depth pass. On the processor this takes well under a millisecond
+// for a thousand lights.
+void CullLights(const std::vector<GpuLight>& lights, const float projection[16], int width, int height, int size, float cut, std::vector<uint32_t>& out) {
+    const int across = (width + size - 1) / size, down = (height + size - 1) / size, tiles = across * down;
+    struct Span { int x0, y0, x1, y1; };
+    std::vector<Span> spans(lights.size(), Span{0, 0, -1, -1});
+    std::vector<uint32_t> everywhere, counts(size_t(tiles), 0);
+    const float* p = projection;
+    for (size_t i = 0; i < lights.size(); ++i) {
+        const GpuLight& l = lights[i];
+        const float level = (std::max)(std::fabs(l.color[0]), (std::max)(std::fabs(l.color[1]), std::fabs(l.color[2])));
+        if (level <= 0.0f) continue;   // gives no light
+        const int type = int(l.positionType[3] + 0.5f);
+        if (l.shape[0] < 0.5f || (type != 0 && type != 2 && type != 3)) { everywhere.push_back(uint32_t(i)); continue; }
+        // (an area light gives at most what a point light of its colour gives from the nearest point of the rectangle, divided by pi)
+        float radius = std::sqrt(level / cut);
+        if (type == 3) {
+            float half = 0.0f;
+            for (int k = 0; k < 3; ++k) half += l.axisU[k] * l.axisU[k] + l.axisV[k] * l.axisV[k];
+            radius += std::sqrt(half);
+        }
+        float low[2] = {1e30f, 1e30f}, high[2] = {-1e30f, -1e30f};
+        bool whole = false;   // the box reaches behind the eye: the whole screen
+        for (int k = 0; k < 8 && !whole; ++k) {
+            const float c[3] = {l.positionType[0] + (k & 1 ? radius : -radius), l.positionType[1] + (k & 2 ? radius : -radius), l.positionType[2] + (k & 4 ? radius : -radius)};
+            const float w = p[3] * c[0] + p[7] * c[1] + p[11] * c[2] + p[15];
+            if (w <= 1e-6f) { whole = true; break; }
+            for (int r = 0; r < 2; ++r) {
+                const float at = (p[r] * c[0] + p[4 + r] * c[1] + p[8 + r] * c[2] + p[12 + r]) / w;
+                low[r] = (std::min)(low[r], at); high[r] = (std::max)(high[r], at);
+            }
+        }
+        Span s{0, 0, across - 1, down - 1};
+        if (!whole) {   // to pixels, a pixel wider, to tiles
+            auto tile = [&](float ndc, int pixels, int last) { return int((std::min)((std::max)(std::floor(((ndc * 0.5f + 0.5f) * float(pixels)) / float(size)), -1.0f), float(last + 1))); };
+            s.x0 = tile(low[0] - 2.0f / float(width), width, across - 1); s.x1 = tile(high[0] + 2.0f / float(width), width, across - 1);
+            s.y0 = tile(low[1] - 2.0f / float(height), height, down - 1); s.y1 = tile(high[1] + 2.0f / float(height), height, down - 1);
+            if (s.x1 < 0 || s.y1 < 0 || s.x0 > across - 1 || s.y0 > down - 1) continue;   // off the screen
+            s.x0 = (std::max)(s.x0, 0); s.y0 = (std::max)(s.y0, 0); s.x1 = (std::min)(s.x1, across - 1); s.y1 = (std::min)(s.y1, down - 1);
+        }
+        if (4 * (s.x1 - s.x0 + 1) * (s.y1 - s.y0 + 1) >= tiles) { everywhere.push_back(uint32_t(i)); continue; }
+        spans[i] = s;
+        for (int y = s.y0; y <= s.y1; ++y)
+            for (int x = s.x0; x <= s.x1; ++x) ++counts[size_t(y) * across + x];
+    }
+    const size_t table = 1 + everywhere.size(), lists = table + 2 * size_t(tiles);
+    size_t entries = 0;
+    for (uint32_t c : counts) entries += c;
+    out.resize(lists + entries);
+    out[0] = uint32_t(everywhere.size());
+    std::copy(everywhere.begin(), everywhere.end(), out.begin() + 1);
+    size_t next = lists;
+    for (int t = 0; t < tiles; ++t) {
+        out[table + 2 * size_t(t)] = uint32_t(next); out[table + 2 * size_t(t) + 1] = counts[size_t(t)];
+        counts[size_t(t)] = uint32_t(next);   // from here on: where the tile's next entry goes
+        next += out[table + 2 * size_t(t) + 1];
+    }
+    for (size_t i = 0; i < lights.size(); ++i) {
+        const Span& s = spans[i];
+        for (int y = s.y0; y <= s.y1; ++y)
+            for (int x = s.x0; x <= s.x1; ++x) out[counts[size_t(y) * across + x]++] = uint32_t(i);
     }
 }
 
@@ -3139,12 +3228,12 @@ constexpr float kTemporalShare = 0.1f;
 // What a view's temporal average depends on besides the camera, the lights and the scene, which it follows by itself (it is moved to
 // where it is seen now and held to the colours of the frame): a changed setting starts it over.
 unsigned long long TemporalSettings(const ViewFrame& f) {
-    ViewFrame s;
-    std::memcpy(&s, &f, sizeof s);
-    std::memset(s.view, 0, sizeof s.view); std::memset(s.projection, 0, sizeof s.projection); std::memset(s.viewLater, 0, sizeof s.viewLater);
-    std::memset(s.lights, 0, sizeof s.lights); s.lightCount = 0;
+    uint8_t s[sizeof(ViewFrame)];   // its bytes, with those left out cleared
+    std::memcpy(s, &f, sizeof s);
+    std::memset(s + offsetof(ViewFrame, view), 0, sizeof f.view); std::memset(s + offsetof(ViewFrame, projection), 0, sizeof f.projection);
+    std::memset(s + offsetof(ViewFrame, viewLater), 0, sizeof f.viewLater); std::memset(s + offsetof(ViewFrame, lights), 0, sizeof f.lights);
     Hasher k;
-    k.Of(s);
+    k.Add(s, sizeof s);
     return k.h;
 }
 
@@ -3234,13 +3323,24 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     }
     LightBlock lights;
     ShadowPlan plan;
-    FillScene(f, items, lights, plan);
+    FillScene(f, items, lights, plan, t.allLights);
     lights.skyInfo[3] = float(sample);
     // lights shadowed by rays (FillScene): while temporal anti-aliasing blends the frames their rays turn from frame to frame (a refined
     // still view's frames turn them already, see noise() in scene.glsl)
     bool rayShadows = false;
-    for (int i = 0; i < int(lights.info[2]); ++i) rayShadows = rayShadows || lights.lights[i].color[3] < -1.5f;
+    for (const GpuLight& l : t.allLights) rayShadows = rayShadows || l.color[3] < -1.5f;
     if (rayShadows && taa) lights.shadowRays[2] = std::fmod(float(S.frame % 4096u) * 0.7548777f, 1.0f);
+    // many lights: all of them in a storage buffer, and when culled, the lists of those that may reach each tile of the screen
+    const bool many = t.allLights.size() > size_t(kPlainLights), culled = many && f.lightCulling;
+    t.tileLists.assign(1, 0u);
+    if (culled) {
+        int size = 16;   // (no more than 8192 tiles)
+        while (((t.w + size - 1) / size) * ((t.h + size - 1) / size) > 8192) size *= 2;
+        const float cut = (std::max)(f.lightCutoff, 1e-6f) / (std::max)(lights.exposure[0], 1.0f);   // (Phong materials take physical lights without the exposure)
+        CullLights(t.allLights, lights.projection, t.w, t.h, size, cut, t.tileLists);
+        lights.tiling[1] = 1.0f; lights.tiling[2] = float(size); lights.tiling[3] = cut;
+    }
+    lights.tiling[0] = many ? 1.0f : 0.0f;
     const bool bounce = S.rays && f.bounceRays > 0 && !items.empty(), mirrors = S.rays && f.reflectionRays > 0 && !items.empty();
     const bool skyShadows = S.rays && f.skyShadows > 0 && !items.empty() && S.environmentLevels > 0 && S.skyLampCount > 0;
     const bool around = bounce || skyShadows;   // the pass that traces what surrounds each point
@@ -3275,7 +3375,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     }
     int contacts = 0;
     for (int i = 0; i < int(lights.info[2]) && contacts < 2; ++i)
-        if (lights.lights[i].color[3] >= 0.0f) lights.contact[++contacts] = float(i);
+        if (t.allLights[i].color[3] >= 0.0f) lights.contact[++contacts] = float(i);
     const bool contact = f.contactShadows != 0 && !items.empty() && (contacts > 0 || lights.sun[3] > 0.0f);
     lights.contact[0] = contact ? 1.0f : 0.0f;
     if (!contact) lights.sun[3] = 0.0f;
@@ -3413,6 +3513,17 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         vkUpdateDescriptorSets(S.device, 1, &placeWrite, 0, nullptr);
         S.placeSet = t.placeSet;
     }
+    // (a light and an entry as stand-ins when there are few lights: every pass's shaders name both buffers)
+    const GpuLight none{};
+    if (!Fill(t.manyLights, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, many ? t.allLights.data() : &none, (many ? t.allLights.size() : 1) * sizeof(GpuLight), err) ||
+        !Fill(t.lightTiles, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, t.tileLists.data(), t.tileLists.size() * sizeof(uint32_t), err)) return false;
+    const VkDescriptorBufferInfo manyInfos[2] = {{t.manyLights.buffer, 0, VK_WHOLE_SIZE}, {t.lightTiles.buffer, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet manyWrites[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (int i = 0; i < 2; ++i) {
+        manyWrites[i].dstSet = t.lightSet; manyWrites[i].dstBinding = 12 + i; manyWrites[i].descriptorCount = 1;
+        manyWrites[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; manyWrites[i].pBufferInfo = &manyInfos[i];
+    }
+    vkUpdateDescriptorSets(S.device, 2, manyWrites, 0, nullptr);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VKCHECK(vkBeginCommandBuffer(t.cmd, &bi));

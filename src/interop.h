@@ -7,7 +7,7 @@
 #include <vector>
 #include "displace.h"
 
-constexpr int kMaxLights = 16;
+constexpr int kMaxLights = 1024;   // the most lights drawn (the first ones)
 
 struct SceneLight {        // world space
     int type;              // 0 point, 1 infinite, 2 spot (XSI's numbering), 3 area (physical only); else as infinite
@@ -82,8 +82,9 @@ struct ViewFrame {
     int refractionRays;    // refraction by ray tracing: rays per rough pixel; 0: from the picture (screen space)
     float groundHeight;
     PostEffects post;
-    int lightCount;        // 0: a headlight at the camera (PBR: none when there is an environment)
-    SceneLight lights[kMaxLights];
+    // the scene's lights, up to kMaxLights (none: a headlight at the camera; PBR: none when there is an environment). Kept out of
+    // the bytes a frame is compared by: Signature in interop.cpp adds them by their content.
+    std::vector<SceneLight> lights;
     // a still view is refined: frames are averaged while nothing changes, up to this many (0 or 1: off). viewKey tells
     // views apart, each keeping its own average.
     int refineSamples;
@@ -105,6 +106,12 @@ struct ViewFrame {
     // memory, 8 bits dithered on the host copy path); 2 8 bits dithered; 3 10 bits (2 bits of alpha: four levels of coverage against the
     // host's own background); 4 16-bit float. A format the GPU or OpenGL cannot share or copy falls back to 8 bits dithered (InteropColourNote).
     int colourPrecision = 0;
+    // more than 16 lights: each tile of the screen lists the lights that may reach it, and a pixel takes only those (0: every pixel
+    // takes every light). A light that falls off with distance is left out where it would add less than `lightCutoff` to the
+    // picture (linear light after the exposure, white 1); it fades to nothing there, so each such light reaching a point is that
+    // much darker there.
+    int lightCulling = 1;
+    float lightCutoff = 0.001f;
 };
 
 // What a debug view shows (ViewFrame::debugView).

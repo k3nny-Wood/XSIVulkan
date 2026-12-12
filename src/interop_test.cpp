@@ -56,7 +56,7 @@ static DrawItem Item(uint32_t mesh, int r, int g, int b) {
 static void DisplaceChecks(unsigned fbo, BindFn bindF) {
     const int w = 640, h = 360;
     ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}};
     std::string err;
     std::string why;
     if (!InteropCanDisplace(why)) { printf("no displacement on this graphics card: not checked\n"); return; }
@@ -331,7 +331,7 @@ static void InstanceChecks(unsigned fbo, BindFn bindF) {
     ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
     f.projection[10] = -0.1f;   // orthographic, looking along -z
     f.shadowStrength = 1.0f; f.shadowSoftness = 1.0f;
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}};
     auto draw = [&](const std::vector<DrawItem>& items) {
         bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
         glDisable(GL_BLEND); glDepthMask(GL_TRUE);
@@ -497,7 +497,7 @@ static void PrecisionChecks(unsigned fbo, BindFn bindF) {
 static void LayerChecks(unsigned fbo, BindFn bindF) {
     const int w = 640, h = 360;
     ViewFrame f{}; Identity(f.view); Identity(f.projection); f.width = w; f.height = h;
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
     std::string err;
     const float quad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
     const uint32_t two[6] = {0, 1, 2, 0, 2, 3};
@@ -609,8 +609,7 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     const float flat[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 0, 0,  1, 1, 0, 0, 0, 1, 0, 0,  -1, 1, 0, 0, 0, 1, 0, 0};
     Check(InteropSetMesh(30, flat, 4, two, 6, err), "lit quad uploads");
     auto lit = [&](int type, float px, float py, float pz, float dx, float dy, float dz, float cone) {
-        f.lightCount = 1;
-        f.lights[0] = SceneLight{type, {0.5f, 0.5f, 0.5f}, {px, py, pz}, {dx, dy, dz}, cone};
+        f.lights = {SceneLight{type, {0.5f, 0.5f, 0.5f}, {px, py, pz}, {dx, dy, dz}, cone}};
         draw({Item(30, 200, 200, 200)});
         return at(-0.5f, -0.5f);
     };
@@ -622,7 +621,7 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     Check(Near(lit(2, 5, 5, 10, 0, 0, -1, 0.99f), 30, 30, 30), "outside a spot's cone");
     f.view[14] = -0.25f;   // the camera moves: lights follow the view matrix
     Check(Near(lit(0, -0.5f, -0.5f, 10, 0, 0, -1, 0), 130, 130, 130), "lights are moved into view space");
-    f.view[14] = 0.0f; f.lightCount = 0;
+    f.view[14] = 0.0f; f.lights.clear();
     // normal maps: a quad facing the camera with UVs along x and y, one-pixel maps tilting the normal
     const float mappedQuad[32] = {-1, -1, 0, 0, 0, 1, 0, 0,  1, -1, 0, 0, 0, 1, 1, 0,  1, 1, 0, 0, 0, 1, 1, 1,  -1, 1, 0, 0, 0, 1, 0, 1};
     float mirrored[32]; std::memcpy(mirrored, mappedQuad, sizeof mirrored); for (int i = 0; i < 4; ++i) mirrored[i * 8 + 6] = 1.0f - mirrored[i * 8 + 6];
@@ -630,8 +629,8 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     Check(InteropSetMesh(31, mappedQuad, 4, two, 6, err) && InteropSetMesh(32, mirrored, 4, two, 6, err), "normal-mapped quads upload");
     Check(InteropSetTexture(8, tiltU, 1, 1, err) && InteropSetTexture(9, tiltV, 1, 1, err), "normal maps upload");
     auto bump = [&](uint32_t mesh, uint32_t map, float dx, float dy, float dz, int invert) {
-        f.lightCount = 1; f.invertNormalY = invert;
-        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {dx, dy, dz}, 0};
+        f.invertNormalY = invert;
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {dx, dy, dz}, 0}};
         DrawItem d = Item(mesh, 200, 200, 200); d.normalMap = map;
         draw({d});
         return at(-0.5f, -0.5f);
@@ -642,15 +641,14 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     Check(Near(bump(32, 8, -1, 0, 0, 0), 30, 30, 30), "mirrored UVs lean the other way");
     Check(Near(bump(31, 9, 0, -1, 0, 0), 117, 117, 117), "green points along +v");
     Check(Near(bump(31, 9, 0, -1, 0, 1), 30, 30, 30), "inverting green turns it over");
-    f.lightCount = 0; f.invertNormalY = 0;
+    f.lights.clear(); f.invertNormalY = 0;
     InteropClearTextures();
     // highlights, on the same kind of quad facing the camera
     Check(InteropSetMesh(33, mappedQuad, 4, two, 6, err), "specular quad uploads");
     const uint8_t black[4] = {0, 0, 0, 255}, grey[4] = {128, 128, 128, 255};
     Check(InteropSetTexture(10, black, 1, 1, err) && InteropSetTexture(11, grey, 1, 1, err), "specular maps upload");
     auto shine = [&](float dx, float dz, float exponent, uint32_t map) {
-        f.lightCount = 1;
-        f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {dx, 0, dz}, 0};
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {dx, 0, dz}, 0}};
         DrawItem d = Item(33, 200, 200, 200); d.specular[0] = 0.2f; d.shininess = exponent; d.specularMap = map;
         draw({d});
         return at(-0.5f, -0.5f);
@@ -664,7 +662,7 @@ static void MeshChecks(unsigned fbo, BindFn bindF) {
     DrawItem unlit = Item(33, 200, 200, 200); unlit.color[3] = 0.0f; unlit.specular[0] = 1.0f; unlit.shininess = 50;
     draw({unlit});
     Check(Near(at(-0.5f, -0.5f), 200, 200, 200), "constant materials have no highlight");
-    f.lightCount = 0;
+    f.lights.clear();
     InteropClearTextures();
     InteropClearMeshes();
     printf("mesh checks done\n");
@@ -738,7 +736,7 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
     DrawItem m = Item(40, 255, 255, 255); m.pbr = 1; m.roughness = 1.0f; m.metallic = 0.0f;
     const Px head = draw(m);
     Check(head.c[0] > 150 && head.c[0] == head.c[1], "without lights or environment a headlight shows the surface");
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
     const Px matt = draw(m);
     m.roughness = 0.1f;
     const Px glossy = draw(m);
@@ -756,14 +754,14 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
     {
         red.metallic = 0.0f; red.metallicMap = 0;
         DrawItem glow = Item(40, 0, 0, 0); glow.pbr = 1; glow.roughness = 1.0f; glow.specularBias = -1.0f; glow.emission[0] = glow.emission[1] = glow.emission[2] = 1.0f;
-        f.lightCount = 0;
+        f.lights.clear();
         const Px lit = draw(glow);
         glow.emissiveMap = 12;   // black
         const Px dark = draw(glow);
         glow.emissiveMap = 13;   // grey: a factor of a half
         const Px half = draw(glow);
         Check(lit.c[0] > half.c[0] + 20 && half.c[0] > dark.c[0] + 5, "an emissive map multiplies the emission");
-        f.lightCount = 1;
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
         const uint8_t packedPix[4] = {255, 0, 0, 255};   // occlusion 1, roughness (green) 0, metallic (blue) 0
         const uint8_t roughPix[4] = {0, 255, 0, 255};    // red 0, roughness (green) 1
         Check(InteropSetTexture(16, packedPix, 1, 1, err) && InteropSetTexture(17, roughPix, 1, 1, err), "packed maps upload");
@@ -777,16 +775,16 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
         const Px rough = draw(pk);
         Check(rough.c[0] < byGreen.c[0], "a packed map with green 1 is matt");
         DrawItem occ = Item(40, 255, 255, 255); occ.pbr = 1; occ.roughness = 1.0f; occ.aoMap = 12;   // black occlusion map
-        f.lightCount = 0;
+        f.lights.clear();
         const Px full = draw(occ);
         occ.aoStrength = 0.0f;
         const Px none = draw(occ);
         Check(none.c[0] > full.c[0], "occlusion strength 0 ignores the occlusion map");
-        f.lightCount = 1;
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
     }
     // layers on the base: clearcoat, sheen, anisotropy
     {
-        f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
         DrawItem paintItem = Item(40, 200, 30, 30); paintItem.pbr = 1; paintItem.roughness = 0.8f; paintItem.specularBias = -1.0f;
         const Px bare = draw(paintItem);
         paintItem.coat = 1.0f; paintItem.coatRoughness = 0.1f;
@@ -819,7 +817,7 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
     }
     // alpha: blend (over what is behind) and mask (cut out)
     {
-        f.lightCount = 0;
+        f.lights.clear();
         auto two_ = [&](const DrawItem& a, const DrawItem& b) {
             bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
             glDisable(GL_BLEND); glDepthMask(GL_TRUE);
@@ -868,10 +866,10 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
         Check(abs(grey.c[1] - behindOnly.c[1]) <= 6 && abs(greyWhite.c[1] - frontOnly.c[1]) <= 10, "blend can read the grey of its own picture");
         front.alphaMap = 18; front.alphaGrey = false; front.alphaMode = 1;
         Check(abs(two_(back, front).c[1] - behindOnly.c[1]) <= 6, "a mask reads the alpha of its own picture");
-        f.lightCount = 1;
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
     }
 
-    f.lightCount = 0;
+    f.lights.clear();
     EnvironmentImage levels[8];
     for (size_t i = 0; i < data.specular.size(); ++i) levels[i] = {data.specular[i].width, data.specular[i].height, data.specular[i].rgb.data()};
     const EnvironmentImage behind{data.background.width, data.background.height, data.background.rgb.data()};
@@ -920,7 +918,7 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
     const Px ambient = draw(phong);
     Check(ambient.c[0] > ambient.c[2], "the environment is the ambient light of the other materials");
     InteropClearEnvironment();
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 0, -1}, 0}};
     Check(Near(draw(phong), 130, 130, 130), "without it they are lit as before");
 
     // faked depth: seen at an angle, a deep height map shifts which texel shows; face on it does not
@@ -976,7 +974,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     const float blocker[4][3] = {{-0.3f, -0.3f, 0.5f}, {0.3f, -0.3f, 0.5f}, {0.3f, 0.3f, 0.5f}, {-0.3f, 0.3f, 0.5f}};
     quad(50, receiver, 0, 0, 1); quad(51, blocker, 0, 0, 1);
     const std::vector<DrawItem> scene{Item(50, 200, 200, 200), Item(51, 200, 200, 200)};
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}};
     draw(scene);
     Check(Near(at(-0.5f, 0.0f), 110, 110, 110) && Near(at(0.6f, 0.0f), 110, 110, 110), "no shadows unless asked for");
     f.shadowLights = 1;
@@ -1036,7 +1034,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     quad(53, floor_, 0, 1, 0); quad(54, wall, 0, 0, 1);
     DrawItem mirror = Item(53, 255, 255, 255); mirror.pbr = 1; mirror.metallic = 1.0f; mirror.roughness = 0.05f;
     DrawItem red = Item(54, 255, 0, 0); red.color[3] = 0.0f;
-    f.lightCount = 0;
+    f.lights.clear();
     const float py = 0.4f * c;   // the floor point (0, 0, -0.4) on screen
     draw({mirror, red});
     const Px dull = at(0.0f, py);
@@ -1053,7 +1051,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     Identity(f.view); f.view[5] = 0; f.view[6] = 1; f.view[9] = -1; f.view[10] = 0;
     const float floating[4][3] = {{-0.3f, 0.5f, -0.3f}, {0.3f, 0.5f, -0.3f}, {0.3f, 0.5f, 0.3f}, {-0.3f, 0.5f, 0.3f}};
     quad(55, floating, 0, 1, 0);
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, -0.8f, 0}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, -0.8f, 0}, 0}};
     f.shadowLights = 1; f.groundShadow = 1; f.groundHeight = 0.0f;
     draw({Item(55, 200, 200, 200)});
     const Px cast = at(-0.5f, 0.0f);
@@ -1064,7 +1062,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     // subsurface scattering: light creeps into a shadow, red farthest
     Identity(f.view); f.view[10] = 1; Identity(f.projection); f.projection[10] = -0.1f;
     quad(56, receiver, 0, 0, 1); quad(57, blocker, 0, 0, 1);
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}};
     f.shadowLights = 1; f.shadowStrength = 1.0f; f.shadowSoftness = 0.5f; f.occlusion = 0; f.reflections = 0; f.groundShadow = 0;
     DrawItem skin = Item(56, 255, 255, 255); skin.pbr = 1; skin.roughness = 1.0f; skin.specularBias = -1.0f;
     DrawItem cover = Item(57, 255, 255, 255); cover.pbr = 1; cover.roughness = 1.0f; cover.specularBias = -1.0f;
@@ -1112,7 +1110,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     DrawItem reds = Item(80, 255, 0, 0), greens = Item(81, 0, 255, 0);
     reds.color[3] = greens.color[3] = 0.0f;
     DrawItem window = Item(82, 255, 255, 255); window.pbr = 1; window.roughness = 0.05f; window.transmission = 1.0f; window.ior = 1.5f; window.specularBias = -1.0f;
-    f.lightCount = 0;
+    f.lights.clear();
     auto glassChecks = [&](const char* how) {
         char what[160];
         auto check = [&](bool ok, const char* text) { snprintf(what, sizeof what, "%s: %s", how, text); Check(ok, what); };
@@ -1132,12 +1130,12 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     Check(abs(int(at(0.04f, 0.0f).c[0]) - int(at(0.04f, 0.0f).c[1])) <= 3, "without refraction the glass is opaque");
     f.refraction = 1; f.refractionRays = 0; glassChecks("screen space");
     // glass casts no shadow
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}; f.shadowLights = 1;
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}}; f.shadowLights = 1;
     quad(83, receiver, 0, 0, 1);
     DrawItem lit = Item(83, 200, 200, 200);
     draw({lit, window});
     Check(Near(at(-0.65f, 0.0f), 110, 110, 110), "glass casts no shadow");
-    f.shadowLights = 0; f.lightCount = 0;
+    f.shadowLights = 0; f.lights.clear();
     if (InteropHasRayTracing()) {
         f.refractionRays = 1; glassChecks("ray traced");
         window.roughness = 0.4f; f.refractionRays = 8; draw({reds, greens, window});
@@ -1146,7 +1144,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     f.refraction = 0; f.refractionRays = 0;
     {   // post effects, on two flat walls seen straight on
         const std::vector<DrawItem> walls{reds, greens};
-        f.lightCount = 0;
+        f.lights.clear();
         auto reset = [&]() { f.post = PostEffects{}; };
         auto same = [&](const Px& a, int r, int g, int b) { return abs(int(a.c[0]) - r) <= 3 && abs(int(a.c[1]) - g) <= 3 && abs(int(a.c[2]) - b) <= 3; };
         f.post.antiAliasing = 1; draw(walls);
@@ -1775,7 +1773,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     {   // shadows by rays: the blocker over the receiver again, seen straight on
         Identity(f.view);
         quad(50, receiver, 0, 0, 1); quad(51, blocker, 0, 0, 1);
-        f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+        f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}};
         f.shadowLights = 1; f.shadowStrength = 1.0f; f.rayShadows = 1; f.rayShadowRays = 1; f.rayShadowSize = 0.0f;
         draw(scene);
         Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "an infinite light's shadow by rays falls beside the blocker");
@@ -1802,12 +1800,12 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "where its picture is solid it stops them");
         f.rayShadows = 0; draw(scene);
         Check(Near(at(-0.5f, 0.0f), 30, 30, 30), "switched off, the shadow map's shadow is the same");
-        f.shadowLights = 0; f.rayShadowSize = 2.0f; f.lightCount = 0;
+        f.shadowLights = 0; f.rayShadowSize = 2.0f; f.lights.clear();
     }
     // the looking-down view again: a grey floor with a red wall at its back, then a wall out of sight above
     Identity(f.view); f.view[5] = c; f.view[6] = c; f.view[9] = -c; f.view[10] = c;
     quad(60, floor_, 0, 1, 0); quad(61, wall, 0, 0, 1);
-    f.lightCount = 1; f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 1, 0}, 0};   // from below: only ambient light on the floor
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {0, 1, 0}, 0}};   // from below: only ambient light on the floor
     f.shadowLights = 0;
     DrawItem ground = Item(60, 200, 200, 200), lamp = Item(61, 255, 0, 0); lamp.color[3] = 0.0f;
     const float nearY = 0.55f * c, farY = -0.8f * c;   // floor points z = -0.55 (by the wall) and 0.8 (in front)
@@ -1845,7 +1843,7 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     quad(62, high, 0, 0, 1);
     DrawItem unseen = Item(62, 255, 0, 0); unseen.color[3] = 0.0f;
     DrawItem polished = Item(60, 255, 255, 255); polished.pbr = 1; polished.metallic = 1.0f; polished.roughness = 0.05f;
-    f.lightCount = 0; f.reflections = 1;
+    f.lights.clear(); f.reflections = 1;
     draw({polished, unseen});
     const Px missed = at(0.0f, farY);
     Check(abs(int(missed.c[0]) - int(missed.c[1])) <= 3, "screen space reflections cannot show what is out of sight");
@@ -1949,7 +1947,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     const float c = 0.8660254f; f.view[5] = c; f.view[6] = 0.5f; f.view[9] = -0.5f; f.view[10] = c; f.view[14] = -3.0f;
     const float focal = 1.7320508f;
     f.projection[10] = -1.002f; f.projection[11] = -1.0f; f.projection[14] = -0.2002f; f.projection[15] = 0.0f; f.projection[5] = focal;
-    f.lightCount = 3;
+    f.lights.resize(3);
     f.lights[0] = SceneLight{1, {0.6f, 0.6f, 0.6f}, {0, 0, 0}, {-0.5f, -0.8f, -0.3f}, 0};
     f.lights[1] = SceneLight{0, {0.4f, 0.4f, 0.5f}, {0.5f, 1.0f, 0.5f}, {0, -1, 0}, 0};
     f.lights[2] = SceneLight{2, {0.5f, 0.4f, 0.3f}, {-1.0f, 1.0f, 0.0f}, {0.7f, -0.7f, 0}, 0.8f};
@@ -2043,7 +2041,7 @@ static void MatchChecks(unsigned fbo, BindFn bindF) {
     const float points[4][2] = {{0.0f, 0.0f}, {0.469f, 0.0f}, {0.8f, 0.0f}, {0.5f, 0.6f}};
     // irradiance at (x, y) on the surface
     auto light = [&](const char* name, const RenderLight& l, auto expected) {
-        f.lightCount = 1; f.lights[0] = ToViewportLight(l);
+        f.lights = {ToViewportLight(l)};
         draw(floor_);
         for (const auto& p : points) {
             const double x = (int((p[0] * 0.5f + 0.5f) * w) + 0.5) / w * 2 - 1, y = (int((p[1] * 0.5f + 0.5f) * h) + 0.5) / h * 2 - 1;
@@ -2098,7 +2096,31 @@ static void MatchChecks(unsigned fbo, BindFn bindF) {
         draw(floor_);
         Check(at(0.0f, 0.0f).c[0] <= 1, "an area light lights one side only");
     }
-    f.lightCount = 0;
+    {   // many lights: 40 small lamps just above the lower part of the floor, culled by tiles of the screen and not; the upper part,
+        // where the lamps would be if a tile were looked up the wrong way up, stays dark
+        const float height = 0.01f, level = 6e-5f;   // about 0.3 under a lamp (linear), left out 0.25 away
+        f.lights.clear();
+        for (int row = 0; row < 5; ++row)
+            for (int column = 0; column < 8; ++column) {
+                SceneLight lamp{0, {level, level, level}, {-0.875f + 0.25f * column, -0.875f + 0.25f * row, height}, {0, 0, -1}, 0};
+                lamp.physical = 1;
+                f.lights.push_back(lamp);
+            }
+        f.lightCulling = 0;
+        draw(floor_);
+        std::vector<Px> all;
+        const float spots[5][2] = {{-0.875f, -0.875f}, {0.625f, -0.375f}, {0.125f, 0.125f}, {-0.75f, -0.5f}, {0.375f, 0.0f}};
+        for (const auto& s : spots) all.push_back(at(s[0], s[1]));
+        const Px upper = at(-0.375f, 0.625f);
+        f.lightCulling = 1;
+        draw(floor_);
+        bool same = true;
+        for (size_t i = 0; i < all.size(); ++i) same = same && std::abs(int(at(spots[i][0], spots[i][1]).c[0]) - int(all[i].c[0])) <= 3;
+        Check(all[0].c[0] > 100 && all[2].c[0] > 100, "the 1st and the 37th of 40 lights light the floor under them");
+        Check(same, "culled by tiles, many lights light as they do without culling");
+        Check(upper.c[0] <= 3 && at(-0.375f, 0.625f).c[0] <= 3, "where no lamp is, the floor stays dark, culled or not");
+    }
+    f.lights.clear();
     // a sky with a small, very bright lamp in it, as in photographed surroundings: traced bounce light, with nothing in
     // the way, has to give the surface as much as the plain environment lighting does, and that what the sky holds
     {

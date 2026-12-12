@@ -5,14 +5,15 @@ float tracedShadow(int i, vec3 p, vec3 n);   // (rt.glsl) a light shadowed by ra
 #endif
 
 float shadowOf(int i, vec3 p, vec3 n) {
-    const int base = int(floor(scene.lights[i].color.w + 0.5));
+    const Light light = lightAt(i);
+    const int base = int(floor(light.color.w + 0.5));
 #if defined(RAY_TRACED) || defined(RAY_SHADOWS)
     if (base == -2) return mix(1.0, tracedShadow(i, p, n), scene.shadowing.y);
 #endif
     if (base < 0) return 1.0;   // (a pass without rays: a light shadowed by rays has no shadow there)
-    const int type = int(scene.lights[i].positionType.w + 0.5);
+    const int type = int(light.positionType.w + 0.5);
     int layer = base;
-    const vec3 from = p - scene.lights[i].positionType.xyz;
+    const vec3 from = p - light.positionType.xyz;
     if (type == 0) {   // the cube face along the world axis the point lies towards
         const vec3 d = mat3(scene.inverseView) * from, a = abs(d);
         layer += (a.x >= a.y && a.x >= a.z) ? (d.x > 0.0 ? 0 : 1) : (a.y >= a.z ? (d.y > 0.0 ? 2 : 3) : (d.z > 0.0 ? 4 : 5));

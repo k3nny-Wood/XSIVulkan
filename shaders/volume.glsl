@@ -61,7 +61,7 @@ const float kMultiPower = 3.0, kMultiShare = 0.24;   // light that scatters agai
 // How much of a light reaches p through the medium itself: the optical depth along the way to the light (or out of the box), a few
 // samples, for each colour separately. `sigma` is the density's multiplier, `scatter` and `absorbs` give each colour its extinction.
 vec3 volumeLightPath(int i, vec3 p, vec3 l, mat4 toUnit, int offset, ivec3 dim, float densityScale, vec3 colourScale) {
-    const Light light = scene.lights[i];
+    const Light light = lightAt(i);
     const int type = int(light.positionType.w + 0.5);
     float far = 1e30;
     if (type != 1) far = length(light.positionType.xyz - p);   // placed lights and area lights: stop at the light
@@ -104,7 +104,7 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest, out vec3 throughRGB) {
     vec3 light = vec3(0.0);
     vec3 through3 = vec3(1.0), throughE = vec3(1.0);   // what shows of what is behind, and of the glow behind
     const vec3 ambient = volumeAmbient();
-    const int lights = min(int(scene.info.z + 0.5), 4);
+    const int lights = min(lightsNear(gl_FragCoord.xy / scene.info.xy), 4);   // the first of those that may reach the pixel
     const float jitter = noise(gl_FragCoord.xy);
     const int steps = clamp(int(volumeBoxes.v[0].y + 0.5), 8, 128);
     for (int n = 0; n < found && max(through3.x, max(through3.y, through3.z)) > 0.01; ++n) {
@@ -123,8 +123,8 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest, out vec3 throughRGB) {
         {
             const vec3 size = vec3(more.y, more.z, more.w);
             const float surface = 2.0 * (size.x * size.y + size.y * size.z + size.z * size.x);
-            for (int i = 0; i < lights; ++i) {
-                const Light light = scene.lights[i];
+            for (int j = 0; j < lights; ++j) {
+                const Light light = lightAt(lightNear(j));
                 const int type = int(light.positionType.w + 0.5);
                 if (type == 1) { glow += light.color.rgb * (kPi * surface * 0.25); continue; }   // irradiance * the box's cross-section
                 const vec3 at = (toUnit * vec4(light.positionType.xyz, 1.0)).xyz;
@@ -145,11 +145,12 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest, out vec3 throughRGB) {
             vec3 lit = ambient;
             const vec3 extinction = scatter + max(vec3(1.0) - scatter, vec3(0.0)) * absorbs;   // per colour: scattering plus absorption, in units of the density
             const vec3 albedo = scatter / max(extinction, vec3(1e-4));   // the share of what is lost that is scattered, not absorbed
-            for (int i = 0; i < lights; ++i) {
+            for (int j = 0; j < lights; ++j) {
+                const int i = lightNear(j);
                 float reach;
                 const vec3 l = towardsLight(i, p, reach);
                 if (reach <= 0.0) continue;
-                lit += scene.lights[i].color.rgb * (reach * shadowOf(i, p, vec3(0.0)) * volumePhase(shape.x, dot(l, ray))) * volumeLightPath(i, p, l, toUnit, offset, dim, colourDensity.w, extinction);
+                lit += lightAt(i).color.rgb * (reach * shadowOf(i, p, vec3(0.0)) * volumePhase(shape.x, dot(l, ray))) * volumeLightPath(i, p, l, toUnit, offset, dim, colourDensity.w, extinction);
             }
             // light scattered more than once, which a bright medium holds a lot of (fitted to Cycles renders)
             source += albedo * lit * 0.25 + glow * kMultiShare * pow(albedo, vec3(kMultiPower));

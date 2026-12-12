@@ -260,10 +260,12 @@ void glass(vec2 uv, float depth) {
 // how dark the shadow catcher is here: the share of the light falling on level ground that is shadowed
 float groundDarkness(vec3 p, vec3 up) {
     float total = 0.0, blocked = 0.0;
-    for (int i = 0; i < int(scene.info.z); ++i) {
+    const int near = lightsNear(gl_FragCoord.xy / scene.info.xy);   // (the ground point is along the pixel's ray)
+    for (int k = 0; k < near; ++k) {
+        const int i = lightNear(k);
         float reach;
         const vec3 l = towardsLight(i, p, reach);
-        const float amount = dot(scene.lights[i].color.rgb, vec3(0.333)) * max(dot(up, l), 0.0) * reach;
+        const float amount = dot(lightAt(i).color.rgb, vec3(0.333)) * max(dot(up, l), 0.0) * reach;
         total += amount;
         if (amount > 0.0) blocked += amount * (1.0 - shadowOf(i, p, up));
     }

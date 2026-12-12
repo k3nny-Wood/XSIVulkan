@@ -3661,16 +3661,21 @@ void SoftimageLight(const Light& source, const OGLLight& ogl, const X3DObject& o
     }
 }
 
+// (a report names the first lights only: a scene of many lights reads each of them at every redraw, and writing out every one
+// there would cost more than reading it)
+constexpr int kLightsReported = 16;
+
 void RenderLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
+    int listed = 0;
     for (const Other& o : g_others) {
-        if (frame.lightCount >= kMaxLights || !o.object.IsValid() || !IsVisible(o.renderVisibility)) continue;
+        if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid() || !IsVisible(o.renderVisibility)) continue;
         RenderLight light{};
         std::string note;
         const CString type = o.object.GetType();
         if (!CyclesLight(o, type, light, note)) {
-            if (!note.empty()) { text += std::string("light ") + o.object.GetName().GetAsciiString() + ": " + note + "\n"; continue; }
+            if (!note.empty()) { if (++listed <= kLightsReported) text += std::string("light ") + o.object.GetName().GetAsciiString() + ": " + note + "\n"; continue; }
             const Light source(o.object.GetRef());
             if (!source.IsValid()) continue;
             const OGLLight ogl = source.GetOGLLight();
@@ -3678,12 +3683,14 @@ void RenderLights(ViewFrame& frame) {
             SoftimageLight(source, ogl, o.object, light);
         }
         GlobalMatrix(o.object, light.matrix);
-        frame.lights[frame.lightCount++] = ToViewportLight(light);
+        frame.lights.push_back(ToViewportLight(light));
+        if (++listed > kLightsReported) continue;
         char line[260];
         snprintf(line, sizeof line, "light %s (as rendered): kind %d, colour %.3f %.3f %.3f, power %.2f\n", o.object.GetName().GetAsciiString(), int(light.kind),
                  light.colour[0], light.colour[1], light.colour[2], light.power);
         text += line;
     }
+    if (listed > kLightsReported) text += std::to_string(listed - kLightsReported) + " more lights\n";
     static int reports = 0;
     if (text != reported && reports < 12) { ++reports; reported = text; Report(text.empty() ? std::string("no lights\n") : text, true); }
 }
@@ -3735,23 +3742,26 @@ bool MirrorMatchCycles(ViewFrame& frame, std::string& err) {
 void MirrorLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
-    frame.lightCount = 0;
+    frame.lights.clear();
     if (ReadMatch().on) { RenderLights(frame); return; }
+    int listed = 0;
     for (const Other& o : g_others) {
-        if (frame.lightCount >= kMaxLights || !o.object.IsValid()) continue;
+        if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid()) continue;
         const Light light(o.object.GetRef());
         if (!light.IsValid()) continue;
         const OGLLight ogl = light.GetOGLLight();
         if (!ogl.IsValid()) continue;
         float m[16];
         GlobalMatrix(o.object, m);
-        SceneLight& out = frame.lights[frame.lightCount++];
+        frame.lights.push_back(SceneLight{});
+        SceneLight& out = frame.lights.back();
         out.type = int(ogl.GetType());
         const CColor c = ogl.GetColor();
         out.color[0] = float(c.r); out.color[1] = float(c.g); out.color[2] = float(c.b);
         for (int k = 0; k < 3; ++k) { out.position[k] = m[12 + k]; out.direction[k] = -m[8 + k]; }   // lights shine along their -Z
         const double cone = ogl.GetConeAngle();
         out.cosHalfCone = float(std::cos(cone * 0.5 * 3.14159265358979 / 180.0));
+        if (++listed > kLightsReported) continue;
         const MATH::CVector3 at = ogl.GetLightPosition(), interest = ogl.GetLightInterestPosition();
         char line[360];
         snprintf(line, sizeof line, "light %s: type %d colour %.2f %.2f %.2f cone %.1f, position %.2f %.2f %.2f shines %.2f %.2f %.2f (OpenGL: position %.2f %.2f %.2f interest %.2f %.2f %.2f)\n",
@@ -3759,6 +3769,7 @@ void MirrorLights(ViewFrame& frame) {
                  at.GetX(), at.GetY(), at.GetZ(), interest.GetX(), interest.GetY(), interest.GetZ());
         text += line;
     }
+    if (listed > kLightsReported) text += std::to_string(listed - kLightsReported) + " more lights\n";
     static int reports = 0;
     if (text != reported && reports < 6) { ++reports; reported = text; Report(text.empty() ? std::string("no lights: headlight\n") : text, true); }
 }
@@ -4026,6 +4037,8 @@ void MirrorEffects(ViewFrame& frame) {
     frame.smoothReflections = on(L"SmoothReflections", true) ? 1 : 0;
     frame.refineSamples = on(L"Refine", true) ? int(number(L"RefineSamples", 64)) : 0;
     frame.temporalAA = on(L"TemporalAA", true) ? 1 : 0;
+    frame.lightCulling = on(L"LightCulling", true) ? 1 : 0;
+    frame.lightCutoff = float(number(L"LightCutoff", 0.001));
     frame.bounceRays = on(L"BounceLight", true) ? int(number(L"BounceRays", 8)) : 0;
     frame.bounceStrength = float(number(L"BounceStrength", 1.0));
     frame.skyShadows = on(L"SkyShadows", true) ? int(number(L"SkyShadowLights", 32)) : 0;
