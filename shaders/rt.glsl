@@ -24,6 +24,11 @@ vec3 pictured(Surface s, vec2 uv, float level) {
     return toScreen(mix(toLinear(below), toLinear(above), where));
 }
 
+float alphaOf(Surface s, vec2 uv) {   // (a plain material's alpha has its tiling baked in)
+    const vec4 t = textureLod(maps[nonuniformEXT(uint(s.cutout.w + 0.5))], s.color.w > 1.5 ? uv * s.tile.xy + s.tile.zw : uv, 0.0);
+    return clamp(s.cutout.y * (s.cutout.z > 0.5 ? (t.r + t.g + t.b) / 3.0 : t.a), 0.0, 1.0);
+}
+
 bool blocked(vec3 from, vec3 direction, float farthest) {
     rayQueryEXT query;
     rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, 0x01, from, 0.0, direction, farthest);
@@ -48,12 +53,12 @@ vec3 metPoint, metDirection, metKept, metLamps;
 vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     vec3 lamps_ = vec3(0.0), kept = vec3(1.0);
     metSurface = false;
-    for (int bounce = 0; ; ++bounce) {
+    for (int bounce = 0, passed = 0; ; ) {
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0x01, from, 0.0, direction, 1e30);   // (glass: mask 2, unseen here)
+    rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0xFF, from, 0.0, direction, 1e30);   // (see-through surfaces too: passed below)
     while (rayQueryProceedEXT(query)) {}
     const bool missed = rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT;
-    metSky = missed && bounce == 0;
+    metSky = missed && bounce == 0 && passed == 0;
     if (showLamps > 0.0) {
         const float farthest = missed ? 1e30 : rayQueryGetIntersectionTEXT(query, true);
         lamps_ += kept * lampsAlong((scene.view * vec4(from, 1.0)).xyz, normalize(mat3(scene.view) * direction), farthest) * showLamps;
@@ -75,20 +80,38 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     vec3 n = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
     if (dot(n, direction) > 0.0) n = -n;
     const vec3 colour = clamp(pictured(s, uv, 2.0) * s.color.rgb, 0.0, 1.0);
-    if (s.color.w < 0.5) return lamps_ + kept * (toLinear(colour) / scene.exposure.x);   // constant materials give off their colour
-    if (s.color.w > 1.5 && s.values.y > 0.5 && s.values.x < 0.15 && bounce < 3) {   // a mirror
+    // a see-through surface: what part of the ray goes on, straight, behind it
+    const float t = rayQueryGetIntersectionTEXT(query, true);
+    vec3 through = vec3(0.0);
+    if (passed < 6) {
+        if (s.cutout.x < 0.0) through = vec3(1.0 - alphaOf(s, uv));                   // alpha blended (XSI's transparency)
+        else if (s.values.w > 0.5 && s.color.w > 1.5) through = toLinear(colour);    // glass: tinted, its mirroring left out
+        if (s.color.w < 1.5) through = toLinear(through);                            // (XSI mixes in screen colours)
+    }
+    const bool passes = max(through.r, max(through.g, through.b)) > 0.0;
+    const vec3 beyond = from + direction * (t + scene.sizes.x * 0.0005);
+    if (s.color.w < 0.5 || (passes && s.values.w > 0.5 && s.color.w > 1.5 && s.cutout.x >= 0.0)) {
+        // constant materials give off their colour; glass gives off nothing
+        if (s.color.w < 0.5) lamps_ += kept * (1.0 - through) * (toLinear(colour) / scene.exposure.x);
+        if (!passes) return lamps_;
+        kept *= through; from = beyond; ++passed;
+        continue;
+    }
+    if (!passes && s.color.w > 1.5 && s.values.y > 0.5 && s.values.x < 0.15 && bounce < 3) {   // a mirror
         kept *= toLinear(colour);
-        from += direction * rayQueryGetIntersectionTEXT(query, true) + n * scene.sizes.x * 0.0015;
+        from += direction * t + n * scene.sizes.x * 0.0015;
         direction = reflect(direction, n);
+        ++bounce;
         continue;
     }
     const vec3 albedo = toLinear(colour) * (1.0 - 0.5 * s.values.y);
-    const float t = rayQueryGetIntersectionTEXT(query, true);
-    metSurface = true;
-    metPoint = from + direction * t;
-    metDirection = direction;
-    metKept = kept;
-    metLamps = lamps_;
+    if (!passes) {
+        metSurface = true;
+        metPoint = from + direction * t;
+        metDirection = direction;
+        metKept = kept;
+        metLamps = lamps_;
+    }
     const vec3 p = from + direction * t + n * scene.sizes.x * 0.0015;
     const vec3 seen = (scene.view * vec4(p, 1.0)).xyz, viewNormal = normalize(mat3(scene.view) * n);
     vec3 light = scene.environment.x > 0.5 ? restIrradiance(viewNormal) : vec3(kAmbient);
@@ -118,7 +141,9 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
         if (!blocked(p, toWorld(l), distance_)) light += lamp.color.rgb * (facing * reach);
     }
     if (count == 0 && scene.environment.x < 0.5) light += vec3(0.5 * max(dot(n, -direction), 0.0));
-    return lamps_ + kept * min(albedo * light, vec3(16.0));
+    if (!passes) return lamps_ + kept * min(albedo * light, vec3(16.0));
+    lamps_ += kept * (1.0 - through) * min(albedo * light, vec3(16.0));
+    kept *= through; from = beyond; ++passed;
     }
 }
 
@@ -173,7 +198,7 @@ Nearest nearestAlong(vec3 from, vec3 direction) {
 // where the alpha is over `chance` (0..1, a different one for each ray), so that the frames averaged let its share of the light through.
 bool shadowBlocked(vec3 from, vec3 direction, float farthest, float chance) {
     rayQueryEXT query;
-    rayQueryInitializeEXT(query, world, gl_RayFlagsTerminateOnFirstHitEXT, 0x01, from, 0.0, direction, farthest);
+    rayQueryInitializeEXT(query, world, gl_RayFlagsTerminateOnFirstHitEXT, 0xFF, from, 0.0, direction, farthest);   // (glass casts shadows too)
     while (rayQueryProceedEXT(query)) {
         if (rayQueryGetIntersectionTypeEXT(query, false) != gl_RayQueryCandidateIntersectionTriangleEXT) continue;
         const Surface s = surfaces[rayQueryGetIntersectionInstanceCustomIndexEXT(query, false)];
@@ -187,9 +212,7 @@ bool shadowBlocked(vec3 from, vec3 direction, float farthest, float chance) {
             const uint v = indices.i[first + uint(k)] * 8u;
             uv += weight[k] * vec2(vertices.v[v + 6u], vertices.v[v + 7u]);
         }
-        const vec4 t = textureLod(maps[nonuniformEXT(uint(s.cutout.w + 0.5))], (s.color.w > 1.5 ? uv * s.tile.xy + s.tile.zw : uv), 0.0);   // (a plain material's alpha has its tiling baked in)
-        const float alpha = clamp(s.cutout.y * (s.cutout.z > 0.5 ? (t.r + t.g + t.b) / 3.0 : t.a), 0.0, 1.0);
-        if (alpha >= (s.cutout.x < 0.0 ? max(chance, 1e-3) : s.cutout.x)) rayQueryConfirmIntersectionEXT(query);
+        if (alphaOf(s, uv) >= (s.cutout.x < 0.0 ? max(chance, 1e-3) : s.cutout.x)) rayQueryConfirmIntersectionEXT(query);
     }
     return rayQueryGetIntersectionTypeEXT(query, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }

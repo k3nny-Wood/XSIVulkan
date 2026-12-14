@@ -83,9 +83,9 @@ XsiVulkan mode.
   Principled BSDF's Coat, Sheen and Anisotropic inputs drive the same code. Pictures for these (clearcoat normal, sheen colour, anisotropy
   direction) are not read. **Albedo tint** multiplies a picture on Albedo (glTF's baseColorFactor; black: none). **Alpha** (glTF alphaMode): *Alpha mode* 0 opaque, 1 mask, 2 blend; the alpha is the albedo picture's alpha
   times *Opacity*. Mask cuts out texels under *Alpha cutoff* (also from shadows and occlusion). Blend mixes the surface
-  over what is behind it, in the same single layer as glass: only the nearest blended or see-through surface of a
-  pixel is shown, others behind it are not; blended surfaces cast no shadow (except by rays), and ray traced reflections and bounce light
-  see masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
+  over what is behind it, in layers: the nearest surface and, behind it, the other blended surfaces, both sides of
+  each, farthest object first. Blended surfaces cast a shadow in proportion to their alpha, ray traced reflections
+  see through them; bounce light still sees masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
   picture's alpha channel through its Alpha output, its grey through its Color output (so a picture of its own makes
   the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).
   Not yet: volume attenuation, texture transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
@@ -133,8 +133,13 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 - **Tiling:** a **cycMapping** on an image's Vector, fed by the UVs (cycTextureCoordinate's UV output or cycUVMap),
   tiles and shifts the picture (Scale and Location; types Point and Texture).
 - **Blending two textures with a mask:** see [below](#blending-two-tiling-textures-with-a-mask).
-- Not read: other Cycles shaders and shader mixes, procedural textures, a Mapping's rotation, other texture
-  coordinates than UVs, bump, thin film, pictures on the coat, sheen and anisotropy inputs, images on other settings.
+- **Procedural textures and shader mixes:** Noise, Voronoi, Gradient, Checker, Brick, Wave and Magic textures, ColorRamp
+  and Math nodes, a turned **cycMapping**, and Mix Closure and Add Closure of Principled, Diffuse, Glossy, Glass,
+  Refraction, Emission and Transparent shaders are worked out into pictures on the UVs and shown as one surface. A
+  texture with nothing on its Vector is read at the object's own coordinates, in object units, as Sycles renders it
+  (its **Generated** output gives the same as **Object**); such a material gets a picture for each object. The mesh
+  needs UVs, and detail is limited by the picture's size. Fresnel and Layer Weight count as their face-on value.
+- Not read: other texture coordinates than UVs, Object and Generated, bump, thin film, pictures on the coat, sheen and anisotropy inputs, images on other settings.
   What cannot be followed in a tiled or blended setup is said in a line of its own in the script editor.
 - Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
   some of the light from the front leaves at the far side (so thin red parts look darker and bluer), and light falling
@@ -145,7 +150,8 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 - **Refraction** (after ISX's): see-through surfaces bend what is behind them by their IOR, tinted by the base colour.
   With ray tracing, rays go into the object, out again and on into the scene, also finding what is off screen; without
   it, the picture behind is read at a bent position. Rough glass is blurred (rays: several per pixel, with noise).
-  Glass casts no shadow, does not show in reflections or bounce light, and glass behind glass only shows with rays.
+  Glass casts a full shadow, as it does in Cycles (no light is focused through it), and shows in ray traced
+  reflections as something seen through; it does not show in bounce light, and glass behind glass only shows with rays.
   Switches are in **Application.XsiVkEffectsSettings()**.
 
 ### Blending two tiling textures with a mask
@@ -208,7 +214,7 @@ ground shadow and shadows by rays.
   points spread over the light, placed differently from pixel to pixel and from frame to frame, so refinement and
   temporal anti-aliasing average them into a smooth soft edge; without either, a soft edge is grainy. Rays stop at
   the first thing in the way. Alpha masked surfaces are cut out as in the maps, alpha blended ones let their share of
-  the light through (on average) instead of casting no shadow, and glass still casts none. These lights draw no maps,
+  the light through (on average), and Cycles glass casts a full shadow. These lights draw no maps,
   so a point light costs no more than another, and get no contact shadows (the rays find those). The ground
   shadow and volumes trace them too (one ray per light at each step through a volume). Off by default: a still
   scene's maps are kept and cost nothing while the camera orbits, whereas the rays cost every frame (about one ray per
@@ -523,28 +529,33 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
   current image, per polygon cluster, with that material's current UVs. The Constant shader takes no light.
 - **Texture shaders** wired into a surface's diffuse (or colour) input: the tiling they all have (repeats, alternate,
   min and max) as Softimage's renderer applies it, for the Image shader and for these procedural textures:
-  Checkerboard, Grid and Gradient are worked out as the renderer does them; Cell, Cloud, Flagstone, Fractal, Marble,
-  Rock, Vein and Wood are look-alikes (the same colours, settings and feature size on another noise, so the pattern
-  differs from the render). Ripple, Snow, Terrain and Fabric are not shown, nor is a texture reached through mixers or
-  other nodes. Tiled pictures used for bump, normals or transparency follow their tiling too. UVs outside 0..1 repeat
+  Checkerboard, Grid and Gradient are worked out by the add-on; Cell, Cloud, Fabric, Flagstone, Fractal, Marble, Ripple,
+  Rock, Snow, Terrain, Vein and Wood by Softimage's own shader, so the pattern is the renderer's (Snow lies on the faces
+  that look up). Textures reached through mixers and other colour or scalar nodes are put together with Softimage's
+  shaders and drawn into one picture over one square of the UVs; a node that needs more of the renderer than its own
+  settings is named in the script editor. Tiled pictures used for bump, normals or transparency follow their tiling too. UVs outside 0..1 repeat
   the picture here; the renderer leaves them black.
 - **Transparency** of Phong, Lambert, Blinn and Strauss shaders, as a value or a picture (with its scale, invert and
-  use-alpha settings), mixed over what is behind as the renderer does it: one layer of blended surfaces; a picture of
-  plain holes is cut out instead and casts their shadows, other see-through surfaces cast none.
+  use-alpha settings), mixed over what is behind as the renderer does it, through several see-through surfaces; a
+  picture of plain holes is cut out instead and casts their shadows, other see-through surfaces cast a shadow in
+  proportion to how solid they are.
 - **Refraction:** a transparent surface's `index_of_refraction` above 1 bends what is behind it (with **Refraction** on
   in the effects settings). With ray tracing the view is bent going in and coming out, and the transparency applies at
-  both, as in Softimage's renderer; without it, it is bent once. Such a surface is not seen in reflections and casts no
-  shadow. Indices below 1 are treated as 1. With an index of 1, a closed object lets its transparency through once
+  both, as in Softimage's renderer; without it, it is bent once. Such a surface shows in ray traced reflections as
+  something seen through, and casts a shadow in proportion to how solid it is. Indices below 1 are treated as 1. With an index of 1, a closed object lets its transparency through once
   here and twice in the renderer, so it looks brighter here.
 - **Reflectivity** of the same shaders, as a value or a picture (with its scale, invert and use-alpha settings): that
   share of the surface's own light gives way to what it mirrors, matched against Softimage's renderer. It uses the
   **Reflections** settings (ray traced, or found on the screen). Where there is nothing to mirror it mirrors black, or
   the environment when the view has one. The glossy spread (0 sharp, 1 and above fully blurred) is matched by eye.
-- **Bump maps** from a picture: the **Bumpmap** shader (strength by `scale`, in world units) and an Image shader's
+- **Bump maps** from a picture or a procedural texture: the **Bumpmap** shader (strength by `scale`, in world units) and an Image shader's
   own **Bump** option and the **Bumpmap Generator** (both by `factor` and `step`, in UVs), matched against Softimage's
-  renderer, including that an Image shader wired into a surface's Bump input adds its colour to the normal too. Not
-  procedural height textures. A normal map on the same material takes precedence. A picture used
+  renderer, including that an Image shader wired into a surface's Bump input adds its colour to the normal too. A normal map on the same material takes precedence. A picture used
   only for bump, transparency or normals is not painted on the surface.
+  A procedural texture (or nodes over one) is drawn over one square of the UVs for this, and its own Bump follows its
+  repeats. In one case the view differs from the render on purpose: Softimage's renderer draws flat with the
+  **Bumpmap Generator** over a procedural texture, while the view shows the bump. Use the **Bumpmap** shader or the
+  texture's own Bump if the render is to show it.
 - A picture wired **straight into a bump port**, with no bump node, is read as Softimage's renderer reads it: its
   colour is a direction in world space (red, green, blue as x, y, z). In the material's Bump Map port it takes the
   place of the normal; in the shader's bump input it is added to it.

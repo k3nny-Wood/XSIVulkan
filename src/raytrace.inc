@@ -159,7 +159,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         std::memcpy(s.tile, d.tile, sizeof s.tile); std::memcpy(s.tileB, d.tileB, sizeof s.tileB); std::memcpy(s.tileMask, d.tileMask, sizeof s.tileMask);
         s.values[0] = d.roughness; s.values[1] = d.pbr ? d.metallic : 0.0f;
         s.values[2] = d.ior < 1.0f ? 1.45f : d.ior; s.values[3] = glass ? 1.0f : 0.0f;
-        if (glass && !d.pbr) { s.color[0] = s.color[1] = s.color[2] = 1.0f; s.range[1] = s.range[2] = s.range[3] = 0; }   // (XSI's: no tint)
+        if (!d.pbr && d.snow[8] > 0.0f) { std::memcpy(s.color, d.snow + 4, 3 * sizeof(float)); s.range[1] = s.range[2] = s.range[3] = 0; }   // (rays see the ground under the snow)
         if (cut) {   // the alpha as the depth passes read it (an alpha blended surface: -1, see rt.glsl's shadowBlocked)
             const uint32_t alpha = d.alphaMap ? d.alphaMap : d.texture;
             s.cutout[0] = Masks(d) ? d.alphaCutoff : -1.0f; s.cutout[1] = d.alpha; s.cutout[2] = d.alphaGrey ? 1.0f : 0.0f;

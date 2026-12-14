@@ -1150,12 +1150,12 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     f.refraction = 0; draw({reds, greens, window});
     Check(abs(int(at(0.04f, 0.0f).c[0]) - int(at(0.04f, 0.0f).c[1])) <= 3, "without refraction the glass is opaque");
     f.refraction = 1; f.refractionRays = 0; glassChecks("screen space");
-    // glass casts no shadow
+    // glass casts a shadow, as it does for Cycles shadow rays (no caustics pass light through it)
     f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}}; f.shadowLights = 1;
     quad(83, receiver, 0, 0, 1);
     DrawItem lit = Item(83, 200, 200, 200);
     draw({lit, window});
-    Check(Near(at(-0.65f, 0.0f), 110, 110, 110), "glass casts no shadow");
+    Check(at(-0.65f, 0.0f).c[0] < 60 && Near(at(0.7f, 0.0f), 110, 110, 110), "glass casts a shadow");
     f.shadowLights = 0; f.lights.clear();
     if (InteropHasRayTracing()) {
         f.refractionRays = 1; glassChecks("ray traced");

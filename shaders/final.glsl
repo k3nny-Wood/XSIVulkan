@@ -19,6 +19,7 @@ layout(set = 0, binding = 8) uniform sampler2D glassReflectMap;
 layout(set = 0, binding = 9) uniform sampler2D glassNormalsMap;   // a: index of refraction, negative seen from inside
 layout(set = 0, binding = 10) uniform sampler2D glassTintMap;     // colour, how much comes through
 layout(set = 0, binding = 11) uniform sampler2D glassHostDepthMap;
+layout(set = 0, binding = 12) uniform sampler2D layersMap;        // the see-through surfaces behind the nearest, premultiplied
 #ifndef REFLECT_ONLY
 layout(set = 1, binding = 8) uniform sampler2D reflectionMap;   // the smoothed reflections (when scene.skyInfo.z)
 #endif
@@ -263,14 +264,25 @@ void glass(vec2 uv, float depth) {
         const vec4 behind = bends ? bentThrough(p, n, v, eta, front, 0.0, seen) : throughScreen(p, -v, 0.0);
         const vec3 back = max(behind.rgb, vec3(0.0)) * scene.exposure.x;
         const vec3 shown = clamp(textureLod(litMap, uv, 0.0).a < 1.5 ? toScreen(back) : toScreen(filmic(back)), 0.0, 1.0);
-        const float cover = clamp(1.0 - tint.a * (1.0 - behind.a), 0.005, 1.0);
+        // the other see-through surfaces lie between (where the view is bent they are not where they are on the screen)
+        const vec4 between = bends ? vec4(0.0) : textureLod(layersMap, uv, 0.0);
+        const vec3 under = between.rgb + (1.0 - between.a) * shown * behind.a;
+        const float there = between.a + (1.0 - between.a) * behind.a;
+        const float cover = clamp(1.0 - tint.a * (1.0 - there), 0.005, 1.0);
         const vec3 reflection = mirrors ? gloss.rgb * clamp(toScreen(max(seen, vec3(0.0)) * scene.exposure.x), 0.0, 1.0) : vec3(0.0);
-        leaveShown((own.rgb * (1.0 - tint.a) + shown * tint.a * behind.a + reflection) / cover, cover);
+        leaveShown((own.rgb * (1.0 - tint.a) + under * tint.a + reflection) / cover, cover);
         return;
     }
     const vec3 passes = tint.a * (1.0 - fresnel) * tint.rgb;   // the share of what is behind that comes through
     const vec3 seen = mirrored(p, n, v, roughness);
-    const vec4 behind = bentThrough(p, n, v, eta, front, roughness, seen);
+    vec4 behind = bentThrough(p, n, v, eta, front, roughness, seen);
+    if (!(scene.trace2.z > 0.5 && ior > 1.0001)) {   // the other see-through surfaces in between
+        const vec4 between = textureLod(layersMap, uv, 0.0);
+        if (between.a > 0.0) {
+            const vec3 light = toLinear(clamp(between.rgb / between.a, 0.0, 1.0)) / scene.exposure.x;
+            behind = vec4(mix(behind.rgb, light, between.a), between.a + (1.0 - between.a) * behind.a);
+        }
+    }
     const vec3 colour = textureLod(glassLitMap, uv, 0.0).rgb + gloss.rgb * seen + passes * behind.rgb;
     // where the empty background is behind, the host's own picture shows through by that much
     const float cover = 1.0 - clamp(dot(passes, vec3(1.0 / 3.0)) * (1.0 - behind.a), 0.0, 0.995);

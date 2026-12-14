@@ -35,13 +35,23 @@ layout(location = 2) flat in uint vItem;
 layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec2 vUV;
 layout(location = 3) in vec4 vColour;      // vertex colour, multiplies the base colour (white: none)
-layout(location = 0) out vec4 oColor;      // a: 1 a finished display colour, 2 linear light (PBR, finished by the last pass)
-layout(location = 1) out vec4 oReflect;    // PBR: how strongly the surroundings reflect, roughness
-layout(location = 2) out vec4 oNormal;     // view space, with normal maps
-layout(location = 3) out float oDepth;     // window depth for the host's depth buffer
-layout(location = 4) out vec4 oScatterLight;   // subsurface surfaces: the diffuse light arriving, before the colour; a: 1 here
-layout(location = 5) out vec4 oScatterRadius;  // how far it spreads under the surface, per channel
-layout(location = 6) out vec4 oScatterColour;  // the colour it comes out with
+#ifdef LAYER
+// A see-through surface behind the nearest one (mesh_layer_*.frag): shaded as ever, then given out as one colour to lay over
+// what is behind it (premultiplied), the farthest first. What the shading writes below stays in the shader.
+#define OUTPUT(n)
+layout(location = 0) out vec4 oLayer;
+layout(set = 1, binding = 15) uniform sampler2D frontDepthMap;   // the nearest see-through surfaces, which the last pass draws
+#else
+#define OUTPUT(n) layout(location = n) out
+#endif
+OUTPUT(0) vec4 oColor;      // a: 1 a finished display colour, 2 linear light (PBR, finished by the last pass)
+OUTPUT(1) vec4 oReflect;    // PBR: how strongly the surroundings reflect, roughness
+OUTPUT(2) vec4 oNormal;     // view space, with normal maps
+OUTPUT(3) float oDepth;     // window depth for the host's depth buffer
+OUTPUT(4) vec4 oScatterLight;   // subsurface surfaces: the diffuse light arriving, before the colour; a: 1 here
+OUTPUT(5) vec4 oScatterRadius;  // how far it spreads under the surface, per channel
+OUTPUT(6) vec4 oScatterColour;  // the colour it comes out with
+bool gFront = true;             // the outside of the surface is seen
 
 // this pixel's position in view space; the stored depth is GL window depth
 vec3 viewPosition() {
@@ -300,7 +310,17 @@ bool debugView(vec3 albedo, vec3 n, float roughness, float ao, vec2 span[2]) {
     return true;
 }
 
-void main() {
+// A plain material's own colour. XSI's Snow texture lies where the surface faces up, roughened by the noise in its picture:
+// scatter is the snow colour and its thickness, emission the ground colour and the threshold, radius.x the depth decay.
+vec3 painted(vec2 uv, vec3 n) {
+    const vec3 picture = texture(baseMap, uv).rgb;
+    const Extra extra = extras[vItem];
+    if (extra.radius.y < 0.5) return picture * pc.color.rgb;
+    const float deep = (toWorld(n).y - (picture.r - 0.5) - 1.0 + extra.emission.a) * extra.radius.x;
+    return mix(extra.emission.rgb, extra.scatter.rgb, clamp(deep, 0.0, 1.0) * extra.scatter.a) * pc.color.rgb;
+}
+
+void shadeSurface() {
     const vec2 uvSpan[2] = vec2[2](dFdx(vUV), dFdy(vUV));   // (taken here, where every pixel of the triangle runs)
     const float len = length(vNormal);
     vec3 n = len > 1e-12 ? vNormal / len : vec3(0.0, 0.0, 1.0);
@@ -318,7 +338,18 @@ void main() {
     // a plain material's colour picture lies on the UVs by its tiling (the other maps have theirs baked in)
     const vec2 paintUV = vUV * extras[vItem].tile.xy + extras[vItem].tile.zw;
     if (!physical && mode <= 0.5) {   // constant materials
-        oColor = vec4(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb, 1.0);
+        oColor = vec4(painted(paintUV, n) * vColour.rgb, 1.0);
+        if (extras[vItem].glass.z > 0.5) {   // transparency: cut out, or mixed with what is behind
+            const float alpha = clamp(extras[vItem].maps.w * texture(alphaMap, vUV).a, 0.0, 1.0);
+            if (extras[vItem].glass.z < 1.5 && alpha < extras[vItem].glass.w) discard;
+            if (extras[vItem].glass.z > 1.5) {
+                const vec3 eye = scene.info.w > 0.5 ? vec3(0.0, 0.0, 1.0) : normalize(-viewPosition());
+                gFront = dot(n, eye) >= 0.0;
+                oScatterColour = vec4(1.0, 1.0, 1.0, 1.0 - alpha);
+                const float index = max(extras[vItem].glass.y, 1.0);
+                oNormal = vec4(gFront ? n : -n, gFront ? index : -index);
+            }
+        }
         if (scene.debug.x > 0.5) {
             const float screenAo = scene.effects.x > 0.5 ? texture(occlusionMap, gl_FragCoord.xy / scene.info.xy).r : 1.0;
             debugView(oColor.rgb, n, 1.0, screenAo, uvSpan);
@@ -331,6 +362,7 @@ void main() {
     if (dot(face, toEye) < 0.0) face = -face;
     gFace = dot(face, face) > 0.0 ? normalize(face) : toEye;
     const bool front = dot(n, face) >= 0.0;   // false: the inside of a surface is seen
+    gFront = front;
     seeThrough = (physical && extras[vItem].glass.x > 0.0) || extras[vItem].glass.z > 1.5;
     if (dot(n, face) < 0.0) n = -n;        // two sided
     vec3 t, b;
@@ -439,7 +471,7 @@ void main() {
     // (such normals can point anywhere: the screen space effects keep the surface's own)
     oNormal = vec4(asColour || steepest < -3.5 ? unbumped : n, 0.0);
     // (a Phong exponent as a roughness: the usual match of Blinn-Phong to GGX)
-    if (debugView(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb, n, sqrt(2.0 / (exponent + 2.0)), occlusion, uvSpan)) return;
+    if (debugView(painted(paintUV, unbumped) * vColour.rgb, n, sqrt(2.0 / (exponent + 2.0)), occlusion, uvSpan)) return;
     vec3 light, shine = vec3(0.0);
     // the environment, when there is one, replaces the fixed ambient level
     const vec3 ambient = scene.environment.x > 0.5 ? toScreen(clamp(irradiance(n), 0.0, 1.0)) : vec3(kAmbient);
@@ -469,7 +501,7 @@ void main() {
     }
     // XSI's Reflectivity: that share of the surface's own light gives way to what it mirrors (added by the last pass)
     const vec3 mirrors = extras[vItem].coatTint.rgb * texture(metallicMap, vUV).rgb;
-    oColor = vec4(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb * light * (1.0 - mirrors) + specular * texture(specularMap, vUV).rgb * shine, 1.0);
+    oColor = vec4(painted(paintUV, unbumped) * vColour.rgb * light * (1.0 - mirrors) + specular * texture(specularMap, vUV).rgb * shine, 1.0);
     if (max(mirrors.r, max(mirrors.g, mirrors.b)) > 0.0) {
         oReflect = vec4(mirrors, extras[vItem].coatTint.a);
         oNormal = vec4(n, 0.0);
@@ -481,3 +513,19 @@ void main() {
         oNormal = vec4(n, front ? index : -index);
     }
 }
+
+#ifdef LAYER
+void main() {
+    // the nearest see-through surface at a pixel is left to the last pass; of the others, one side of the items at a time
+    if (gl_FragCoord.z <= textureLod(frontDepthMap, gl_FragCoord.xy / scene.info.xy, 0.0).r) discard;
+    shadeSurface();
+    if (gFront != (LAYER == 1)) discard;
+    const float alpha = 1.0 - oScatterColour.a;
+    if (alpha <= 0.001) discard;
+    // (a PBR surface's light is linear and already counted by its alpha)
+    const vec3 shown = oColor.a < 1.5 ? clamp(oColor.rgb, 0.0, 1.0) : toScreen(filmic(oColor.rgb / alpha * scene.exposure.x));
+    oLayer = vec4(shown * alpha, alpha);
+}
+#else
+void main() { shadeSurface(); }
+#endif

@@ -1,5 +1,6 @@
 // Checks xsi_textures against values measured in renders by Softimage 2015's renderer (flat card, constant shader).
 #include "xsi_textures.h"
+#include <memory>
 #include <cmath>
 #include <cstdio>
 
@@ -78,21 +79,17 @@ int main() {
         XsiSpread(source, 256, 256, twice, 4096, out, w, h);
         Check(w == 512 && h == 512 && std::abs(red(out, w, h, 0.6f, 0.5f) - 51) <= 2, "spread over the whole square");
     }
-    {   // the look-alikes: both of their colours show, and the same place gives the same colour
-        const XsiProcedural kinds[] = {kXsiRock, kXsiFractal, kXsiCloud, kXsiMarble, kXsiWood, kXsiCell, kXsiVein, kXsiFlagstone};
-        for (XsiProcedural kind : kinds) {
-            std::vector<uint8_t> out;
-            int w = 0, h = 0;
-            float tile[2];
-            XsiTiling tiling;
-            tiling.max[0] = tiling.max[1] = 8.0f;
-            XsiBakeProcedural(kind, XsiValues{}, tiling, 128, out, w, h, tile);
-            int low = 255, high = 0;
-            for (size_t i = 0; i < out.size(); i += 4) { if (out[i] < low) low = out[i]; if (out[i] > high) high = out[i]; }
-            Check(high - low > (kind == kXsiCloud ? 10 : 60), "a look-alike has a picture in it");
-        }
+    {   // graphs: a tiled picture, a node's source and the bake; the patterns of Softimage's own shader need Softimage
+        XsiTiling twice;
+        twice.repeats[0] = twice.repeats[1] = 2.0f;
+        auto pixels = std::make_shared<const std::vector<uint8_t>>(std::vector<uint8_t>{255, 0, 0, 255, 0, 0, 255, 255});
+        std::vector<uint8_t> out;
+        XsiBakeGraph(XsiPictureGraph(pixels, 2, 1, twice), 4, 1, out);
+        Check(out[0] > 200 && out[4 + 2] > 200 && out[8] > 200 && out[12 + 2] > 200, "a picture repeats in a graph");
+        Check(!XsiCanShow(kXsiRock) && !XsiProceduralGraph(kXsiRock, XsiValues{}, XsiTiling{}, {}), "no shader outside Softimage");
+        Check(XsiCanShow(kXsiChecker), "the checker is worked out here");
     }
-    Check(XsiProceduralOf("Softimage.txt3d-checkerboard.1.0") == kXsiChecker && XsiProceduralOf("Softimage.txt2d-image-explicit.1.0") == kXsiNone, "program ids");
+    Check(XsiProceduralOf("Softimage.txt3d-checkerboard.1.0") == kXsiChecker && XsiProceduralOf("Softimage.txt2d-image-explicit.1.0") == kXsiNone && XsiProceduralOf("Softimage.txt2d-ripple_v3.1.0") == kXsiRipple, "program ids");
     std::printf(g_failed ? "xsi textures test FAILED\n" : "xsi textures test OK\n");
     return g_failed ? 1 : 0;
 }

@@ -1,4 +1,6 @@
 #include "volume_graph.h"
+
+#include "color_mix.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -316,7 +318,7 @@ VoronoiOut VoronoiFractal(const VoronoiParams& p, Vec coord) {
 }
 
 // ---- evaluation ----
-struct Ctx { const Graph* graph; Vec g, o; };
+struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; };
 Vec Eval(const Ctx& c, const Input& in, int depth);
 
 // a colour wired to a number becomes its luminance, as in Cycles
@@ -325,6 +327,10 @@ float F(const Ctx& c, const Input& in, int depth) {
     if (in.node >= 0 && in.output == "color") return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z;
     return v.x;
 }
+
+// what a procedural texture with nothing in its Vector is evaluated at: the point in the object's own units (the Sycles
+// add-on's renderer gives it that, not Blender's 0..1 box: compared with its renders)
+Vec Unwired(const Ctx& c) { return c.o; }
 
 enum MathOp { Add = 1, Subtract, Multiply, Divide, MultiplyAdd, Power, Logarithm, Sqrt, InverseSqrt, Absolute, Exponent, Minimum, Maximum, LessThan, GreaterThan, Sign, Compare,
               Round, Floor, Ceil, Truncate, Fraction, Modulo, Wrap, Snap, PingPong, Sine, Cosine, Tangent, ArcSine, ArcCosine, ArcTangent, ArcTan2, Sinh, Cosh, Tanh, Radians, Degrees, SmoothMin, SmoothMax };
@@ -391,9 +397,9 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     const int d = depth + 1;
     switch (n.kind) {
     case Constant: return n.in[0].value;
-    case Coordinates: return in.output == "object" ? c.o : c.g;   // Generated (the default) or Object
+    case Coordinates: return in.output == "uv" ? c.uv : (c.surface || in.output == "object") ? c.o : c.g;   // Generated (the default), Object or UV; on a surface Sycles renders Generated as Object
     case Noise: {
-        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.o;
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
         p = Scaled(p, F(c, n.in[1], d));
         const float detail = std::clamp(F(c, n.in[2], d), 0.0f, 15.0f), roughness = std::clamp(F(c, n.in[3], d), 0.0f, 1.0f), lacunarity = F(c, n.in[4], d);
         const float distortion = F(c, n.in[5], d), offset = F(c, n.in[6], d), gain = F(c, n.in[7], d);
@@ -410,7 +416,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         return {value, value, value};
     }
     case Gradient: {
-        const Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.o;
+        const Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
         float r = 0.0f;
         switch (n.op) {
         case 1: { const float x = (std::max)(p.x, 0.0f); r = x * x; break; }                              // quadratic
@@ -454,7 +460,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         return {r, r, r};
     }
     case Mapping: {
-        Vec v = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.o;
+        Vec v = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.surface ? n.in[0].value : c.o;
         const Vec t = Eval(c, n.in[1], d), r = Eval(c, n.in[2], d), s = Eval(c, n.in[3], d);
         const float rx = r.x * 0.017453292f, ry = r.y * 0.017453292f, rz = r.z * 0.017453292f;
         const float cx = std::cos(rx), sx = std::sin(rx), cy = std::cos(ry), sy = std::sin(ry), cz = std::cos(rz), sz = std::sin(rz);
@@ -482,7 +488,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         return {Mixf(v.x, 1.0f - v.x, f), Mixf(v.y, 1.0f - v.y, f), Mixf(v.z, 1.0f - v.z, f)};
     }
     case Voronoi: {
-        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.o;
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
         VoronoiParams params;
         params.scale = F(c, n.in[1], d);
         params.detail = std::clamp(F(c, n.in[2], d), 0.0f, 15.0f);
@@ -510,7 +516,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         return {o.distance, o.distance, o.distance};
     }
     case Image: {
-        const Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.g;
+        const Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : c.surface ? c.uv : c.g;
         const int w = n.imageWidth, h = n.imageHeight;
         if (!n.image || w < 1 || h < 1) return {0, 0, 0};
         float u = p.x, v = p.y;
@@ -561,6 +567,107 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         if (in.output == "alpha") return {rgba[3], rgba[3], rgba[3]};
         return {rgba[0], rgba[1], rgba[2]};
     }
+    case Checker: {   // in: vector, colour 1, colour 2, scale
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
+        p = Scaled(p, F(c, n.in[3], d));
+        auto cell = [](float v) { return std::abs(int(std::floor((v + 0.000001f) * 0.999999f))) % 2; };
+        const bool first = (cell(p.x) == cell(p.y)) == (cell(p.z) != 0);
+        if (in.output == "fac") { const float f = first ? 1.0f : 0.0f; return {f, f, f}; }
+        return Eval(c, n.in[first ? 1 : 2], d);
+    }
+    case Brick: {   // in: vector, colour 1, colour 2, mortar, scale, mortar size, smooth, bias, width, row height; p: offset, its frequency, squash, its frequency
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
+        p = Scaled(p, F(c, n.in[4], d));
+        const float size = F(c, n.in[5], d), smooth = F(c, n.in[6], d), bias = F(c, n.in[7], d), height = F(c, n.in[9], d);
+        float width = F(c, n.in[8], d), offset = 0.0f;
+        const int row = height != 0.0f ? int(std::floor(p.y / height)) : 0;
+        const int often = int(n.p[1]), squashed = int(n.p[3]);
+        if (often && squashed) {
+            width *= row % squashed ? 1.0f : n.p[2];
+            offset = row % often ? 0.0f : width * n.p[0];
+        }
+        const int brick = width != 0.0f ? int(std::floor((p.x + offset) / width)) : 0;
+        const float x = (p.x + offset) - width * float(brick), y = p.y - height * float(row);
+        uint32_t seed = ((uint32_t(row) << 16) + (uint32_t(brick) & 0xffff) + 1013u) & 0x7fffffffu;
+        seed = (seed >> 13) ^ seed;
+        const uint32_t hashed = (seed * (seed * seed * 60493u + 19990303u) + 1376312589u) & 0x7fffffffu;
+        const float tint = std::clamp(0.5f * (float(hashed) / 1073741824.0f) + bias, 0.0f, 1.0f);
+        float nearest = (std::min)((std::min)(x, y), (std::min)(width - x, height - y)), mortar = 0.0f;
+        if (nearest < size) {
+            if (smooth == 0.0f) mortar = 1.0f;
+            else { nearest = 1.0f - nearest / size; const float t = std::clamp(nearest / smooth, 0.0f, 1.0f); mortar = t * t * (3.0f - 2.0f * t); }
+        }
+        if (in.output == "fac") return {mortar, mortar, mortar};
+        const Vec a = Eval(c, n.in[1], d), b = Eval(c, n.in[2], d), m = Eval(c, n.in[3], d);
+        const Vec face = {Mixf(a.x, b.x, tint), Mixf(a.y, b.y, tint), Mixf(a.z, b.z, tint)};
+        return {Mixf(face.x, m.x, mortar), Mixf(face.y, m.y, mortar), Mixf(face.z, m.z, mortar)};
+    }
+    case Wave: {   // in: vector, scale, distortion, detail, detail scale, detail roughness, phase; p: rings, direction (3: diagonal or spherical), profile
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
+        p = Scaled(p, F(c, n.in[1], d));
+        p = {(p.x + 0.000001f) * 0.999999f, (p.y + 0.000001f) * 0.999999f, (p.z + 0.000001f) * 0.999999f};
+        const int direction = int(n.p[1]);
+        float v;
+        if (n.p[0] < 0.5f) v = direction == 0 ? p.x * 20.0f : direction == 1 ? p.y * 20.0f : direction == 2 ? p.z * 20.0f : (p.x + p.y + p.z) * 10.0f;
+        else {
+            Vec r = p;
+            if (direction == 0) r.x = 0.0f; else if (direction == 1) r.y = 0.0f; else if (direction == 2) r.z = 0.0f;
+            v = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z) * 20.0f;
+        }
+        v += F(c, n.in[6], d);
+        const float distortion = F(c, n.in[2], d);
+        if (distortion != 0.0f)
+            v += distortion * (NoiseSelect("fbm", Scaled(p, F(c, n.in[4], d)), std::clamp(F(c, n.in[3], d), 0.0f, 15.0f), std::clamp(F(c, n.in[5], d), 0.0f, 1.0f), 2.0f, 0.0f, 1.0f, true) * 2.0f - 1.0f);
+        const float turn = 6.2831853f;
+        float r;
+        if (n.p[2] < 0.5f) r = 0.5f + 0.5f * std::sin(v - 1.5707963f);
+        else if (n.p[2] < 1.5f) { v /= turn; r = v - std::floor(v); }
+        else { v /= turn; r = std::fabs(v - std::floor(v + 0.5f)) * 2.0f; }
+        return {r, r, r};
+    }
+    case Magic: {   // in: vector, scale, distortion; p: depth
+        Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
+        p = Scaled(p, F(c, n.in[1], d));
+        const float turn = 6.2831853f;
+        p = {std::fmod(p.x, turn), std::fmod(p.y, turn), std::fmod(p.z, turn)};
+        float distortion = F(c, n.in[2], d);
+        const int depth_ = int(n.p[0]);
+        float x = std::sin((p.x + p.y + p.z) * 5.0f), y = std::cos((-p.x + p.y - p.z) * 5.0f), z = -std::cos((-p.x - p.y + p.z) * 5.0f);
+        if (depth_ > 0) {
+            x *= distortion; y *= distortion; z *= distortion;
+            y = -std::cos(x - y + z) * distortion;
+            if (depth_ > 1) x = std::cos(x - y - z) * distortion;
+            if (depth_ > 2) z = std::sin(-x - y - z) * distortion;
+            if (depth_ > 3) x = -std::cos(-x + y - z) * distortion;
+            if (depth_ > 4) y = -std::sin(-x + y + z) * distortion;
+            if (depth_ > 5) y = -std::cos(-x + y + z) * distortion;
+            if (depth_ > 6) x = std::cos(x + y + z) * distortion;
+            if (depth_ > 7) z = std::sin(x + y - z) * distortion;
+            if (depth_ > 8) x = -std::cos(-x - y + z) * distortion;
+            if (depth_ > 9) y = -std::sin(x - y + z) * distortion;
+        }
+        if (distortion != 0.0f) { distortion *= 2.0f; x /= distortion; y /= distortion; z /= distortion; }
+        const Vec colour = {0.5f - x, 0.5f - y, 0.5f - z};
+        if (in.output == "fac") { const float f = (colour.x + colour.y + colour.z) / 3.0f; return {f, f, f}; }
+        return colour;
+    }
+    case CombineXYZ: return {F(c, n.in[0], d), F(c, n.in[1], d), F(c, n.in[2], d)};
+    case MixColor: {   // in: factor, a, b; p: the blend's number, clamp the factor, clamp the result (color_mix.h works it out)
+        MixNode mix;
+        mix.type = MixType(int(n.p[0]));
+        mix.clampFactor = n.p[1] > 0.5f;
+        mix.clampResult = n.p[2] > 0.5f;
+        const float f = F(c, n.in[0], d);
+        const Vec a = Eval(c, n.in[1], d), b = Eval(c, n.in[2], d);
+        mix.factor.value[0] = mix.factor.value[1] = mix.factor.value[2] = f;
+        mix.a.value[0] = a.x; mix.a.value[1] = a.y; mix.a.value[2] = a.z;
+        mix.b.value[0] = b.x; mix.b.value[1] = b.y; mix.b.value[2] = b.z;
+        MixInput input;
+        input.node = std::shared_ptr<const MixNode>(&mix, [](const MixNode*) {});
+        float out[3];
+        MixEvaluate(input, 0.5f, 0.5f, out);
+        return {out[0], out[1], out[2]};
+    }
     }
     return in.value;
 }
@@ -568,6 +675,33 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
 }  // namespace
 
 float PerlinNoise(float x, float y, float z) { return SNoise3({x, y, z}); }
+
+void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3]) {
+    const Ctx c{&graph, {g[0], g[1], g[2]}, {o[0], o[1], o[2]}, {uv[0], uv[1], 0.0f}, true};
+    if (number) { out[0] = out[1] = out[2] = F(c, root, 0); return; }
+    const Vec v = Eval(c, root, 0);
+    out[0] = v.x; out[1] = v.y; out[2] = v.z;
+}
+
+bool Uses3D(const Graph& graph, const Input& root) {
+    std::vector<int> open{root.node};
+    std::vector<bool> seen(graph.nodes.size(), false);
+    if (root.node >= 0 && root.output != "uv" && graph.nodes[size_t(root.node)].kind == Coordinates) return true;
+    while (!open.empty()) {
+        const int at = open.back();
+        open.pop_back();
+        if (at < 0 || at >= int(graph.nodes.size()) || seen[size_t(at)]) continue;
+        seen[size_t(at)] = true;
+        const Node& n = graph.nodes[size_t(at)];
+        const bool textured = n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic;
+        if (textured && n.in[0].node < 0) return true;
+        for (const Input& in : n.in) {
+            if (in.node >= 0 && in.node < int(graph.nodes.size()) && graph.nodes[size_t(in.node)].kind == Coordinates && in.output != "uv") return true;
+            open.push_back(in.node);
+        }
+    }
+    return false;
+}
 
 void Graph::Prepare() {
     for (Node& n : nodes) {

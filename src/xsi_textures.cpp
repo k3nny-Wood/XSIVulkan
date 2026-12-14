@@ -1,6 +1,7 @@
 #include "xsi_textures.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <future>
 #include <thread>
 
@@ -29,60 +30,6 @@ Rgb Colour(const XsiValues& values, const char* name, float r, float g, float b)
     return {{found->second[0], found->second[1], found->second[2]}};
 }
 Rgb Mix(const Rgb& a, const Rgb& b, float t) { return {{Mix(a.c[0], b.c[0], t), Mix(a.c[1], b.c[1], t), Mix(a.c[2], b.c[2], t)}}; }
-
-// ---- noise of our own ----
-
-uint32_t Hash(int x, int y, int z, int seed) {
-    uint32_t h = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u + uint32_t(z) * 2147483647u + uint32_t(seed) * 1274126177u;
-    h = (h ^ (h >> 13)) * 1274126177u;
-    return h ^ (h >> 16);
-}
-float Random(int x, int y, int z, int seed) { return float(Hash(x, y, z, seed) & 0xFFFFFF) / float(0xFFFFFF); }
-
-// smooth noise, -1..1, one feature to a unit
-float Noise(float x, float y, float z) {
-    const float fx = std::floor(x), fy = std::floor(y), fz = std::floor(z);
-    const int ix = int(fx), iy = int(fy), iz = int(fz);
-    x -= fx; y -= fy; z -= fz;
-    auto slope = [&](int dx, int dy, int dz) {
-        static const float directions[12][3] = {{1, 1, 0}, {-1, 1, 0}, {1, -1, 0}, {-1, -1, 0}, {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1}, {0, 1, 1}, {0, -1, 1}, {0, 1, -1}, {0, -1, -1}};
-        const float* g = directions[Hash(ix + dx, iy + dy, iz + dz, 0) % 12];
-        return g[0] * (x - dx) + g[1] * (y - dy) + g[2] * (z - dz);
-    };
-    auto ease = [](float t) { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); };
-    const float u = ease(x), v = ease(y), w = ease(z);
-    return Mix(Mix(Mix(slope(0, 0, 0), slope(1, 0, 0), u), Mix(slope(0, 1, 0), slope(1, 1, 0), u), v),
-               Mix(Mix(slope(0, 0, 1), slope(1, 0, 1), u), Mix(slope(0, 1, 1), slope(1, 1, 1), u), v), w);
-}
-
-// octaves of it, -1..1
-float Layers(const float p[3], int octaves, float step, float decay, bool absolute) {
-    float sum = 0.0f, most = 0.0f, weight = 1.0f, frequency = 1.0f;
-    for (int i = 0; i < octaves; ++i) {
-        const float n = Noise(p[0] * frequency + i * 19.19f, p[1] * frequency + i * 7.73f, p[2] * frequency + 0.37f);
-        sum += weight * (absolute ? std::fabs(n) * 2.0f - 0.6f : n);
-        most += weight;
-        weight *= decay; frequency *= step;
-    }
-    return most > 0.0f ? sum / most : 0.0f;
-}
-
-// cells around scattered points: the distances to the nearest two, and a number of the nearest one's own
-struct Cells { float first, second, own; };
-Cells CellsAt(float x, float y, float z, int seed) {
-    const int ix = int(std::floor(x)), iy = int(std::floor(y)), iz = int(std::floor(z));
-    Cells found{1e9f, 1e9f, 0.0f};
-    float nearest[3] = {0, 0, 0};
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            const int cx = ix + dx, cy = iy + dy;
-            const float px = cx + Random(cx, cy, iz, seed), py = cy + Random(cx, cy, iz, seed + 1);
-            const float d = std::sqrt((px - x) * (px - x) + (py - y) * (py - y));
-            if (d < found.first) { found.second = found.first; found.first = d; found.own = Random(cx, cy, iz, seed + 2); nearest[0] = px; nearest[1] = py; }
-            else if (d < found.second) found.second = d;
-        }
-    return found;
-}
 
 // ---- the exact ones ----
 
@@ -148,81 +95,112 @@ Rgb Gradient(const XsiValues& v, const float t[3]) {
     return Mix(stops[i].colour, stops[i + 1].colour, share);
 }
 
-// ---- look-alikes: the shader's colours and settings, the feature size its renders have ----
+// ---- the ones Softimage's own shader works out ----
 
-Rgb Rock(const XsiValues& v, const float t[3]) {
-    const float grain = (std::max)(Number(v, "grain_size", 0.15f), 0.001f), diffusion = Number(v, "diffusion", 0.08f);
-    const float p[3] = {t[0] * 0.55f / grain, t[1] * 0.55f / grain, t[2] * 0.55f / grain};
-    const float n = 0.5f + Layers(p, 2, 2.0f, 0.4f, false) * 0.9f, edge = 1.0f - Number(v, "mix_ratio", 0.5f), soft = 0.34f + diffusion;
-    return Mix(Colour(v, "color2", 0, 0, 0), Colour(v, "color1", 1, 1, 1), Smooth(edge - soft, edge + soft, n));
+// Its parameters in order: f a number, i a whole number or switch, v a vector, c a colour, t a table (none: the built in one).
+struct Layout { const char* function; bool coloured; const char* parameters; };
+const Layout* LayoutOf(XsiProcedural kind) {
+    static const Layout rock{"sib_texture_rock", false, "f:grain_size f:diffusion f:mix_ratio i:noise_type t t"};
+    static const Layout cell{"sib_texture_cell", false, "i:noise_type i:seed t"};
+    static const Layout flagstone{"sib_texture_flagstone", false, "f:mortar_width i:noise_type i:seed t"};
+    static const Layout fractal{"sib_texture_fractal", false, "f:time i:noise_type i:absolute i:iterations f:level_min f:level_decay f:freq_mul f:threshold f:upper_bound f:diffusion t t"};
+    static const Layout vein{"sib_texture_vein", false, "f:thickness i:complexity f:falloff f:sharpness f:intensity f:time t t"};
+    static const Layout ripple{"sib_texture2d_ripple", false, "f:Amplitude v:Origin f:Time f:Frequency f:Decay f:Group_Velocity f:Phase_Velocity f:Spread_Start f:Spread_Rate"};
+    static const Layout marble{"sib_texture_marble", true, "c:filler_col c:vein_col1 c:vein_col2 f:vein_width f:diffusion c:spot_color f:spot_bias f:spot_scale f:spot_density f:amplitude f:ratio f:complexity v:frequencies i:absolute i:noise_type t t"};
+    static const Layout wood{"sib_texture_wood", true, "c:filler_col c:vein_col f:vein_spread f:layer_size f:randomness f:age c:grain_col f:grain_bias f:grain_scale f:grain_density f:center_u f:center_v i:wobbly_struct f:uamplitude f:vamplitude f:ratio f:complexity v:frequencies i:absolute i:noise_type t t"};
+    static const Layout cloud{"sib_texture_cloud", true, "c:color1 c:color2 f:contrast f:trans_range f:trans_amp f:center_thresh f:edge_thresh i:noise_type i:absolute i:iter_max f:level_min f:level_decay f:freq_mul f:time i:incalpha i:edgetrans t t"};
+    static const Layout snow{"sib_texture_snow", true, "c:snow_col c:surface_col f:threshold f:depth_decay f:thickness f:randomness f:rand_freq i:noise_type t t"};
+    static const Layout terrain{"sib_texture2d_terrain", true, "c:snow_color c:rock_color c:grass_color f:snow_rock_boundary f:rock_grass_boundary f:boundary_ruggedness f:boundary_blend f:amplitude f:u_frequency f:v_frequency f:ratio f:iterations f:ruggedness i:noise_type t t"};
+    static const Layout fabric{"sib_texture2d_fabric", true, "c:uthread_color c:vthread_color c:gap_color f:uthread_width f:vthread_width f:u_wave f:v_wave f:randomness f:width_variation f:bright_variation i:noise_type t t"};
+    switch (kind) {
+    case kXsiRock: return &rock;
+    case kXsiCell: return &cell;
+    case kXsiFlagstone: return &flagstone;
+    case kXsiFractal: return &fractal;
+    case kXsiVein: return &vein;
+    case kXsiRipple: return &ripple;
+    case kXsiMarble: return &marble;
+    case kXsiWood: return &wood;
+    case kXsiCloud: return &cloud;
+    case kXsiSnow: return &snow;
+    case kXsiTerrain: return &terrain;
+    case kXsiFabric: return &fabric;
+    default: return nullptr;
+    }
 }
 
-Rgb Fractal(const XsiValues& v, const float t[3]) {
-    const float p[3] = {t[0] * 1.4f, t[1] * 1.4f, t[2] * 1.4f + Number(v, "time", 0.0f)};
-    const float n = Layers(p, (std::max)(1, (std::min)(int(Number(v, "iterations", 2)), 8)), Number(v, "freq_mul", 2.0f), Number(v, "level_decay", 0.707f), Number(v, "absolute", 0) > 0.5f);
-    const float low = Number(v, "threshold", 0.0f), high = Number(v, "upper_bound", 1.0f);
-    const float level = Clamp01(0.5f + n * 0.8f);
-    const float share = high > low ? Clamp01((level - low) / (high - low)) : level > low ? 1.0f : 0.0f;
-    return Mix(Colour(v, "color2", 0, 0, 0), Colour(v, "color1", 1, 1, 1), share);
-}
+// A shader's parameter block made once from the settings, with the places that something wired in fills anew each time.
+struct Pattern {
+    XsiProcedural kind = kXsiNone;
+    const Layout* layout = nullptr;
+    std::vector<float> block;                                       // after the coordinate
+    std::vector<std::pair<size_t, std::pair<int, XsiGraph>>> wired; // place, words, what feeds it
+    float low[4] = {0, 0, 0, 1}, high[4] = {1, 1, 1, 1};            // a scalar texture's two colours
+    XsiGraph lowFrom, highFrom;
 
-Rgb Cloud(const XsiValues& v, const float t[3]) {
-    const float p[3] = {t[0] * 1.6f, t[1] * 1.6f, t[2] * 1.6f + Number(v, "time", 1.0f) * 3.1f};
-    const float n = Layers(p, (std::max)(1, (std::min)(int(Number(v, "iter_max", 4)), 8)), Number(v, "freq_mul", 2.0f), Number(v, "level_decay", 0.9f), false);
-    return Mix(Colour(v, "color2", 0.531f, 0.529f, 0.55f), Colour(v, "color1", 0.65f, 0.65f, 0.65f), Clamp01(0.68f + n * 1.2f * Number(v, "contrast", 1.0f)));
-}
+    Pattern(XsiProcedural of, const XsiValues& values, const std::map<std::string, XsiGraph>& from) : kind(of), layout(LayoutOf(of)) {
+        if (!layout) return;
+        for (const char* p = layout->parameters; *p;) {
+            const char type = *p++;
+            std::string name;
+            if (*p == ':') for (++p; *p && *p != ' '; ++p) name += *p;
+            while (*p == ' ') ++p;
+            const int words = type == 'c' ? 4 : type == 'v' ? 3 : 1;
+            float value[4] = {0, 0, 0, type == 'c' ? 1.0f : 0.0f};
+            const auto set = values.find(name);
+            if (set != values.end()) for (int k = 0; k < words && k < int(set->second.size()); ++k) value[k] = set->second[k];
+            const auto source = from.find(name);
+            if (source != from.end() && type != 'i' && type != 't') wired.push_back({block.size(), {words, source->second}});
+            for (int k = 0; k < words; ++k) {
+                if (type == 'i' || type == 't') { const int32_t n = type == 't' ? 0 : int32_t(value[0]); float raw; std::memcpy(&raw, &n, 4); block.push_back(raw); }
+                else block.push_back(value[k]);
+            }
+        }
+        // a preset blends two colours by the number its shader gives; the shader alone gives the number
+        if (!layout->coloured) {
+            const bool two = values.count("color1") && values.count("color2");
+            for (int k = 0; k < 3; ++k) { low[k] = two ? values.at("color1")[k] : 0.0f; high[k] = two ? values.at("color2")[k] : 1.0f; }
+            const auto a = from.find("color1"), b = from.find("color2");
+            if (a != from.end()) lowFrom = a->second;
+            if (b != from.end()) highFrom = b->second;
+        }
+    }
 
-Rgb Marble(const XsiValues& v, const float t[3]) {
-    float frequency[3] = {0.33f, 0.28f, 0.41f};
-    const auto set = v.find("frequencies");
-    if (set != v.end() && set->second.size() >= 3) std::copy(set->second.begin(), set->second.begin() + 3, frequency);
-    const float p[3] = {t[0] * 1.3f, t[1] * 1.3f, t[2] * 1.3f};
-    const float turbulence = Layers(p, (std::max)(1, (std::min)(int(Number(v, "complexity", 7.34f)), 8)), 2.0f, Number(v, "ratio", 0.78f), false);
-    const float wave = std::sin((t[0] * frequency[0] + t[1] * frequency[1] + t[2] * frequency[2]) * 2.0f * kPi + turbulence * Number(v, "amplitude", 2.8f) * 2.0f);
-    const float width = Number(v, "vein_width", 0.165f), diffusion = Number(v, "diffusion", 0.3f) + 0.02f;
-    const float vein = 1.0f - Smooth(width * 0.3f, width + diffusion * 1.5f, std::fabs(wave));
-    const Rgb colour = Mix(Colour(v, "vein_col2", 0.7f, 0.7f, 0.7f), Colour(v, "vein_col1", 0.03f, 0.4f, 0.04f), Clamp01(0.5f + Noise(t[0] * 9.0f, t[1] * 9.0f, t[2] * 9.0f + 4.2f) * 1.2f));
-    Rgb out = Mix(Colour(v, "filler_col", 0.8f, 0.8f, 0.8f), colour, vein * 0.45f);
-    const float spot = Random(int(std::floor(t[0] * 200.0f)), int(std::floor(t[1] * 200.0f)), 0, 11);
-    if (spot < Number(v, "spot_bias", 0.013f)) out = Mix(out, Colour(v, "spot_color", 1, 1, 1), Number(v, "spot_scale", 0.75f));
-    return out;
-}
+    bool Raw(const float t[3], const std::vector<float>& parameters, float out[8], const float* normal = nullptr) const {
+        float all[128] = {t[0], t[1], t[2]};
+        std::memcpy(all + 3, parameters.data(), (std::min)(parameters.size(), size_t(125)) * sizeof(float));
+        return XsiCall(layout->function, all, out, normal);
+    }
 
-Rgb Wood(const XsiValues& v, const float t[3]) {
-    const float x = t[0] - Number(v, "center_u", 0.0f), y = t[1] - Number(v, "center_v", 0.0f);
-    const float p[3] = {t[0] * 2.3f, t[1] * 2.3f, t[2] * 2.3f};
-    const float wobble = Layers(p, 2, 2.0f, 0.5f, false) * Number(v, "randomness", 0.8f) * 0.25f;
-    const float radius = std::sqrt(x * x + y * y) + wobble * Number(v, "vamplitude", 1.2f);
-    const float ring = Fraction(radius * Number(v, "age", 50.0f) * 0.4f / (std::max)(Number(v, "layer_size", 1.0f), 0.01f));
-    const float spread = (std::max)(Number(v, "vein_spread", 0.382f), 0.02f);
-    const float vein = ring < spread ? 1.0f - ring / spread : Smooth(0.92f, 1.0f, ring);   // a dark ring, fading outwards
-    Rgb out = Mix(Colour(v, "filler_col", 0.616f, 0.443f, 0.165f), Colour(v, "vein_col", 0.259f, 0.141f, 0.0f), vein);
-    const float grain = Number(v, "grain_density", 0.0f);
-    if (grain > 0.0f && Random(int(std::floor(t[0] * 300.0f)), int(std::floor(t[1] * 80.0f)), 0, 5) < grain) out = Colour(v, "grain_col", 0.288f, 0.208f, 0.08f);
-    return out;
-}
-
-Rgb Cell(const XsiValues& v, const float t[3]) {
-    const Cells cells = CellsAt(t[0] * 1.45f, t[1] * 1.45f, t[2] * 1.45f, int(Number(v, "seed", 0.0f)) + 20);
-    return Mix(Colour(v, "color1", 1, 1, 1), Colour(v, "color2", 0, 0, 0), Clamp01(cells.first * 1.15f));
-}
-
-Rgb Vein(const XsiValues& v, const float t[3]) {
-    const float p[3] = {t[0] * 1.5f, t[1] * 1.5f, t[2] * 1.5f + Number(v, "time", 0.0f)};
-    // one smooth layer with a little of a finer one: the veins run where it crosses nought
-    const float n = Noise(p[0], p[1], p[2] + 0.5f) + (Number(v, "complexity", 2.0f) > 1.0f ? Noise(p[0] * 2.3f + 5.0f, p[1] * 2.3f, p[2]) * 0.3f * Number(v, "falloff", 0.5f) : 0.0f);
-    const float width = Number(v, "thickness", 0.5f) * 0.16f, soft = 0.01f + (1.0f - Number(v, "sharpness", 0.5f)) * 0.05f;
-    const float body = Clamp01((0.8f + Noise(p[0] * 2.0f + 11.0f, p[1] * 2.0f, p[2]) * 0.9f) * Number(v, "intensity", 1.0f));
-    return Mix(Colour(v, "color2", 0, 0, 0), Colour(v, "color1", 1, 1, 1), body * Smooth(width - soft, width + soft, std::fabs(n)));
-}
-
-Rgb Flagstone(const XsiValues& v, const float t[3]) {
-    const float x = t[0] * 1.3f, y = t[1] * 1.3f;
-    const Cells cells = CellsAt(x, y, t[2], int(Number(v, "seed", 0.0f)) + 40);
-    const Rgb light = Colour(v, "color1", 1, 1, 1);
-    if (cells.second - cells.first < Number(v, "mortar_width", 0.05f) * 2.2f) return light;   // the mortar between the stones
-    return Mix(Colour(v, "color2", 0, 0, 0), light, cells.own);
-}
+    void At(const float t[3], float u, float v, float rgba[4]) const {
+        rgba[0] = rgba[1] = rgba[2] = 0.0f; rgba[3] = 1.0f;
+        if (!layout) return;
+        float out[8];
+        if (wired.empty()) {
+            if (!Raw(t, block, out)) return;
+        } else {
+            std::vector<float> filled = block;
+            for (const auto& w : wired) {
+                float value[4] = {0, 0, 0, 1};
+                w.second.second(u, v, value);
+                std::memcpy(&filled[w.first], value, w.second.first * sizeof(float));
+            }
+            if (!Raw(t, filled, out)) return;
+        }
+        if (layout->coloured) { for (int k = 0; k < 4; ++k) rgba[k] = std::isnan(out[k]) ? rgba[k] : out[k]; return; }
+        float share = out[0];
+        if (kind == kXsiFlagstone) {   // whether this is mortar, and otherwise the stone's own number
+            int32_t mortar;
+            std::memcpy(&mortar, &out[0], 4);
+            share = mortar ? 0.0f : out[1];
+        }
+        if (std::isnan(share)) return;
+        float a[4] = {low[0], low[1], low[2], 1.0f}, b[4] = {high[0], high[1], high[2], 1.0f};
+        if (lowFrom) lowFrom(u, v, a);
+        if (highFrom) highFrom(u, v, b);
+        for (int k = 0; k < 3; ++k) rgba[k] = Mix(a[k], b[k], share);
+    }
+};
 
 uint8_t Byte(float v) { return uint8_t(Clamp01(v) * 255.0f + 0.5f); }
 
@@ -264,14 +242,21 @@ XsiProcedural XsiProceduralOf(const std::string& program) {
     std::string p = program;
     for (char& c : p) c = char(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c);
     const struct { const char* part; XsiProcedural kind; } known[] = {
-        {"txt3d-checkerboard", kXsiChecker}, {"txt2d-grid", kXsiGrid}, {"txt2d-gradient", kXsiGradient}, {"txt3d-rock", kXsiRock},
-        {"txt3d-fractal", kXsiFractal}, {"txt3d-cloud", kXsiCloud}, {"txt3d-marble", kXsiMarble}, {"txt3d-wood", kXsiWood},
-        {"txt3d-cellular", kXsiCell}, {"txt3d-vein", kXsiVein}, {"txt3d-flagstone", kXsiFlagstone}};
+        {"txt3d-checkerboard", kXsiChecker}, {"txt2d-grid", kXsiGrid}, {"txt2d-gradient", kXsiGradient}, {"txt2d-gradiant", kXsiGradient},
+        {"txt3d-rock", kXsiRock}, {"txt3d-fractal", kXsiFractal}, {"txt3d-cloud", kXsiCloud}, {"txt3d-marble", kXsiMarble}, {"txt3d-wood", kXsiWood},
+        {"txt3d-cellular", kXsiCell}, {"txt3d-vein", kXsiVein}, {"txt3d-flagstone", kXsiFlagstone}, {"txt2d-ripple", kXsiRipple},
+        {"txt2d-fabric", kXsiFabric}, {"txt2d-terrain", kXsiTerrain}, {"txt3d-snow", kXsiSnow},
+        {"sib_texture_rock", kXsiRock}, {"sib_texture_fractal", kXsiFractal}, {"sib_texture_cloud", kXsiCloud}, {"sib_texture_marble", kXsiMarble},
+        {"sib_texture_wood", kXsiWood}, {"sib_texture_cell", kXsiCell}, {"sib_texture_vein", kXsiVein}, {"sib_texture_flagstone", kXsiFlagstone},
+        {"sib_texture2d_ripple", kXsiRipple}, {"sib_texture2d_fabric", kXsiFabric}, {"sib_texture2d_terrain", kXsiTerrain}, {"sib_texture_snow", kXsiSnow}};
     for (const auto& k : known) if (p.find(k.part) != std::string::npos) return k.kind;
     return kXsiNone;
 }
 
-bool XsiExact(XsiProcedural kind) { return kind == kXsiChecker || kind == kXsiGrid || kind == kXsiGradient; }
+bool XsiCanShow(XsiProcedural kind) {
+    if (kind == kXsiChecker || kind == kXsiGrid || kind == kXsiGradient) return true;
+    return kind != kXsiNone && XsiShadersAvailable();
+}
 
 void XsiColourAt(XsiProcedural kind, const XsiValues& values, const float t[3], float rgb[3]) {
     Rgb c{{0, 0, 0}};
@@ -279,34 +264,95 @@ void XsiColourAt(XsiProcedural kind, const XsiValues& values, const float t[3], 
     case kXsiChecker: c = Checker(values, t); break;
     case kXsiGrid: c = Grid(values, t); break;
     case kXsiGradient: c = Gradient(values, t); break;
-    case kXsiRock: c = Rock(values, t); break;
-    case kXsiFractal: c = Fractal(values, t); break;
-    case kXsiCloud: c = Cloud(values, t); break;
-    case kXsiMarble: c = Marble(values, t); break;
-    case kXsiWood: c = Wood(values, t); break;
-    case kXsiCell: c = Cell(values, t); break;
-    case kXsiVein: c = Vein(values, t); break;
-    case kXsiFlagstone: c = Flagstone(values, t); break;
-    default: break;
+    default: { float rgba[4]; Pattern(kind, values, {}).At(t, t[0], t[1], rgba); for (int k = 0; k < 3; ++k) c.c[k] = rgba[k]; } break;
     }
     for (int k = 0; k < 3; ++k) rgb[k] = c.c[k];
+}
+
+float XsiSnowNoise(const XsiValues& values, const float t[3]) {
+    // Asked with white snow on black, a surface facing half up and everything else at 1, the shader gives 0.5 less the noise.
+    XsiValues probe = values;
+    probe["snow_col"] = {1, 1, 1, 1}; probe["surface_col"] = {0, 0, 0, 1};
+    probe["threshold"] = {1}; probe["depth_decay"] = {1}; probe["thickness"] = {1};
+    const Pattern pattern(kXsiSnow, probe, {});
+    const float half[3] = {0.0f, 0.5f, 0.0f};
+    float out[8];
+    return pattern.layout && pattern.Raw(t, pattern.block, out, half) && !std::isnan(out[0]) ? 0.5f - out[0] : 0.0f;
+}
+
+void XsiTileAt(const XsiTiling& tiling, float u, float v, float t[3]) {
+    const float uv[2] = {u * tiling.repeats[0], v * tiling.repeats[1]};
+    for (int k = 0; k < 2; ++k) t[k] = tiling.min[k] + Within(uv[k], tiling.alternate[k]) * (tiling.max[k] - tiling.min[k]);
+    t[2] = tiling.min[2];
+}
+
+XsiGraph XsiValueGraph(float r, float g, float b, float a) {
+    return [r, g, b, a](float, float, float rgba[4]) { rgba[0] = r; rgba[1] = g; rgba[2] = b; rgba[3] = a; };
+}
+
+XsiGraph XsiPictureGraph(std::shared_ptr<const std::vector<uint8_t>> pixels, int width, int height, const XsiTiling& tiling) {
+    return [pixels, width, height, tiling](float u, float v, float rgba[4]) {
+        float t[3];
+        XsiTileAt(tiling, u, v, t);
+        uint8_t texel[4];
+        Sample(*pixels, width, height, t[0], t[1], texel);
+        for (int k = 0; k < 4; ++k) rgba[k] = texel[k] / 255.0f;
+    };
+}
+
+XsiGraph XsiProceduralGraph(XsiProcedural kind, const XsiValues& values, const XsiTiling& tiling, const std::map<std::string, XsiGraph>& wired) {
+    if (!XsiCanShow(kind)) return {};
+    if (kind == kXsiChecker || kind == kXsiGrid || kind == kXsiGradient) {
+        return [kind, values, tiling, wired](float u, float v, float rgba[4]) {
+            float t[3];
+            XsiTileAt(tiling, u, v, t);
+            if (wired.empty()) XsiColourAt(kind, values, t, rgba);
+            else {
+                XsiValues now = values;
+                for (const auto& w : wired) {
+                    float value[4] = {0, 0, 0, 1};
+                    w.second(u, v, value);
+                    now[w.first] = {value[0], value[1], value[2], value[3]};
+                }
+                XsiColourAt(kind, now, t, rgba);
+            }
+            rgba[3] = 1.0f;
+        };
+    }
+    auto pattern = std::make_shared<const Pattern>(kind, values, wired);
+    float once[4];
+    const float origin[3] = {0, 0, 0};
+    pattern->At(origin, 0.0f, 0.0f, once);   // (the shader makes its tables at the first call: not from several threads)
+    return [pattern, tiling](float u, float v, float rgba[4]) {
+        float t[3];
+        XsiTileAt(tiling, u, v, t);
+        pattern->At(t, u, v, rgba);
+    };
+}
+
+void XsiBakeGraph(const XsiGraph& graph, int width, int height, std::vector<uint8_t>& rgba) {
+    rgba.assign(size_t(width) * height * 4, 255);
+    ForRows(height, [&](int y) {
+        for (int x = 0; x < width; ++x) {
+            float c[4] = {0, 0, 0, 1};
+            graph((x + 0.5f) / width, (y + 0.5f) / height, c);
+            uint8_t* to = &rgba[(size_t(y) * width + x) * 4];
+            for (int k = 0; k < 4; ++k) to[k] = Byte(c[k]);
+        }
+    });
 }
 
 void XsiBakeProcedural(XsiProcedural kind, const XsiValues& values, const XsiTiling& tiling, int size, std::vector<uint8_t>& rgba, int& width, int& height, float tile[2]) {
     width = size * (tiling.alternate[0] ? 2 : 1); height = size * (tiling.alternate[1] ? 2 : 1);
     for (int k = 0; k < 2; ++k) tile[k] = tiling.repeats[k] / (tiling.alternate[k] ? 2.0f : 1.0f);
     rgba.assign(size_t(width) * height * 4, 255);
-    const int w = width;
-    ForRows(height, [&](int y) {
-        for (int x = 0; x < w; ++x) {
-            const float s[2] = {Within((x + 0.5f) / size, tiling.alternate[0]), Within((y + 0.5f) / size, tiling.alternate[1])};
-            const float t[3] = {tiling.min[0] + s[0] * (tiling.max[0] - tiling.min[0]), tiling.min[1] + s[1] * (tiling.max[1] - tiling.min[1]), tiling.min[2]};
-            float rgb[3];
-            XsiColourAt(kind, values, t, rgb);
-            uint8_t* to = &rgba[(size_t(y) * w + x) * 4];
-            for (int k = 0; k < 3; ++k) to[k] = Byte(rgb[k]);
-        }
-    });
+    XsiTiling one = tiling;   // one period: a repeat, or the two that alternate makes
+    one.repeats[0] = tiling.alternate[0] ? 2.0f : 1.0f; one.repeats[1] = tiling.alternate[1] ? 2.0f : 1.0f;
+    const XsiGraph graph = XsiProceduralGraph(kind, values, one, {});
+    if (!graph) return;
+    std::vector<uint8_t> drawn;
+    XsiBakeGraph(graph, width, height, drawn);
+    for (size_t i = 0; i < drawn.size(); i += 4) std::memcpy(&rgba[i], &drawn[i], 3);
 }
 
 namespace {

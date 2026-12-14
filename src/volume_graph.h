@@ -17,7 +17,8 @@ struct Input {
     Vec value;              // the constant
 };
 
-enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi };
+enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi,
+            Checker, Brick, Wave, Magic, CombineXYZ, MixColor };
 
 struct Node {
     Kind kind = Constant;
@@ -49,6 +50,13 @@ float Density(const Graph& graph, const float g[3], const float o[3]);
 // `colour` and `emission` (3 values a cell, when not null) take the colour inputs' values; the emission already times its strength.
 void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out,
           std::vector<float>* colour = nullptr, std::vector<float>* emission = nullptr);
+
+// For surfaces (their pictures are painted over the UVs): the value of `root` at a point of a surface. g is the position in
+// the object's box (0..1, "Generated", what an unconnected procedural texture is evaluated at), o in the object's units,
+// uv the surface's UVs (what an unconnected image texture takes). `number`: a colour counts by its luminance.
+void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3]);
+// Whether `root` depends on where a point is on the object, not only on its UVs.
+bool Uses3D(const Graph& graph, const Input& root);
 
 // For the tests: the Cycles noise itself, -1..1 (about) and the fractal noise with the Noise node's settings.
 float PerlinNoise(float x, float y, float z);

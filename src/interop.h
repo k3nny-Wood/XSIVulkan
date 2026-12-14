@@ -182,6 +182,9 @@ struct DrawItem {
     // plain materials: the share of each channel that mirrors (red, green, blue; times metallicMap's picture when there
     // is one), and the roughness of that mirroring
     float mirror[4] = {0, 0, 0, 0};
+    // plain materials, XSI's Snow texture: rgb snow colour and its thickness; rgb ground colour and the threshold; the depth
+    // decay (above 0: this surface has snow). The albedo picture's red is then half plus the snow's noise.
+    float snow[12] = {0};
 };
 
 // Places for instanced items (DrawItem::instances): `count` matrices (16 floats each, column major), and where each will be a little
