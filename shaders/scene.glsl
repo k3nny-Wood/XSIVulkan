@@ -59,6 +59,9 @@ int lightNear(int k) {
 }
 
 const float kAmbient = 0.15;   // stands in for the scene's ambient light when there is no environment
+// set while a Softimage material's Reflectivity is worked out: as XSI's renderer, its mirror shows black where there is
+// nothing (no ambient level) and no lamps
+bool plainMirror = false;
 const float kPi = 3.14159265358979;
 
 // view space position of a point of the screen (uv 0..1) with the given window depth

@@ -409,7 +409,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength", L"BounceDenoise"});
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
-    group(L"Reflections (PBR materials)", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
+    group(L"Reflections", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     group(L"Vertex colours (multiply the surface colour; not on displaced meshes)", {L"VertexColours"});
     group(L"Volumes (a mesh whose material has a Principled Volume; display only)", {L"Volumes", L"VolumeSteps", L"VolumeResolution"});

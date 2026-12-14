@@ -129,7 +129,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         }
         VkAccelerationStructureInstanceKHR i{};
         for (int r = 0; r < 3; ++r) for (int col = 0; col < 4; ++col) i.transform.matrix[r][col] = d.model[col * 4 + r];
-        const bool glass = seeThrough && Transmits(d);
+        const bool glass = seeThrough && (Transmits(d) || Refracts(d));
         i.instanceCustomIndex = uint32_t(surfaces.size()); i.mask = glass ? 2 : 1;   // only the rays through glass see glass
         // (cut out by the alpha of its picture: not opaque, so that the shadow rays can look at it; the other rays ask for opaque hits)
         const bool cut = Masks(d) || Blends(d);
@@ -159,6 +159,7 @@ bool PrepareRays(Target& t, const std::vector<DrawItem>& items, bool seeThrough,
         std::memcpy(s.tile, d.tile, sizeof s.tile); std::memcpy(s.tileB, d.tileB, sizeof s.tileB); std::memcpy(s.tileMask, d.tileMask, sizeof s.tileMask);
         s.values[0] = d.roughness; s.values[1] = d.pbr ? d.metallic : 0.0f;
         s.values[2] = d.ior < 1.0f ? 1.45f : d.ior; s.values[3] = glass ? 1.0f : 0.0f;
+        if (glass && !d.pbr) { s.color[0] = s.color[1] = s.color[2] = 1.0f; s.range[1] = s.range[2] = s.range[3] = 0; }   // (XSI's: no tint)
         if (cut) {   // the alpha as the depth passes read it (an alpha blended surface: -1, see rt.glsl's shadowBlocked)
             const uint32_t alpha = d.alphaMap ? d.alphaMap : d.texture;
             s.cutout[0] = Masks(d) ? d.alphaCutoff : -1.0f; s.cutout[1] = d.alpha; s.cutout[2] = d.alphaGrey ? 1.0f : 0.0f;

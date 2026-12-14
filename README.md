@@ -228,7 +228,7 @@ ground shadow and shadows by rays.
   bounce light is traced and blurred as before. It costs a little time while the bounce light or the HDR's shadows are
   on, and about 24 MB of graphics memory for each view (1920 x 1080). Ray traced reflections are not denoised (their
   smoothing is separate).
-- **Reflections (PBR materials):** ray traced; screen space reflections when ray tracing is off or unavailable.
+- **Reflections** (PBR materials, and Softimage's Reflectivity): ray traced; screen space reflections when ray tracing is off or unavailable.
 - **Smooth rough reflections** (on by default): traced reflections on rough surfaces are blended with neighbouring
   pixels on the same surface, wider the rougher it is, which takes out their grain; mirrors stay sharp. Rough
   reflections lose some fine detail.
@@ -520,8 +520,7 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
 ## Current limits
 
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
-  current image, per polygon cluster, with that material's current UVs. No reflectivity setting. The Constant shader
-  takes no light.
+  current image, per polygon cluster, with that material's current UVs. The Constant shader takes no light.
 - **Texture shaders** wired into a surface's diffuse (or colour) input: the tiling they all have (repeats, alternate,
   min and max) as Softimage's renderer applies it, for the Image shader and for these procedural textures:
   Checkerboard, Grid and Gradient are worked out as the renderer does them; Cell, Cloud, Flagstone, Fractal, Marble,
@@ -531,12 +530,20 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
   the picture here; the renderer leaves them black.
 - **Transparency** of Phong, Lambert, Blinn and Strauss shaders, as a value or a picture (with its scale, invert and
   use-alpha settings), mixed over what is behind as the renderer does it: one layer of blended surfaces; a picture of
-  plain holes is cut out instead and casts their shadows, other see-through surfaces cast none. The index of
-  refraction is not followed.
+  plain holes is cut out instead and casts their shadows, other see-through surfaces cast none.
+- **Refraction:** a transparent surface's `index_of_refraction` above 1 bends what is behind it (with **Refraction** on
+  in the effects settings). With ray tracing the view is bent going in and coming out, and the transparency applies at
+  both, as in Softimage's renderer; without it, it is bent once. Such a surface is not seen in reflections and casts no
+  shadow. Indices below 1 are treated as 1. With an index of 1, a closed object lets its transparency through once
+  here and twice in the renderer, so it looks brighter here.
+- **Reflectivity** of the same shaders, as a value or a picture (with its scale, invert and use-alpha settings): that
+  share of the surface's own light gives way to what it mirrors, matched against Softimage's renderer. It uses the
+  **Reflections** settings (ray traced, or found on the screen). Where there is nothing to mirror it mirrors black, or
+  the environment when the view has one. The glossy spread (0 sharp, 1 and above fully blurred) is matched by eye.
 - **Bump maps** from a picture: the **Bumpmap** shader (strength by `scale`, in world units) and an Image shader's
-  own **Bump** option (by `factor` and `step`, in UVs), matched against Softimage's renderer (at strong factors on rounded
-  shapes the Image shader's own bump comes out stronger here than there). Not the Bumpmap
-  Generator node or procedural height textures. A normal map on the same material takes precedence. A picture used
+  own **Bump** option and the **Bumpmap Generator** (both by `factor` and `step`, in UVs), matched against Softimage's
+  renderer, including that an Image shader wired into a surface's Bump input adds its colour to the normal too. Not
+  procedural height textures. A normal map on the same material takes precedence. A picture used
   only for bump, transparency or normals is not painted on the surface.
 - A picture wired **straight into a bump port**, with no bump node, is read as Softimage's renderer reads it: its
   colour is a direction in world space (red, green, blue as x, y, z). In the material's Bump Map port it takes the

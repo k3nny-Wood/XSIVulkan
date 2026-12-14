@@ -1884,6 +1884,8 @@ bool Transmits(const DrawItem& d) { return d.pbr && d.transmission * (d.metallic
 // Alpha blended surfaces go in the same layer as glass (their light is mixed with what is behind by their alpha); not tied to the refraction setting.
 bool Blends(const DrawItem& d) { return d.alphaMode == 2; }
 bool Masks(const DrawItem& d) { return d.alphaMode == 1; }
+// A plain material seen through that bends what is behind (XSI's index_of_refraction; while refraction is on).
+bool Refracts(const DrawItem& d) { return !d.pbr && Blends(d) && d.ior > 1.0001f; }
 
 bool EnsureGlass(Target& t, std::string& err) {
     if (t.fbGlass) return true;
@@ -3513,13 +3515,15 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         for (int k = 0; k < 3; ++k) { e.scatter[k] = d.subsurfaceColor[k]; e.radius[k] = d.subsurfaceRadius[k]; e.emission[k] = d.emission[k]; }
         e.scatter[3] = d.subsurface; e.radius[3] = d.specularBias;
         const bool blends = Blends(d), through = blends || (f.refraction && Transmits(d));
-        e.glass[0] = through ? (blends ? 1.0f : d.transmission) : 0.0f; e.glass[1] = blends ? 1.0f : d.ior < 1.0f ? 1.45f : d.ior;
+        e.glass[0] = through ? (blends ? 1.0f : d.transmission) : 0.0f;
+        e.glass[1] = blends ? (f.refraction && Refracts(d) ? d.ior : 1.0f) : d.ior < 1.0f ? 1.45f : d.ior;
         e.glass[2] = blends ? 2.0f : Masks(d) ? 1.0f : 0.0f; e.glass[3] = d.alphaCutoff;   // alpha mode and cutoff
         e.maps[3] = d.alpha;
         e.coat[0] = d.coat; e.coat[1] = d.coatRoughness; e.coat[2] = d.coatIor; e.coat[3] = d.bumpSlope;
         e.sheen[0] = d.sheen; e.sheen[1] = d.sheenRoughness; e.sheen[2] = d.anisotropy; e.sheen[3] = d.anisotropyRotation;
         for (int k = 0; k < 3; ++k) { e.coatTint[k] = d.coatTint[k]; e.sheenTint[k] = d.sheenTint[k]; }
         e.coatTint[3] = e.sheenTint[3] = 0.0f;
+        if (!d.pbr) std::memcpy(e.coatTint, d.mirror, sizeof d.mirror);   // (plain materials have no coat: its tint holds their reflectivity)
         for (int k = 0; k < 3; ++k) e.shade[k] = d.specularShade[k];
         std::memcpy(e.tile, d.tile, sizeof e.tile); std::memcpy(e.tileB, d.tileB, sizeof e.tileB); std::memcpy(e.tileMask, d.tileMask, sizeof e.tileMask);
         const bool layered = d.mask && S.textures.count(d.mask);

@@ -420,6 +420,8 @@ void main() {
     if (mode > 1.5 && (steepest == 0.0 || steepest < -2.5)) {
         const vec3 mapped = tilt(n, t, b, texture(normalMap, vUV).xyz * 2.0 - 1.0, mode > 2.5);
         n = steepest < 0.0 ? normalize(n + mapped) : mapped;   // (-3: the shader's bump input adds it)
+        // -4: an image with its own Bump wired into that input: the renderer adds the picture's colour too
+        if (steepest < -3.5) n = normalize(mapped + transpose(mat3(scene.inverseView)) * texture(normalMapB, vUV).rgb);
     }
     if (mode > 1.5 && steepest > 0.0) {   // made slopes in the world: a UV unit is `area / length(t)` long along u
         const float area = abs(dot(cross(dFdx(p), dFdy(p)), n));
@@ -435,7 +437,7 @@ void main() {
         n = normalize(steepest > -1.5 ? d - 1e-5 * unbumped : n + d);
     }
     // (such normals can point anywhere: the screen space effects keep the surface's own)
-    oNormal = vec4(asColour ? unbumped : n, 0.0);
+    oNormal = vec4(asColour || steepest < -3.5 ? unbumped : n, 0.0);
     // (a Phong exponent as a roughness: the usual match of Blinn-Phong to GGX)
     if (debugView(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb, n, sqrt(2.0 / (exponent + 2.0)), occlusion, uvSpan)) return;
     vec3 light, shine = vec3(0.0);
@@ -465,10 +467,17 @@ void main() {
         }
         light += toScreen(clamp(measured, 0.0, 1.0));
     }
-    oColor = vec4(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);
+    // XSI's Reflectivity: that share of the surface's own light gives way to what it mirrors (added by the last pass)
+    const vec3 mirrors = extras[vItem].coatTint.rgb * texture(metallicMap, vUV).rgb;
+    oColor = vec4(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb * light * (1.0 - mirrors) + specular * texture(specularMap, vUV).rgb * shine, 1.0);
+    if (max(mirrors.r, max(mirrors.g, mirrors.b)) > 0.0) {
+        oReflect = vec4(mirrors, extras[vItem].coatTint.a);
+        oNormal = vec4(n, 0.0);
+    }
     if (seeThrough) {
         oColor.rgb = clamp(oColor.rgb, 0.0, 1.0);
         oScatterColour = vec4(1.0, 1.0, 1.0, 1.0 - alpha);
-        oNormal = vec4(n, 1.0);
+        const float index = max(extras[vItem].glass.y, 1.0);
+        oNormal = vec4(n, front ? index : -index);
     }
 }

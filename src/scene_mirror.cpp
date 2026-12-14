@@ -241,6 +241,7 @@ struct MaterialInfo {
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     float subsurface = 0.0f, specularBias = 0.0f;
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
+    float mirror[4] = {0, 0, 0, 0};                // XSI's Reflectivity (DrawItem::mirror); its picture is metallicMap
     float subsurfaceColor[3] = {-1, 0, 0}, subsurfaceRadius[3] = {0, 0, 0}, emission[3] = {0, 0, 0};
     std::wstring uvName;
     // how the pictures lie on the UVs (a Mapping node: u * tile[0] + tile[2], v * tile[1] + tile[3]), and a second
@@ -538,6 +539,7 @@ void BumpPorts(const Material& material, Parameter out[2]) {
 
 Shader ImageShaderOf(const CRef& source, int depth);
 uint32_t TiledNormals(ImageClip2& clip, const Shader& image, std::string& text);
+bool ImageInto(const CRef& source, int depth, CRef& found);
 
 // `added`: it sits on the shader's bump input, where the renderer adds its normal to the surface's (measured).
 uint32_t NormalMapOf(const Material& material, std::string& text, bool* added = nullptr) {
@@ -806,7 +808,7 @@ Shader BumpShader(const CRef& source, int depth) {
         const Parameter on(params.GetItem(L"bump_inuse"));
         if (on.IsValid() && bool(on.GetValue())) return shader;
     }
-    if (program.find("sib_zbump") != std::string::npos) {
+    if (program.find("sib_zbump") != std::string::npos || program.find("sib_bumpmap_gen") != std::string::npos) {
         const Parameter on(params.GetItem(L"inuse"));
         if (on.IsValid() && bool(on.GetValue())) return shader;
     }
@@ -819,10 +821,13 @@ Shader BumpShader(const CRef& source, int depth) {
     return Shader();
 }
 
-// A bump picture as a normal map, as XSI's renderer bumps (both measured against it). An image's own Bump tilts the
-// normal by factor times the height step between two places `step` apart in UV. The Bumpmap shader instead raises the
-// surface by `scale` world units for white, so the tilt depends on the object's size: its picture holds the slopes
-// per UV, divided by the steepest, and mesh.frag makes them world slopes.
+// A bump picture as a normal map, as XSI's renderer bumps (all measured against it). An image's own Bump and the
+// Bumpmap Generator tilt the normal uphill by factor times the height step between two places `step` apart in UV.
+// The Bumpmap shader instead raises the surface by `scale` world units for white, so the tilt depends on the object's
+// size: its picture holds the slopes per UV, divided by the steepest, and mesh.frag makes them world slopes.
+// Where it is wired matters too: a generator's normal in the surface's Bump input is added to the surface's normal
+// (bumpSlope -3), and an image wired straight in there adds its colour as well (-4). Straight into the material's Bump
+// Map port an image's colour replaces the normal, bump or not (ColourNormalOf).
 void BumpOf(const Material& material, MaterialInfo& info, std::set<std::wstring>& notColour, std::string& text) {
     Shader bump;
     CParameterRefArray& ports = material.GetParameters();
@@ -834,11 +839,28 @@ void BumpOf(const Material& material, MaterialInfo& info, std::set<std::wstring>
     if (!bump.IsValid()) return;
     const CParameterRefArray& params = bump.GetParameters();
     const bool world = ProgramOf(bump).find("sib_zbump") != std::string::npos;
-    const Parameter input(params.GetItem(world ? L"input" : L"tex"));
+    const bool generator = ProgramOf(bump).find("sib_bumpmap_gen") != std::string::npos, image = !world && !generator;
+    // whether an image with its own Bump is what a bump port is given (rather than, say, the diffuse colour)
+    Parameter bumpPorts[2];
+    BumpPorts(material, bumpPorts);
+    bool straight[2] = {false, false};
+    for (int k = 0; k < 2 && image; ++k) {
+        CRef unused;
+        const CRef source = SourceOf(bumpPorts[k]);
+        const Shader picture = source.IsValid() && ImageInto(source, 0, unused) ? ImageShaderOf(source, 0) : Shader();
+        straight[k] = picture.IsValid() && picture.GetFullName() == bump.GetFullName();
+    }
+    if (straight[0]) return;
+    const Parameter input(params.GetItem(world || generator ? L"input" : L"tex"));
     CRef found;
     if (!input.IsValid() || !FindNormalClip(input.GetSource(), true, 0, found)) return;
     ImageClip2 clip(found);
-    notColour.insert(clip.GetFileName().GetWideString());
+    bool portGiven = straight[1] || !image;
+    for (int k = 0; k < 2 && !portGiven; ++k) {   // through other nodes into a bump port
+        const CRef source = SourceOf(bumpPorts[k]);
+        portGiven = source.IsValid() && BumpShader(source, 0).IsValid();
+    }
+    if (portGiven) notColour.insert(clip.GetFileName().GetWideString());
     const XsiTiling tiling = TilingFrom(world ? ImageShaderOf(input.GetSource(), 0) : bump);
     if (world) {
         const Parameter scaleOf(params.GetItem(L"scale"));
@@ -907,14 +929,21 @@ void BumpOf(const Material& material, MaterialInfo& info, std::set<std::wstring>
             for (int x = 0; x < w; ++x) {
                 const float dx = (at(x + apart[0] * 0.5f, float(y)) - at(x - apart[0] * 0.5f, float(y))) * scale[0];
                 const float dy = (at(float(x), y + apart[1] * 0.5f) - at(float(x), y - apart[1] * 0.5f)) * scale[1];
-                const float length = std::sqrt(dx * dx + dy * dy + 1.0f), m[3] = {-dx / length, -dy / length, 1.0f / length};
+                const float length = std::sqrt(dx * dx + dy * dy + 1.0f), m[3] = {dx / length, dy / length, 1.0f / length};
                 uint8_t* to = &out[(size_t(y) * w + x) * 4];
                 for (int k = 0; k < 3; ++k) to[k] = uint8_t((m[k] + 1.0f) * 127.5f + 0.5f);
                 to[3] = 255;
             }
         return true;
     });
-    if (info.normalMap) { info.bakedNormals = true; text += "bump from " + file + " factor " + std::to_string(factor); }
+    if (!info.normalMap) return;
+    info.bakedNormals = true; text += "bump from " + file + " factor " + std::to_string(factor);
+    if (generator && SourceOf(bumpPorts[1]).IsValid() && ShaderBehind(SourceOf(bumpPorts[1])).GetFullName() == bump.GetFullName()) info.bumpSlope = -3.0f;
+    if (straight[1]) {
+        std::string colour;
+        info.normalB = TiledNormals(clip, bump, colour);
+        if (info.normalB) info.bumpSlope = -4.0f;
+    }
 }
 
 // An image wired straight into a bump port (by itself or through the Color_to_Vector node XSI puts there). Nothing else.
@@ -946,6 +975,52 @@ bool PlainColour(const Shader& shader, const wchar_t* name, float out[3]) {
         out[k] = float(double(channel.GetValue()));
     }
     return true;
+}
+
+// XSI's Reflectivity, as its renderer mixes it: per channel the surface gives (1 - r) of its own light and r of what it
+// mirrors, r being `scalerefl` times the value (1 minus it when inverted). The highlight stays. The glossy spread
+// (0: a mirror, 1 and above: all blurred away) becomes a roughness by eye: the renderer's own unit is not one.
+void ReflectionOf(const Material& material, MaterialInfo& info, std::set<std::wstring>& notColour, std::string& text) {
+    const Shader surface = SurfaceShader(material);
+    if (!surface.IsValid()) return;
+    const CParameterRefArray& inputs = surface.GetParameters();
+    const Parameter colour(inputs.GetItem(L"reflectivity")), inUse(inputs.GetItem(L"reflect_inuse"));
+    if (!colour.IsValid() || (inUse.IsValid() && !bool(inUse.GetValue()))) return;
+    const Parameter scaleOf(inputs.GetItem(L"scalerefl")), invertOf(inputs.GetItem(L"invertrefl")), alphaOf(inputs.GetItem(L"usealpharefl")), glossyOf(inputs.GetItem(L"reflect_glossy"));
+    const float scale = scaleOf.IsValid() ? float(double(scaleOf.GetValue())) : 1.0f;
+    const bool invert = invertOf.IsValid() && bool(invertOf.GetValue()), fromAlpha = alphaOf.IsValid() && bool(alphaOf.GetValue());
+    auto share = [&](float v) { return (std::min)((std::max)(scale * (invert ? 1.0f - v : v), 0.0f), 1.0f); };
+    const float roughness = (std::min)((std::max)(glossyOf.IsValid() ? float(double(glossyOf.GetValue())) * 0.85f : 0.0f, 0.0f), 1.0f);
+    if (colour.GetSource().IsValid()) {
+        CRef found;
+        if (!FindNormalClip(colour.GetSource(), true, 0, found)) { text += "; reflectivity from a shader that is not a picture: not shown"; return; }
+        ImageClip2 clip(found);
+        notColour.insert(clip.GetFileName().GetWideString());
+        const std::string file = clip.GetFileName().GetAsciiString();
+        const XsiTiling tiling = TilingFrom(ImageShaderOf(colour.GetSource(), 0));
+        char made[100];
+        snprintf(made, sizeof made, "%g %d %d ", scale, invert ? 1 : 0, fromAlpha ? 1 : 0);
+        info.metallicMap = MadeTexture(L"mirror|" + std::to_wstring(material.GetObjectID()), made + Words(tiling) + file, [&](std::vector<uint8_t>& out, int& w, int& h) {
+            if (!TiledPixels(clip, tiling, out, w, h)) return false;
+            for (size_t i = 0; i < out.size(); i += 4) {
+                const float alpha = out[i + 3] / 255.0f;
+                for (int k = 0; k < 3; ++k) out[i + k] = uint8_t(share(fromAlpha ? alpha : out[i + k] / 255.0f) * 255.0f + 0.5f);
+                out[i + 3] = 255;
+            }
+            return true;
+        });
+        if (!info.metallicMap) return;
+        for (int k = 0; k < 3; ++k) info.mirror[k] = 1.0f;
+        text += "; reflectivity from " + file;
+    } else {
+        const wchar_t* parts[4] = {L"red", L"green", L"blue", L"alpha"};
+        float c[4] = {0, 0, 0, 0};
+        for (int k = 0; k < 4; ++k) { const Parameter part = colour.GetParameter(parts[k]); if (part.IsValid()) c[k] = float(double(part.GetValue())); }
+        for (int k = 0; k < 3; ++k) info.mirror[k] = share(fromAlpha ? c[3] : c[k]);
+        if (info.mirror[0] <= 0.0f && info.mirror[1] <= 0.0f && info.mirror[2] <= 0.0f) return;
+        text += "; reflective";
+    }
+    info.mirror[3] = roughness;
 }
 
 // A picture in a bump port without a bump or normal map shader: the renderer reads its colour as a direction in the
@@ -1033,6 +1108,8 @@ void TransparencyOf(const Material& material, MaterialInfo& info, std::set<std::
     if (!info.alphaMap) return;
     info.alphaMode = between * 50 <= texels ? 1 : 2;   // a picture of holes is cut out (and casts their shadows), anything else blends
     info.alpha = 1.0f; info.alphaGrey = false; info.alphaCutoff = 0.5f;
+    const Parameter index(inputs.GetItem(L"index_of_refraction"));
+    if (info.alphaMode == 2 && index.IsValid()) info.ior = (std::max)(float(double(index.GetValue())), 1.0f);
 }
 
 float Screen(float linear) { return linear <= 0.0031308f ? (std::max)(linear, 0.0f) * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f; }
@@ -2120,7 +2197,9 @@ const MaterialInfo& MaterialOfBase(const Material& material) {
     if (!info.normalMap && info.color[3] > 0.5f) BumpOf(material, info, notColour, extra);
     ColourNormalOf(material, info, notColour, extra);
     if (info.color[3] > 0.5f) BumpedColoursOf(material, info);
+    info.ior = 1.0f;   // (XSI's materials do not bend what is seen through them unless their index says so)
     if (info.color[3] > 0.5f) TransparencyOf(material, info, notColour, extra);
+    if (info.color[3] > 0.5f) ReflectionOf(material, info, notColour, extra);
     info.texture = ColourTextureOf(material, notColour, image);
     if (info.texture) info.color[0] = info.color[1] = info.color[2] = 1.0f;
     XsiColourOf(material, info, image);
@@ -3813,6 +3892,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);
+            std::memcpy(d.mirror, info.mirror, sizeof d.mirror);
             d.transmission = info.transmission; d.ior = info.ior; std::memcpy(d.specularShade, info.specularShade, sizeof d.specularShade);
             if (e.split && p < e.split->ranges.size()) { d.firstIndex = e.split->ranges[p].first; d.indexCount = e.split->ranges[p].count; }
             else { d.firstIndex = part.first; d.indexCount = part.count; }

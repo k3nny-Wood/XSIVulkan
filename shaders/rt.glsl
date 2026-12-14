@@ -32,7 +32,7 @@ bool blocked(vec3 from, vec3 direction, float farthest) {
 }
 
 vec3 skyAlong(vec3 direction, float blur) {
-    if (scene.environment.x < 0.5) return vec3(kAmbient);
+    if (scene.environment.x < 0.5) return vec3(plainMirror ? 0.0 : kAmbient);
     return textureLod(environmentMap, panoramaAt(turned(direction)), blur * scene.environment.w).rgb * scene.environment.y;
 }
 
@@ -130,9 +130,9 @@ vec3 spread(vec3 n, int i, int count, float turn) {
 }
 
 // The nearest surface, glass included: for the rays that go through glass.
-struct Nearest { bool hit; float t; vec3 normal; vec3 colour; float ior; bool glass; };   // normal: world, facing the ray; colour: linear
+struct Nearest { bool hit; float t; vec3 normal; vec3 colour; float ior; bool glass; bool everyTime; };   // normal: world, facing the ray; colour: linear
 Nearest nearestAlong(vec3 from, vec3 direction) {
-    Nearest found = Nearest(false, 0.0, vec3(0.0), vec3(1.0), 1.0, false);
+    Nearest found = Nearest(false, 0.0, vec3(0.0), vec3(1.0), 1.0, false, false);
     rayQueryEXT query;
     rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0xFF, from, 0.0, direction, 1e30);
     while (rayQueryProceedEXT(query)) {}
@@ -157,6 +157,13 @@ Nearest nearestAlong(vec3 from, vec3 direction) {
     }
     found.normal = normalize(normal * mat3(rayQueryGetIntersectionWorldToObjectEXT(query, true)));
     if (dot(found.normal, direction) > 0.0) found.normal = -found.normal;
+    // a Softimage material lets its transparency's share through, at each of its surfaces (as XSI's renderer does)
+    if (s.color.w < 1.5) {
+        const vec4 alpha = textureLod(maps[nonuniformEXT(uint(s.cutout.w))], uv, 0.0);
+        found.colour = toLinear(vec3(1.0 - clamp(s.cutout.y * alpha.a, 0.0, 1.0)));   // (XSI mixes in screen colours)
+        found.everyTime = true;
+        return found;
+    }
     found.colour = toLinear(clamp(pictured(s, uv, 0.0) * s.color.rgb, 0.0, 1.0));
     return found;
 }

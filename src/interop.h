@@ -142,7 +142,8 @@ struct DrawItem {
     int invertGreen;        // this material's normal map has its green channel the other way (with ViewFrame::invertNormalY)
     bool bakedNormals;      // the normal map was made here from a bump picture: neither of the two applies
     // below 0, not slopes: -1 a picture whose colour is the normal (a world direction), -2 the same added to the
-    // normal, -3 an ordinary normal map whose normal is added to the surface's
+    // normal, -3 an ordinary normal map whose normal is added to the surface's, -4 an ordinary normal map with the colour
+    // of `normalB` added to it (a world direction, as -2)
     float bumpSlope;        // plain materials; above 0: the normal map holds height slopes per UV (red along u, green
                             // along v), this much at full, to be divided by the world length of a UV unit
     // PBR only:
@@ -178,6 +179,9 @@ struct DrawItem {
     // instancing: an id given to InteropSetInstances. The item is drawn once at each of those places, each taking the mesh into the
     // item's own space first (model * place; modelLater * the place's later one). 0: drawn once, at model; an unknown id: not drawn.
     uint32_t instances = 0;
+    // plain materials: the share of each channel that mirrors (red, green, blue; times metallicMap's picture when there
+    // is one), and the roughness of that mirroring
+    float mirror[4] = {0, 0, 0, 0};
 };
 
 // Places for instanced items (DrawItem::instances): `count` matrices (16 floats each, column major), and where each will be a little
