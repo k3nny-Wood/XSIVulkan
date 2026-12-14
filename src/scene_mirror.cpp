@@ -62,6 +62,7 @@
 #include "environment.h"
 #include "image_file.h"
 #include "color_mix.h"
+#include "xsi_textures.h"
 #include "color_lut.h"
 #include "match_cycles.h"
 #include "blackbody.h"
@@ -192,7 +193,7 @@ struct Other { X3DObject object; Parameter visibility; bool visible = false; boo
 std::vector<Other> g_others;          // objects that are not polygon meshes
 // Model instances. What an instance shows are the objects of its model, placed where the instance stands.
 struct Scaling { Parameter parameter; bool softimage = true; };   // an object's "Softimage scaling"
-struct Model_ { X3DObject object; std::vector<uint32_t> meshes; std::vector<std::pair<uint32_t, X3DObject>> instances; std::map<uint32_t, Scaling> scaling; };
+struct Model_ { X3DObject object; std::vector<uint32_t> meshes; std::vector<std::pair<uint32_t, X3DObject>> instances; std::vector<std::pair<uint32_t, Other>> lights; std::map<uint32_t, Scaling> scaling; };
 struct Instance { X3DObject object; Parameter visibility; uint32_t model = 0; bool visible = true; };
 std::map<uint32_t, Model_> g_models;        // the models that have instances, by object id
 std::map<uint32_t, Instance> g_instances;
@@ -231,6 +232,8 @@ struct MaterialInfo {
     float aoStrength = 1.0f, normalScale = 1.0f;   // glTF: occlusion strength, normal scale
     int alphaMode = 0;                             // 0 opaque, 1 mask, 2 blend (glTF alphaMode)
     float alpha = 1.0f, alphaCutoff = 0.5f;
+    bool bakedNormals = false;                     // normalMap was made from a bump picture (BumpOf)
+    float bumpSlope = 0.0f;                        // above 0: normalMap holds height slopes, this much at full
     uint32_t alphaMap = 0;                         // a picture wired to a Cycles shader's Alpha
     bool alphaGrey = false;                        // ... through its Color output: the grey of it counts
     float coat = 0.0f, coatRoughness = 0.03f, coatIor = 1.5f, coatTint[3] = {1, 1, 1};   // layers on the base (linear colours)
@@ -501,15 +504,51 @@ bool FindNormalClip(const CRef& source, bool inside, int depth, CRef& found) {
     return false;
 }
 
-uint32_t NormalMapOf(const Material& material, std::string& text) {
+// The picture painted on the surface: XSI's current one. That may be a picture used only for bump, transparency or
+// normals (`notColour`); then it is the one behind the shader's colour input, if any.
+Shader SurfaceShader(const Material& material);
+uint32_t ColourTextureOf(const Material& material, const std::set<std::wstring>& notColour, std::string& text) {
+    const ImageClip current = material.GetCurrentImageClip();
+    if (!current.IsValid()) return 0;
+    ImageClip2 shown(current.GetRef());
+    if (!shown.IsValid() || !notColour.count(shown.GetFileName().GetWideString())) return TextureOf(material, text);
+    const Shader surface = SurfaceShader(material);
+    if (!surface.IsValid()) return 0;
+    for (const wchar_t* name : {L"diffuse", L"color"}) {
+        const Parameter colour(surface.GetParameters().GetItem(name));
+        CRef found;
+        if (colour.IsValid() && colour.GetSource().IsValid() && FindNormalClip(colour.GetSource(), true, 0, found)) {
+            ImageClip2 behind(found);
+            return LoadClip(behind, false, text);
+        }
+    }
+    return 0;
+}
+
+// The material's Bump Map port and the surface shader's bump input (either may be missing).
+void BumpPorts(const Material& material, Parameter out[2]) {
     CParameterRefArray& params = material.GetParameters();
     for (LONG i = 0; i < params.GetCount(); ++i) {
         const Parameter p(params[i]);
-        if (std::string(p.GetScriptName().GetAsciiString()) != "normal") continue;
+        if (std::string(p.GetScriptName().GetAsciiString()) == "normal") out[0] = p;
+    }
+    const Shader surface = SurfaceShader(material);
+    if (surface.IsValid()) out[1] = Parameter(surface.GetParameters().GetItem(L"bump"));
+}
+
+Shader ImageShaderOf(const CRef& source, int depth);
+uint32_t TiledNormals(ImageClip2& clip, const Shader& image, std::string& text);
+
+// `added`: it sits on the shader's bump input, where the renderer adds its normal to the surface's (measured).
+uint32_t NormalMapOf(const Material& material, std::string& text, bool* added = nullptr) {
+    Parameter ports[2];
+    BumpPorts(material, ports);
+    for (int k = 0; k < 2; ++k) {
         CRef found;
-        if (!FindNormalClip(p.GetSource(), false, 0, found)) return 0;
+        if (!ports[k].IsValid() || !FindNormalClip(ports[k].GetSource(), false, 0, found)) continue;
         ImageClip2 clip(found);
-        return LoadClip(clip, true, text);
+        if (added) *added = k == 1;
+        return TiledNormals(clip, ImageShaderOf(ports[k].GetSource(), 0), text);
     }
     return 0;
 }
@@ -570,6 +609,430 @@ Shader SourceShader(const Parameter& p) {
     if (!source.IsValid()) return Shader();
     Shader shader(source);
     return shader.IsValid() ? shader : Shader(SIObject(source).GetParent());
+}
+
+// ---- bump and transparency of XSI's own shaders: each is made into a picture the renderer already draws ----
+
+// A clip's pixels, first row at v = 0.
+bool ClipPixels(ImageClip2& clip, std::vector<uint8_t>& rgba, int& w, int& h) {
+    std::string note;
+    if (ShowsItsFile(clip) && ImageFileRead(clip.GetFileName().GetWideString(), rgba, w, h)) return true;
+    return ReadImage(clip, rgba, w, h, note);
+}
+
+// The texture of a picture made here, made again (under the same id) when `made` changes; 0: could not be.
+std::map<std::wstring, float> g_slopes;   // of a Bumpmap shader's picture: the steepest slope in it
+template <class Make> uint32_t MadeTexture(const std::wstring& key, const std::string& made, const Make& make) {
+    Baked& baked = g_baked[key];
+    if (baked.id && baked.made == made) return baked.id;
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    std::string err;
+    if (!make(rgba, w, h)) return 0;
+    const uint32_t id = baked.id ? baked.id : g_nextTexture;
+    if (!InteropSetTexture(id, rgba.data(), w, h, err)) { Report(err + "\n", true); return 0; }
+    if (!baked.id) ++g_nextTexture;
+    baked.id = id; baked.made = made;
+    return id;
+}
+
+// ---- XSI's own texture shaders: their tiling (repeats, alternate, min, max) and procedural textures (xsi_textures) ----
+
+XsiValues ValuesOf(const Shader& shader, std::string& made) {
+    XsiValues values;
+    const CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        const std::string name = p.GetScriptName().GetAsciiString();
+        const bool vector = name == "repeats" || name == "min" || name == "max" || name == "frequencies";
+        const bool colour = name.find("color") != std::string::npos || name.find("_col") != std::string::npos;
+        std::vector<float> out;
+        if (vector || (colour && p.GetParameter(L"red").IsValid())) {
+            for (const wchar_t* part : {vector ? L"x" : L"red", vector ? L"y" : L"green", vector ? L"z" : L"blue"}) {
+                const Parameter q = p.GetParameter(part);
+                if (q.IsValid()) out.push_back(float(double(q.GetValue())));
+            }
+        } else {
+            const CValue v = p.GetValue();
+            if (v.m_t == CValue::siBool) out.push_back(bool(v) ? 1.0f : 0.0f);
+            else if (v.m_t == CValue::siFloat || v.m_t == CValue::siDouble) out.push_back(float(double(v)));
+            else if (v.m_t == CValue::siInt2 || v.m_t == CValue::siInt4 || v.m_t == CValue::siUInt1 || v.m_t == CValue::siUInt4) out.push_back(float(LONG(v)));
+        }
+        if (out.empty()) continue;
+        made += name;
+        for (float f : out) made += " " + std::to_string(f);
+        values[name] = out;
+    }
+    return values;
+}
+
+XsiTiling TilingFrom(const Shader& shader) {
+    XsiTiling tiling;
+    if (!shader.IsValid()) return tiling;
+    std::string unused;
+    const XsiValues values = ValuesOf(shader, unused);
+    auto three = [&](const char* name, float out[3]) {
+        const auto found = values.find(name);
+        if (found != values.end() && found->second.size() >= 3) std::copy(found->second.begin(), found->second.begin() + 3, out);
+    };
+    three("repeats", tiling.repeats); three("min", tiling.min); three("max", tiling.max);
+    const char* alternate[3] = {"alt_x", "alt_y", "alt_z"};
+    for (int k = 0; k < 3; ++k) { const auto found = values.find(alternate[k]); tiling.alternate[k] = found != values.end() && !found->second.empty() && found->second[0] > 0.5f; }
+    return tiling;
+}
+
+// The Image shader on the way from a connection (the one whose tiling a picture has).
+Shader ImageShaderOf(const CRef& source, int depth) {
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid() || depth > 8) return Shader();
+    if (ProgramOf(shader).find("txt2d-image") != std::string::npos) return shader;
+    const CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (!p.GetSource().IsValid()) continue;
+        const Shader found = ImageShaderOf(p.GetSource(), depth + 1);
+        if (found.IsValid()) return found;
+    }
+    return Shader();
+}
+
+std::string Words(const XsiTiling& t) {
+    char words[200];
+    snprintf(words, sizeof words, "%g %g %d %d %g %g %g %g ", t.repeats[0], t.repeats[1], t.alternate[0] ? 1 : 0, t.alternate[1] ? 1 : 0, t.min[0], t.min[1], t.max[0], t.max[1]);
+    return words;
+}
+
+// A clip's pixels as they lie over one 0..1 square of the UVs, by the tiling of the shader they come from: for the maps the
+// shaders read straight from the UVs (bump, normals, transparency). Colour pictures are tiled by the sampler instead.
+bool TiledPixels(ImageClip2& clip, const XsiTiling& tiling, std::vector<uint8_t>& rgba, int& w, int& h) {
+    if (!ClipPixels(clip, rgba, w, h) || w < 1 || h < 1) return false;
+    if (tiling.Plain()) return true;
+    std::vector<uint8_t> spread;
+    int sw = 0, sh = 0;
+    XsiSpread(rgba, w, h, tiling, 4096, spread, sw, sh);
+    rgba.swap(spread); w = sw; h = sh;
+    return true;
+}
+
+// A normal map picture by its shader's tiling.
+uint32_t TiledNormals(ImageClip2& clip, const Shader& image, std::string& text) {
+    const XsiTiling tiling = TilingFrom(image);
+    if (tiling.Plain()) return LoadClip(clip, true, text);
+    const std::string file = clip.GetFileName().GetAsciiString();
+    const uint32_t id = MadeTexture(std::wstring(L"tilednormals|") + image.GetFullName().GetWideString(), Words(tiling) + file, [&](std::vector<uint8_t>& out, int& w, int& h) {
+        if (!TiledPixels(clip, tiling, out, w, h)) return false;
+        UnpackNormals(out);
+        return true;
+    });
+    if (id) text = "image " + file + ", tiled";
+    return id;
+}
+
+// The colour from XSI's own texture shaders: an Image shader's tiling, or a procedural texture made into a picture.
+void XsiColourOf(const Material& material, MaterialInfo& info, std::string& text) {
+    const Shader surface = SurfaceShader(material);
+    if (!surface.IsValid()) return;
+    CRef source;
+    for (const wchar_t* name : {L"diffuse", L"color"}) {
+        const Parameter colour(surface.GetParameters().GetItem(name));
+        if (colour.IsValid() && colour.GetSource().IsValid()) { source = colour.GetSource(); break; }
+    }
+    Shader texture = ShaderBehind(source);
+    for (int depth = 0; texture.IsValid() && depth < 4 && ProgramOf(texture).find("color_to") != std::string::npos; ++depth) {   // converters are passed
+        CRef behind;
+        const CParameterRefArray& params = texture.GetParameters();
+        for (LONG i = 0; i < params.GetCount() && !behind.IsValid(); ++i) behind = Parameter(params[i]).GetSource();
+        texture = ShaderBehind(behind);
+    }
+    if (!texture.IsValid()) return;
+    const std::string program = ProgramOf(texture);
+    const bool image = program.find("txt2d-image") != std::string::npos;
+    const XsiProcedural kind = XsiProceduralOf(program);
+    if (!image && kind == kXsiNone) return;
+    const XsiTiling tiling = TilingFrom(texture);
+    const std::wstring key = std::wstring(L"xsitexture|") + std::to_wstring(material.GetObjectID());
+    float tile[2] = {1.0f, 1.0f};
+    if (image) {
+        if (tiling.Plain()) return;
+        const Parameter tex(texture.GetParameters().GetItem(L"tex"));
+        CRef found;
+        if (!tex.IsValid() || !FindNormalClip(tex.GetSource(), true, 0, found)) return;
+        ImageClip2 clip(found);
+        const std::string file = clip.GetFileName().GetAsciiString();
+        if (!tiling.Cropped() && !tiling.alternate[0] && !tiling.alternate[1]) {   // repeats alone: the sampler does it, the picture whole
+            std::string note;
+            info.texture = LoadClip(clip, false, note);
+            tile[0] = tiling.repeats[0]; tile[1] = tiling.repeats[1];
+        } else {
+            std::vector<uint8_t> rgba;
+            int w = 0, h = 0;
+            float cut[2] = {1.0f, 1.0f};
+            // (the tiling values follow from the settings alone: they are the same whether or not the picture is made again)
+            cut[0] = tiling.repeats[0] / (tiling.alternate[0] ? 2.0f : 1.0f); cut[1] = tiling.repeats[1] / (tiling.alternate[1] ? 2.0f : 1.0f);
+            info.texture = MadeTexture(key, Words(tiling) + file, [&](std::vector<uint8_t>& out, int& ow, int& oh) {
+                float unused[2];
+                if (!ClipPixels(clip, rgba, w, h) || w < 1 || h < 1) return false;
+                XsiBakePicture(rgba, w, h, tiling, out, ow, oh, unused);
+                return true;
+            });
+            tile[0] = cut[0]; tile[1] = cut[1];
+        }
+        text += "; picture tiled " + std::to_string(tiling.repeats[0]) + " x " + std::to_string(tiling.repeats[1]);
+    } else {
+        std::string made = program + " ";
+        const XsiValues values = ValuesOf(texture, made);
+        info.texture = MadeTexture(key, made, [&](std::vector<uint8_t>& out, int& w, int& h) {
+            float unused[2];
+            XsiBakeProcedural(kind, values, tiling, 1024, out, w, h, unused);
+            return true;
+        });
+        tile[0] = tiling.repeats[0] / (tiling.alternate[0] ? 2.0f : 1.0f); tile[1] = tiling.repeats[1] / (tiling.alternate[1] ? 2.0f : 1.0f);
+        text += std::string("; ") + texture.GetName().GetAsciiString() + (XsiExact(kind) ? " texture" : " texture (a look-alike: the pattern is not the renderer's)");
+        const Parameter space(texture.GetParameters().GetItem(L"tspace_id"));
+        if (space.IsValid()) { const CString set = space.GetValue().GetAsText(); if (!set.IsEmpty() && info.uvName.empty()) info.uvName = set.GetWideString(); }
+    }
+    if (!info.texture) return;
+    info.color[0] = info.color[1] = info.color[2] = 1.0f;
+    info.tile[0] = tile[0]; info.tile[1] = tile[1];
+}
+
+// The first image with its Bump switched on, or Bumpmap shader (sib_zbump), on the way from a connection.
+Shader BumpShader(const CRef& source, int depth) {
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid() || depth > 8) return Shader();
+    const std::string program = ProgramOf(shader);
+    const CParameterRefArray& params = shader.GetParameters();
+    if (program.find("txt2d-image") != std::string::npos) {
+        const Parameter on(params.GetItem(L"bump_inuse"));
+        if (on.IsValid() && bool(on.GetValue())) return shader;
+    }
+    if (program.find("sib_zbump") != std::string::npos) {
+        const Parameter on(params.GetItem(L"inuse"));
+        if (on.IsValid() && bool(on.GetValue())) return shader;
+    }
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (!p.GetSource().IsValid()) continue;
+        const Shader found = BumpShader(p.GetSource(), depth + 1);
+        if (found.IsValid()) return found;
+    }
+    return Shader();
+}
+
+// A bump picture as a normal map, as XSI's renderer bumps (both measured against it). An image's own Bump tilts the
+// normal by factor times the height step between two places `step` apart in UV. The Bumpmap shader instead raises the
+// surface by `scale` world units for white, so the tilt depends on the object's size: its picture holds the slopes
+// per UV, divided by the steepest, and mesh.frag makes them world slopes.
+void BumpOf(const Material& material, MaterialInfo& info, std::set<std::wstring>& notColour, std::string& text) {
+    Shader bump;
+    CParameterRefArray& ports = material.GetParameters();
+    for (LONG i = 0; i < ports.GetCount() && !bump.IsValid(); ++i) {
+        const Parameter port(ports[i]);
+        const std::string name = port.GetScriptName().GetAsciiString();
+        if ((name == "surface" || name == "normal") && port.GetSource().IsValid()) bump = BumpShader(port.GetSource(), 0);
+    }
+    if (!bump.IsValid()) return;
+    const CParameterRefArray& params = bump.GetParameters();
+    const bool world = ProgramOf(bump).find("sib_zbump") != std::string::npos;
+    const Parameter input(params.GetItem(world ? L"input" : L"tex"));
+    CRef found;
+    if (!input.IsValid() || !FindNormalClip(input.GetSource(), true, 0, found)) return;
+    ImageClip2 clip(found);
+    notColour.insert(clip.GetFileName().GetWideString());
+    const XsiTiling tiling = TilingFrom(world ? ImageShaderOf(input.GetSource(), 0) : bump);
+    if (world) {
+        const Parameter scaleOf(params.GetItem(L"scale"));
+        const float scale = scaleOf.IsValid() ? float(double(scaleOf.GetValue())) : 0.0f;
+        if (scale == 0.0f) return;
+        float steepest = 0.0f;
+        const std::string file = clip.GetFileName().GetAsciiString();
+        const std::wstring key = std::wstring(L"zbump|") + bump.GetFullName().GetWideString();
+        const uint32_t id = MadeTexture(key, std::to_string(scale) + " " + Words(tiling) + file, [&](std::vector<uint8_t>& out, int& w, int& h) {
+            std::vector<uint8_t> rgba;
+            if (!TiledPixels(clip, tiling, rgba, w, h)) return false;
+            auto height = [&](int x, int y) {
+                const uint8_t* t = &rgba[(size_t((y + h) % h) * w + (x + w) % w) * 4];
+                return (float(t[0]) + t[1] + t[2]) / (3.0f * 255.0f);
+            };
+            std::vector<float> slopes(size_t(w) * h * 2);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x) {
+                    float* to = &slopes[(size_t(y) * w + x) * 2];
+                    to[0] = (height(x + 1, y) - height(x - 1, y)) * 0.5f * w * scale;
+                    to[1] = (height(x, y + 1) - height(x, y - 1)) * 0.5f * h * scale;
+                    steepest = (std::max)(steepest, (std::max)(std::fabs(to[0]), std::fabs(to[1])));
+                }
+            out.assign(size_t(w) * h * 4, 255);
+            for (size_t i = 0; i < size_t(w) * h; ++i)
+                for (int k = 0; k < 2; ++k) out[i * 4 + k] = uint8_t((slopes[i * 2 + k] / (std::max)(steepest, 1e-6f) + 1.0f) * 127.5f + 0.5f);
+            g_slopes[key] = steepest;
+            return true;
+        });
+        const float most = g_slopes[key];
+        if (id && most > 0.0f) { info.normalMap = id; info.bumpSlope = most; info.bakedNormals = true; text += "bump from " + file + " scale " + std::to_string(scale); }
+        return;
+    }
+    const Parameter factorOf(params.GetItem(L"factor")), stepOf(params.GetItem(L"step")), alphaOf(params.GetItem(L"alpha"));
+    const float factor = factorOf.IsValid() ? float(double(factorOf.GetValue())) : 0.0f;
+    float step[2] = {0.001f, 0.001f};
+    const wchar_t* axes[2] = {L"x", L"y"};
+    for (int k = 0; k < 2 && stepOf.IsValid(); ++k) {
+        const Parameter s = stepOf.GetParameter(axes[k]);
+        if (s.IsValid()) step[k] = float(double(s.GetValue()));
+    }
+    const bool fromAlpha = alphaOf.IsValid() && bool(alphaOf.GetValue());
+    if (factor == 0.0f || (step[0] == 0.0f && step[1] == 0.0f)) return;
+    char made[200];
+    snprintf(made, sizeof made, "%g %g %g %d ", factor, step[0], step[1], fromAlpha ? 1 : 0);
+    const std::string file = clip.GetFileName().GetAsciiString();
+    // (the step is in the picture's own coordinates: over the whole square it is that much of one repeat)
+    for (int k = 0; k < 2; ++k) step[k] /= (std::max)(std::fabs((tiling.max[k] - tiling.min[k]) * tiling.repeats[k]), 1e-6f);
+    info.normalMap = MadeTexture(std::wstring(L"bump|") + bump.GetFullName().GetWideString(), made + Words(tiling) + file, [&](std::vector<uint8_t>& out, int& w, int& h) {
+        std::vector<uint8_t> rgba;
+        if (!TiledPixels(clip, tiling, rgba, w, h)) return false;
+        std::vector<float> height(size_t(w) * h);
+        for (size_t i = 0; i < height.size(); ++i)
+            height[i] = (fromAlpha ? float(rgba[i * 4 + 3]) : (float(rgba[i * 4]) + rgba[i * 4 + 1] + rgba[i * 4 + 2]) / 3.0f) / 255.0f;
+        auto at = [&](float x, float y) {   // between texels, the picture repeating
+            const float fx = std::floor(x), fy = std::floor(y), ax = x - fx, ay = y - fy;
+            const int x0 = ((int(fx) % w) + w) % w, y0 = ((int(fy) % h) + h) % h, x1 = (x0 + 1) % w, y1 = (y0 + 1) % h;
+            return (height[size_t(y0) * w + x0] * (1 - ax) + height[size_t(y0) * w + x1] * ax) * (1 - ay)
+                 + (height[size_t(y1) * w + x0] * (1 - ax) + height[size_t(y1) * w + x1] * ax) * ay;
+        };
+        // heights are compared at least a texel apart, the difference brought back to the step's length
+        const float apart[2] = {(std::max)(std::fabs(step[0]) * w, 1.0f), (std::max)(std::fabs(step[1]) * h, 1.0f)};
+        const float scale[2] = {factor * step[0] * w / apart[0], factor * step[1] * h / apart[1]};
+        out.resize(rgba.size());
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) {
+                const float dx = (at(x + apart[0] * 0.5f, float(y)) - at(x - apart[0] * 0.5f, float(y))) * scale[0];
+                const float dy = (at(float(x), y + apart[1] * 0.5f) - at(float(x), y - apart[1] * 0.5f)) * scale[1];
+                const float length = std::sqrt(dx * dx + dy * dy + 1.0f), m[3] = {-dx / length, -dy / length, 1.0f / length};
+                uint8_t* to = &out[(size_t(y) * w + x) * 4];
+                for (int k = 0; k < 3; ++k) to[k] = uint8_t((m[k] + 1.0f) * 127.5f + 0.5f);
+                to[3] = 255;
+            }
+        return true;
+    });
+    if (info.normalMap) { info.bakedNormals = true; text += "bump from " + file + " factor " + std::to_string(factor); }
+}
+
+// An image wired straight into a bump port (by itself or through the Color_to_Vector node XSI puts there). Nothing else.
+bool ImageInto(const CRef& source, int depth, CRef& found) {
+    if (!source.IsValid() || depth > 4) return false;
+    if (ImageClip2(source).IsValid()) { found = source; return true; }
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid()) return false;
+    const std::string program = ProgramOf(shader);
+    const bool image = program.find("txt2d-image") != std::string::npos;
+    if (!image && program.find("color_to_vector") == std::string::npos) return false;
+    const CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const Parameter p(params[i]);
+        if (image && std::string(p.GetScriptName().GetAsciiString()) != "tex") continue;
+        if (ImageInto(SourceOf(p), depth + 1, found)) return true;
+    }
+    return false;
+}
+
+// A colour setting of a shader; false: there is none, or something is wired into it.
+bool PlainColour(const Shader& shader, const wchar_t* name, float out[3]) {
+    const Parameter p(shader.GetParameters().GetItem(name));
+    if (!p.IsValid() || p.GetSource().IsValid()) return false;
+    const wchar_t* channels[3] = {L"red", L"green", L"blue"};
+    for (int k = 0; k < 3; ++k) {
+        const Parameter channel = p.GetParameter(channels[k]);
+        if (!channel.IsValid()) return false;
+        out[k] = float(double(channel.GetValue()));
+    }
+    return true;
+}
+
+// A picture in a bump port without a bump or normal map shader: the renderer reads its colour as a direction in the
+// world (measured). In the material's Bump Map port it takes the normal's place (bumpSlope -1), in the surface
+// shader's bump input it is added to the normal (-2). Whatever picture feeds either port is not painted.
+void ColourNormalOf(const Material& material, MaterialInfo& info, std::set<std::wstring>& notColour, std::string& text) {
+    Parameter ports[2];
+    BumpPorts(material, ports);
+    for (int k = 0; k < 2; ++k) {
+        const CRef source = SourceOf(ports[k]);
+        CRef found;
+        if (!source.IsValid() || !FindNormalClip(source, true, 0, found)) continue;
+        ImageClip2 clip(found);
+        notColour.insert(clip.GetFileName().GetWideString());
+        CRef straight;
+        if (info.normalMap || info.color[3] <= 0.5f || !ImageInto(source, 0, straight)) continue;
+        std::string file;
+        info.normalMap = TiledNormals(clip, ImageShaderOf(source, 0), file);
+        if (!info.normalMap) continue;
+        info.bumpSlope = k == 0 ? -1.0f : -2.0f; info.bakedNormals = true; text += "colour as normal from " + file;
+    }
+}
+
+// With anything wired into a bump port, XSI's OpenGL translation of the material comes out black: the shader's own
+// colours are used then.
+void BumpedColoursOf(const Material& material, MaterialInfo& info) {
+    if (info.color[0] > 0.0f || info.color[1] > 0.0f || info.color[2] > 0.0f) return;
+    Parameter ports[2];
+    BumpPorts(material, ports);
+    if (!SourceOf(ports[0]).IsValid() && !SourceOf(ports[1]).IsValid()) return;
+    const Shader surface = SurfaceShader(material);
+    if (!surface.IsValid()) return;
+    if (!PlainColour(surface, L"diffuse", info.color)) PlainColour(surface, L"color", info.color);
+    const Parameter shiny(surface.GetParameters().GetItem(L"specular_inuse")), exponent(surface.GetParameters().GetItem(L"shiny"));
+    if (shiny.IsValid() && bool(shiny.GetValue()) && PlainColour(surface, L"specular", info.specular) && exponent.IsValid())
+        info.shininess = float(double(exponent.GetValue()));
+}
+
+// The Transparency of a Phong, Lambert, Blinn or Strauss shader, as its renderer mixes it: the see-through share is
+// `scaletrans` times the value (1 minus it when inverted), of its grey or its alpha.
+void TransparencyOf(const Material& material, MaterialInfo& info, std::set<std::wstring>& notColour, std::string& text) {
+    const Shader surface = SurfaceShader(material);
+    if (!surface.IsValid()) return;
+    const CParameterRefArray& inputs = surface.GetParameters();
+    const Parameter colour(inputs.GetItem(L"transparency")), inUse(inputs.GetItem(L"refract_inuse"));
+    if (!colour.IsValid() || (inUse.IsValid() && !bool(inUse.GetValue()))) return;
+    const Parameter scaleOf(inputs.GetItem(L"scaletrans")), invertOf(inputs.GetItem(L"inverttrans")), alphaOf(inputs.GetItem(L"usealphatrans"));
+    const float scale = scaleOf.IsValid() ? float(double(scaleOf.GetValue())) : 1.0f;
+    const bool invert = invertOf.IsValid() && bool(invertOf.GetValue()), fromAlpha = alphaOf.IsValid() && bool(alphaOf.GetValue());
+    auto opacity = [&](float v) { return uint8_t((1.0f - (std::min)((std::max)(scale * (invert ? 1.0f - v : v), 0.0f), 1.0f)) * 255.0f + 0.5f); };
+    const std::wstring key = L"alpha|" + std::to_wstring(material.GetObjectID());
+    char made[100];
+    snprintf(made, sizeof made, "%g %d %d ", scale, invert ? 1 : 0, fromAlpha ? 1 : 0);
+    int lowest = 255, between = 0, texels = 1;
+    if (colour.GetSource().IsValid()) {
+        CRef found;
+        if (!FindNormalClip(colour.GetSource(), true, 0, found)) { text += "; transparency from a shader that is not a picture: not shown"; return; }
+        ImageClip2 clip(found);
+        notColour.insert(clip.GetFileName().GetWideString());
+        const std::string file = clip.GetFileName().GetAsciiString();
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        const XsiTiling tiling = TilingFrom(ImageShaderOf(colour.GetSource(), 0));
+        if (!TiledPixels(clip, tiling, rgba, w, h)) return;
+        texels = w * h;
+        for (size_t i = 0; i < rgba.size(); i += 4) {
+            const uint8_t a = opacity((fromAlpha ? float(rgba[i + 3]) : (float(rgba[i]) + rgba[i + 1] + rgba[i + 2]) / 3.0f) / 255.0f);
+            rgba[i] = rgba[i + 1] = rgba[i + 2] = 255; rgba[i + 3] = a;
+            lowest = (std::min)(lowest, int(a));
+            if (a >= 16 && a <= 239) ++between;
+        }
+        if (lowest >= 254) return;
+        info.alphaMap = MadeTexture(key, made + Words(tiling) + file, [&](std::vector<uint8_t>& out, int& ow, int& oh) { out = rgba; ow = w; oh = h; return true; });
+        text += "; transparency from " + file;
+    } else {
+        const wchar_t* parts[4] = {L"red", L"green", L"blue", L"alpha"};
+        float c[4] = {0, 0, 0, 0};
+        for (int k = 0; k < 4; ++k) { const Parameter part = colour.GetParameter(parts[k]); if (part.IsValid()) c[k] = float(double(part.GetValue())); }
+        const uint8_t a = opacity(fromAlpha ? c[3] : (c[0] + c[1] + c[2]) / 3.0f);
+        if (a >= 254) return;
+        between = 1;
+        info.alphaMap = MadeTexture(key, made + std::to_string(int(a)), [&](std::vector<uint8_t>& out, int& w, int& h) { out = {255, 255, 255, a}; w = h = 1; return true; });
+        text += "; " + std::to_string(int(100 - a * 100 / 255)) + "% transparent";
+    }
+    if (!info.alphaMap) return;
+    info.alphaMode = between * 50 <= texels ? 1 : 2;   // a picture of holes is cut out (and casts their shadows), anything else blends
+    info.alpha = 1.0f; info.alphaGrey = false; info.alphaCutoff = 0.5f;
 }
 
 float Screen(float linear) { return linear <= 0.0031308f ? (std::max)(linear, 0.0f) * 12.92f : 1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f; }
@@ -1637,12 +2100,31 @@ const MaterialInfo& MaterialOfBase(const Material& material) {
         }
         info.color[0] = float(c.r); info.color[1] = float(c.g); info.color[2] = float(c.b);
     }
+    // the Constant shader (sib_matte) takes no light; XSI's OpenGL translation does not say so
+    if (program.find("sib_matte") != std::string::npos) { info.color[3] = 0.0f; PlainColour(surface, L"color", info.color); }
     std::string gloss;
     if (ogl.IsValid()) SpecularOf(material, ogl, info, gloss);
-    info.texture = TextureOf(material, image);
-    if (info.texture) info.color[0] = info.color[1] = info.color[2] = 1.0f;
+    std::set<std::wstring> notColour;
+    CParameterRefArray& ports = material.GetParameters();
+    for (LONG i = 0; i < ports.GetCount(); ++i) {
+        const Parameter port(ports[i]);
+        CRef found;
+        if (std::string(port.GetScriptName().GetAsciiString()) == "normal" && FindNormalClip(port.GetSource(), false, 0, found))
+            notColour.insert(ImageClip2(found).GetFileName().GetWideString());
+    }
     std::string bumps;
-    info.normalMap = NormalMapOf(material, bumps);
+    bool added = false;
+    info.normalMap = NormalMapOf(material, bumps, &added);
+    if (info.normalMap && added) info.bumpSlope = -3.0f;
+    std::string extra;
+    if (!info.normalMap && info.color[3] > 0.5f) BumpOf(material, info, notColour, extra);
+    ColourNormalOf(material, info, notColour, extra);
+    if (info.color[3] > 0.5f) BumpedColoursOf(material, info);
+    if (info.color[3] > 0.5f) TransparencyOf(material, info, notColour, extra);
+    info.texture = ColourTextureOf(material, notColour, image);
+    if (info.texture) info.color[0] = info.color[1] = info.color[2] = 1.0f;
+    XsiColourOf(material, info, image);
+    if (!extra.empty()) Report(std::string("material ") + material.GetName().GetAsciiString() + ": " + extra + "\n", true);
     const ClusterProperty uv = material.GetCurrentUV();
     if (uv.IsValid()) info.uvName = uv.GetName().GetWideString();
     if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
@@ -1676,9 +2158,21 @@ bool SelfVisible(uint32_t id, const Entry& e) {
     return !(g_inModels.count(id) && e.hideMaster.IsValid() && bool(e.hideMaster.GetValue()));
 }
 
+Other OtherOf(const X3DObject& o) {
+    Other other{o, VisibilityOf(o), false};
+    other.visible = IsVisible(other.visibility);
+    other.background = o.GetType() == L"cyclesBackground";
+    const Property vis(o.GetProperties().GetItem(L"Visibility"));
+    if (vis.IsValid()) other.renderVisibility = Parameter(vis.GetParameters().GetItem(L"rendvis"));
+    return other;
+}
+
 // Goes through everything an instance shows. An object is shown when it is visible itself and the instance is.
-// `place` is null when only the list of meshes is wanted.
-template <class Visit> void WalkInstance(const Instance& instance, const Placed* place, int depth, const Visit& visit) {
+// `place` is null when only the list of meshes is wanted. `lamp` gets the model's lights: whether one shines
+// depends on its own settings as for any light, so only the instance's visibility is looked at here.
+struct NoLamp { void operator()(const Other&, const Placed*) const {} };
+template <class Visit, class Lamp = NoLamp>
+void WalkInstance(const Instance& instance, const Placed* place, int depth, const Visit& visit, const Lamp& lamp = Lamp()) {
     const auto found = g_models.find(instance.model);
     if (depth > 8 || found == g_models.end() || !found->second.object.IsValid()) return;
     const Model_& model = found->second;
@@ -1698,8 +2192,14 @@ template <class Visit> void WalkInstance(const Instance& instance, const Placed*
     for (const auto& member : model.instances) {
         const auto inner = g_instances.find(member.first);
         if (inner == g_instances.end() || !member.second.IsValid() || !inner->second.visible) continue;
-        if (place) { const Placed at = within(member.second, member.first); WalkInstance(inner->second, &at, depth + 1, visit); }
-        else WalkInstance(inner->second, nullptr, depth + 1, visit);
+        if (place) { const Placed at = within(member.second, member.first); WalkInstance(inner->second, &at, depth + 1, visit, lamp); }
+        else WalkInstance(inner->second, nullptr, depth + 1, visit, lamp);
+    }
+    if (!place) return;
+    for (const auto& member : model.lights) {
+        if (!member.second.object.IsValid()) continue;
+        const Placed at = within(member.second.object, member.first);
+        lamp(member.second, &at);
     }
 }
 
@@ -1746,10 +2246,12 @@ void ListInstances(const CRefArray& all) {
             const uint32_t id = uint32_t(o.GetObjectID());
             g_inModels.insert(id);
             const bool mesh = IsMeshObject(o), instance = g_instances.count(id) != 0;
-            if (!mesh && !instance) continue;
+            const bool lamp = !mesh && !instance && (Light(o.GetRef()).IsValid() || std::wstring(o.GetType().GetWideString()).rfind(L"cycles", 0) == 0);
+            if (!mesh && !instance && !lamp) continue;
             m.second.scaling[id].parameter = Parameter(o.GetKinematics().GetLocal().GetParameters().GetItem(L"siscaling"));
             if (mesh) m.second.meshes.push_back(id);
-            else m.second.instances.push_back({id, o});
+            else if (instance) m.second.instances.push_back({id, o});
+            else m.second.lights.push_back({id, OtherOf(o)});
         }
     }
 }
@@ -2725,8 +3227,14 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
             std::vector<uint8_t> rgba;
             if (g_vertexColours) {
                 const CRefArray colours = acc.GetVertexColors();
-                if (colours.GetCount() > 0) {
-                    const ClusterProperty property(colours[0]);
+                LONG first = 0;   // (tangents kept as colours are data for the normal map shaders, not paint)
+                for (; first < colours.GetCount(); ++first) {
+                    std::string name = ClusterProperty(colours[first]).GetName().GetAsciiString();
+                    std::transform(name.begin(), name.end(), name.begin(), [](char c) { return char(tolower(static_cast<unsigned char>(c))); });
+                    if (name.find("tangent") == std::string::npos) break;
+                }
+                if (first < colours.GetCount()) {
+                    const ClusterProperty property(colours[first]);
                     CFloatArray values;
                     CBitArray set;
                     property.GetValues(values, set);
@@ -2829,12 +3337,7 @@ bool Rescan(std::string& err) {
         const X3DObject o(all[i]);
         if (!o.IsValid()) continue;
         if (!IsMeshObject(o)) {
-            Other other{o, VisibilityOf(o), false};
-            other.visible = IsVisible(other.visibility);
-            other.background = o.GetType() == L"cyclesBackground";
-            const Property vis(o.GetProperties().GetItem(L"Visibility"));
-            if (vis.IsValid()) other.renderVisibility = Parameter(vis.GetParameters().GetItem(L"rendvis"));
-            g_others.push_back(other);
+            g_others.push_back(OtherOf(o));
             continue;
         }
         const uint32_t id = uint32_t(o.GetObjectID());
@@ -2999,7 +3502,7 @@ bool MirrorReleased() { return g_released; }
 void MirrorRelease() {
     InteropClearMeshes(); InteropClearTextures(); InteropClearEnvironment();
     g_placeIds.clear();
-    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
+    g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_slopes.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
     g_environmentFile.clear();
     g_changedNames.clear();
     MirrorReset();
@@ -3176,7 +3679,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     if (g_reset) {
         InteropClearMeshes(); InteropClearTextures();
         g_placeIds.clear();
-        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
+        g_meshes.clear(); g_others.clear(); g_models.clear(); g_instances.clear(); g_inModels.clear(); g_unknown.clear(); g_lastObjects.clear(); g_materials.clear(); g_textures.clear(); g_heights.clear(); g_pictures.clear(); g_baked.clear(); g_slopes.clear(); g_curves.clear(); g_reportedMaterials.clear(); g_warned.clear();
         InteropClearEnvironment(); g_environmentFile.clear();
         g_reset = false;
         g_cardFailed = false;
@@ -3297,6 +3800,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.texture = info.texture; d.normalMap = info.normalMap; d.specularMap = info.specularMap; d.shininess = info.shininess;
             std::memcpy(d.specular, info.specular, sizeof d.specular);
             d.pbr = info.pbr ? 1 : 0; d.invertGreen = info.flipGreen ? 1 : 0;
+            d.bakedNormals = info.bakedNormals; d.bumpSlope = info.bumpSlope;
             d.roughness = info.roughness; d.metallic = info.metallic; d.heightScale = info.heightScale;
             d.roughnessMap = info.roughnessMap; d.metallicMap = info.metallicMap; d.aoMap = info.aoMap; d.heightMap = info.heightMap;
             d.alphaMode = info.alphaMode; d.alphaMap = info.alphaMap; d.alphaGrey = info.alphaGrey; d.alpha = info.alpha; d.alphaCutoff = info.alphaCutoff; d.emissiveMap = info.emissiveMap; d.aoStrength = info.aoStrength; d.normalScale = info.normalScale; d.packedMaps = info.packedMaps;
@@ -3665,31 +4169,47 @@ void SoftimageLight(const Light& source, const OGLLight& ogl, const X3DObject& o
 // there would cost more than reading it)
 constexpr int kLightsReported = 16;
 
+// Every object that may give light: the scene's own, then a model's again at each of its instances. `at` is where an
+// instance puts it (null: where it stands).
+template <class Visit> void ForEachLight(const Visit& visit) {
+    for (const Other& o : g_others) visit(o, static_cast<const Placed*>(nullptr));
+    for (const auto& i : g_instances) {
+        if (!i.second.object.IsValid() || !i.second.visible) continue;
+        const Placed place = PlacedAt(i.second.object.GetKinematics().GetGlobal().GetTransform());
+        WalkInstance(i.second, &place, 0, [](uint32_t, const Placed*) {}, visit);
+    }
+}
+
+void LightMatrix(const Other& o, const Placed* at, float m[16]) {
+    if (at) Columns(at->matrix, m);
+    else GlobalMatrix(o.object, m);
+}
+
 void RenderLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
     int listed = 0;
-    for (const Other& o : g_others) {
-        if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid() || !IsVisible(o.renderVisibility)) continue;
+    ForEachLight([&](const Other& o, const Placed* at) {
+        if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid() || !IsVisible(o.renderVisibility)) return;
         RenderLight light{};
         std::string note;
         const CString type = o.object.GetType();
         if (!CyclesLight(o, type, light, note)) {
-            if (!note.empty()) { if (++listed <= kLightsReported) text += std::string("light ") + o.object.GetName().GetAsciiString() + ": " + note + "\n"; continue; }
+            if (!note.empty()) { if (++listed <= kLightsReported) text += std::string("light ") + o.object.GetName().GetAsciiString() + ": " + note + "\n"; return; }
             const Light source(o.object.GetRef());
-            if (!source.IsValid()) continue;
+            if (!source.IsValid()) return;
             const OGLLight ogl = source.GetOGLLight();
-            if (!ogl.IsValid()) continue;
+            if (!ogl.IsValid()) return;
             SoftimageLight(source, ogl, o.object, light);
         }
-        GlobalMatrix(o.object, light.matrix);
+        LightMatrix(o, at, light.matrix);
         frame.lights.push_back(ToViewportLight(light));
-        if (++listed > kLightsReported) continue;
+        if (++listed > kLightsReported) return;
         char line[260];
         snprintf(line, sizeof line, "light %s (as rendered): kind %d, colour %.3f %.3f %.3f, power %.2f\n", o.object.GetName().GetAsciiString(), int(light.kind),
                  light.colour[0], light.colour[1], light.colour[2], light.power);
         text += line;
-    }
+    });
     if (listed > kLightsReported) text += std::to_string(listed - kLightsReported) + " more lights\n";
     static int reports = 0;
     if (text != reported && reports < 12) { ++reports; reported = text; Report(text.empty() ? std::string("no lights\n") : text, true); }
@@ -3739,36 +4259,58 @@ bool MirrorMatchCycles(ViewFrame& frame, std::string& err) {
     return true;
 }
 
+// The Light Falloff of Softimage's light shader (off by default).
+static void ReadFalloff(const Light& source, const X3DObject& object, SceneLight& out) {
+    const CRefArray shaders = source.GetShaders();
+    for (LONG i = 0; i < shaders.GetCount(); ++i) {
+        const Shader shader(shaders[i]);
+        if (!shader.IsValid()) continue;
+        const CParameterRefArray& inputs = shader.GetParameters();
+        const Parameter on(inputs.GetItem(L"atten"));
+        if (!on.IsValid()) continue;
+        if (!bool(on.GetValue())) return;
+        const Parameter mode(inputs.GetItem(L"mode")), start(inputs.GetItem(L"start")), stop(inputs.GetItem(L"stop"));
+        out.falloff = mode.IsValid() && int(mode.GetValue()) == 0 ? 1 : 2;
+        out.falloffStart = start.IsValid() ? float(double(start.GetValue())) : 0.0f;
+        out.falloffEnd = stop.IsValid() ? float(double(stop.GetValue())) : 1e30f;
+        out.falloffExponent = float(Number(object.GetActivePrimitive(), L"LightExponent", 2.0));
+        return;
+    }
+}
+
 void MirrorLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
     frame.lights.clear();
     if (ReadMatch().on) { RenderLights(frame); return; }
     int listed = 0;
-    for (const Other& o : g_others) {
-        if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid()) continue;
+    ForEachLight([&](const Other& o, const Placed* at_) {
+        if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid()) return;
         const Light light(o.object.GetRef());
-        if (!light.IsValid()) continue;
+        if (!light.IsValid()) return;
         const OGLLight ogl = light.GetOGLLight();
-        if (!ogl.IsValid()) continue;
+        if (!ogl.IsValid()) return;
         float m[16];
-        GlobalMatrix(o.object, m);
+        LightMatrix(o, at_, m);
         frame.lights.push_back(SceneLight{});
         SceneLight& out = frame.lights.back();
         out.type = int(ogl.GetType());
         const CColor c = ogl.GetColor();
         out.color[0] = float(c.r); out.color[1] = float(c.g); out.color[2] = float(c.b);
-        for (int k = 0; k < 3; ++k) { out.position[k] = m[12 + k]; out.direction[k] = -m[8 + k]; }   // lights shine along their -Z
+        float length = std::sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);   // (an instance may be scaled)
+        if (length < 1e-12f) length = 1.0f;
+        for (int k = 0; k < 3; ++k) { out.position[k] = m[12 + k]; out.direction[k] = -m[8 + k] / length; }   // lights shine along their -Z
         const double cone = ogl.GetConeAngle();
         out.cosHalfCone = float(std::cos(cone * 0.5 * 3.14159265358979 / 180.0));
-        if (++listed > kLightsReported) continue;
+        if (out.type == 0 || out.type == 2) ReadFalloff(light, o.object, out);
+        if (++listed > kLightsReported) return;
         const MATH::CVector3 at = ogl.GetLightPosition(), interest = ogl.GetLightInterestPosition();
         char line[360];
         snprintf(line, sizeof line, "light %s: type %d colour %.2f %.2f %.2f cone %.1f, position %.2f %.2f %.2f shines %.2f %.2f %.2f (OpenGL: position %.2f %.2f %.2f interest %.2f %.2f %.2f)\n",
                  o.object.GetName().GetAsciiString(), out.type, c.r, c.g, c.b, cone, out.position[0], out.position[1], out.position[2], out.direction[0], out.direction[1], out.direction[2],
                  at.GetX(), at.GetY(), at.GetZ(), interest.GetX(), interest.GetY(), interest.GetZ());
         text += line;
-    }
+    });
     if (listed > kLightsReported) text += std::to_string(listed - kLightsReported) + " more lights\n";
     static int reports = 0;
     if (text != reported && reports < 6) { ++reports; reported = text; Report(text.empty() ? std::string("no lights: headlight\n") : text, true); }

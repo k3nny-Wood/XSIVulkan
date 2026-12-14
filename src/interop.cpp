@@ -105,7 +105,10 @@ const HandoffFormat kHandoffFormats[kHandoffs] = {
     {VK_FORMAT_A2B10G10R10_UNORM_PACK32, GL_RGB10_A2, GL_UNSIGNED_INT_2_10_10_10_REV, 4, 10, 1.0f / 1023.0f, 0.0f, "10-bit (2-bit alpha)"},
     {VK_FORMAT_R16G16B16A16_SFLOAT, GL_RGBA16F, GL_HALF_FLOAT, 8, 16, 0.0f, 0.0f, "16-bit float"}};
 struct GpuLight { float positionType[4], directionCone[4], color[4], shape[4], axisU[4], axisV[4]; };   // std140 and std430 alike
-constexpr int kShadowLayers = 8, kShadowSize = 2048;
+// Shadow maps: a layer for each spot, area or infinite light in one array, six for each point light in another, which grows
+// with the number of point lights casting (one has full size maps, more have half size ones: 192 MB at the eight the setting
+// allows). Layers are numbered through: the flat array's first, then the point lights'.
+constexpr int kFlatLayers = 8, kPointLayers = 48, kShadowLayers = kFlatLayers + kPointLayers, kShadowSize = 2048;
 // Up to this many lights live in the view's block, and every pixel takes all of them. More go into a storage buffer, all of
 // them, and are culled by tiles of the screen (CullLights).
 constexpr int kPlainLights = 16;
@@ -330,6 +333,8 @@ struct State {
     uint64_t meshVersion = 0;
     uint64_t textureVersion = 0;   // moves on whenever a texture is made or let go (alpha masked shadow casters read them)
     Shared shadowMaps;   // an array of depth layers; its view covers all of them
+    Shared pointShadowMaps;   // the same for point lights (kFlatLayers on)
+    int pointLayers = 0, pointSize = 1;   // what it is built for: the layers in use (two empty ones when none), texels a side
     VkImageView shadowLayer[kShadowLayers] = {};
     VkFramebuffer shadowFramebuffer[kShadowLayers] = {};
     // what each shadow map layer holds: a key made of its light's matrix and the casters drawn into it (0: not known). A frame whose key
@@ -486,6 +491,8 @@ bool BuildPipeline(const PipelineSpec& spec, std::string& err) {
 }
 
 bool BuildShadowMaps(std::string& err);
+void DestroyShadowLayers(Shared& maps, int first, int count);
+void Sampled(VkDescriptorSet set, uint32_t binding, VkSampler sampler, VkImageView view, VkImageLayout layout);
 
 bool InitVulkan(std::string& err) {
     if (S.finalPipeline) return true;
@@ -688,7 +695,7 @@ bool InitVulkan(std::string& err) {
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.bindingCount = kMaps; sl.pBindings = slots;
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.setLayout));
-    VkDescriptorSetLayoutBinding sceneSlots[kPostSlots + 2];
+    VkDescriptorSetLayoutBinding sceneSlots[kPostSlots + 3];
     sceneSlots[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 1; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -699,7 +706,8 @@ bool InitVulkan(std::string& err) {
     sceneSlots[11] = {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // their density grids
     sceneSlots[12] = {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // many lights
     sceneSlots[13] = {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // their tiles' lists
-    sl.bindingCount = 14; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
+    sceneSlots[14] = {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // point lights' shadow maps
+    sl.bindingCount = 15; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.lightLayout));
     for (uint32_t i = 0; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1062,8 +1070,8 @@ bool MakeFramebuffer(VkRenderPass pass, const std::vector<VkImageView>& views, u
 }
 
 // The shadow maps, shared by all views; every layer starts out empty so that it can always be read.
-bool BuildShadowMaps(std::string& err) {
-    if (!MakeImage(S.shadowMaps, kShadowSize, kShadowSize, kShadowLayers, kDepthFormat, err)) return false;
+bool ClearShadowLayers(Shared& maps, int first, int count, int size, std::string& err) {
+    if (!MakeImage(maps, uint32_t(size), uint32_t(size), uint32_t(count), kDepthFormat, err)) return false;
     VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ca.commandPool = S.pool; ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ca.commandBufferCount = 1;
     VkCommandBuffer c{};
@@ -1073,13 +1081,13 @@ bool BuildShadowMaps(std::string& err) {
     VKCHECK(vkBeginCommandBuffer(c, &bi));
     VkClearValue clear{};
     clear.depthStencil.depth = 1.0f;
-    for (int i = 0; i < kShadowLayers; ++i) {
+    for (int i = first; i < first + count; ++i) {
         VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        vc.image = S.shadowMaps.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = kDepthFormat; vc.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, uint32_t(i), 1};
+        vc.image = maps.image; vc.viewType = VK_IMAGE_VIEW_TYPE_2D; vc.format = kDepthFormat; vc.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, uint32_t(i - first), 1};
         VKCHECK(vkCreateImageView(S.device, &vc, nullptr, &S.shadowLayer[i]));
-        if (!MakeFramebuffer(S.depthPass, {S.shadowLayer[i]}, kShadowSize, kShadowSize, S.shadowFramebuffer[i], err)) return false;
+        if (!MakeFramebuffer(S.depthPass, {S.shadowLayer[i]}, uint32_t(size), uint32_t(size), S.shadowFramebuffer[i], err)) return false;
         VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        rb.renderPass = S.depthPass; rb.framebuffer = S.shadowFramebuffer[i]; rb.renderArea = {{0, 0}, {kShadowSize, kShadowSize}}; rb.clearValueCount = 1; rb.pClearValues = &clear;
+        rb.renderPass = S.depthPass; rb.framebuffer = S.shadowFramebuffer[i]; rb.renderArea = {{0, 0}, {uint32_t(size), uint32_t(size)}}; rb.clearValueCount = 1; rb.pClearValues = &clear;
         vkCmdBeginRenderPass(c, &rb, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdEndRenderPass(c);
     }
@@ -1089,9 +1097,42 @@ bool BuildShadowMaps(std::string& err) {
     VKCHECK(vkQueueSubmit(S.queue, 1, &si, VK_NULL_HANDLE));
     VKCHECK(vkQueueWaitIdle(S.queue));
     vkFreeCommandBuffers(S.device, S.pool, 1, &c);
-    Written(S.shadowMaps.image);   // every layer was just cleared by its pass
-    for (uint64_t& key : S.shadowKey) key = 0;   // (cleared: no frame's shadows are in them)
+    Written(maps.image);   // every layer was just cleared by its pass
+    for (int i = first; i < first + count; ++i) S.shadowKey[i] = 0;   // (cleared: no frame's shadows are in them)
     return true;
+}
+
+bool BuildShadowMaps(std::string& err) {
+    return ClearShadowLayers(S.shadowMaps, 0, kFlatLayers, kShadowSize, err) && ClearShadowLayers(S.pointShadowMaps, kFlatLayers, 2, 1, err);
+}
+
+void DestroyShadowLayers(Shared& maps, int first, int count) {
+    for (int i = first; i < first + count; ++i) {
+        if (S.shadowFramebuffer[i]) vkDestroyFramebuffer(S.device, S.shadowFramebuffer[i], nullptr);
+        if (S.shadowLayer[i]) vkDestroyImageView(S.device, S.shadowLayer[i], nullptr);
+        S.shadowFramebuffer[i] = {}; S.shadowLayer[i] = {};
+        S.shadowKey[i] = 0;
+    }
+    DestroyImage(maps);
+}
+
+// The point lights' maps, made again when the number of point lights casting changes (the frames using them are waited for, and
+// every view's set is pointed at the new ones). A frame with no point light casting keeps what is there.
+bool FitPointShadows(int layers, std::string& err) {
+    if (!layers || layers == S.pointLayers) return true;
+    const int size = layers > 6 ? kShadowSize / 2 : kShadowSize;
+    vkDeviceWaitIdle(S.device);
+    DestroyShadowLayers(S.pointShadowMaps, kFlatLayers, (std::max)(S.pointLayers, 2));
+    S.pointLayers = 0; S.pointSize = 1;
+    const bool made = ClearShadowLayers(S.pointShadowMaps, kFlatLayers, layers, size, err);
+    if (made) { S.pointLayers = layers; S.pointSize = size; }
+    else {   // no room for them: two empty layers (one would not make an array view), so that the sets stay good
+        DestroyShadowLayers(S.pointShadowMaps, kFlatLayers, layers);
+        std::string again;
+        if (!ClearShadowLayers(S.pointShadowMaps, kFlatLayers, 2, 1, again)) return false;
+    }
+    for (const auto& t : S.targets) if (t->lightSet) Sampled(t->lightSet, 14, S.shadowSampler, S.pointShadowMaps.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    return made;
 }
 
 void DropUploads(VkBuffer dst);
@@ -1841,8 +1882,8 @@ bool EnsureMirrored(Target& t, std::string& err) {
 // Whether an item is drawn as a see-through surface (while refraction is on).
 bool Transmits(const DrawItem& d) { return d.pbr && d.transmission * (d.metallicMap ? 1.0f : 1.0f - d.metallic) > 0.01f; }
 // Alpha blended surfaces go in the same layer as glass (their light is mixed with what is behind by their alpha); not tied to the refraction setting.
-bool Blends(const DrawItem& d) { return d.pbr && d.alphaMode == 2; }
-bool Masks(const DrawItem& d) { return d.pbr && d.alphaMode == 1; }
+bool Blends(const DrawItem& d) { return d.alphaMode == 2; }
+bool Masks(const DrawItem& d) { return d.alphaMode == 1; }
 
 bool EnsureGlass(Target& t, std::string& err) {
     if (t.fbGlass) return true;
@@ -2179,6 +2220,7 @@ Target* GetTarget(int w, int h, int handoff, std::string& err) {
         write.dstSet = t->lightSet; write.descriptorCount = 1; write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.pBufferInfo = &info;
         vkUpdateDescriptorSets(S.device, 1, &write, 0, nullptr);
         Sampled(t->lightSet, 4, S.shadowSampler, S.shadowMaps.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        Sampled(t->lightSet, 14, S.shadowSampler, S.pointShadowMaps.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         da.pSetLayouts = &S.postLayout;
         VKCHECK(vkAllocateDescriptorSets(S.device, &da, &t->postSet));
         const VkImageView views[6] = {t->depth.view, t->occlusion.view, t->lit.view, t->reflect.view, t->normals.view, t->hostDepth.view};
@@ -2392,13 +2434,13 @@ void SceneBounds(const std::vector<DrawItem>& items, float centre[3], float& rad
     radius = (std::max)(std::sqrt(radius) * 0.5f, 1e-3f);
 }
 
-struct ShadowPlan { int layers = 0; float world[kShadowLayers][16]; };   // projection * view of every map, from world space
+struct ShadowPlan { int flat = 0, point = 0; float world[kShadowLayers][16]; };   // layers used of the two arrays   // projection * view of every map, from world space
 
 // The view's block: camera, lights in view space, the maps the first lights cast their shadows into. `all` gets every light
 // (the block holds the first kPlainLights of them).
 void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBlock& block, ShadowPlan& plan, std::vector<GpuLight>& all) {
     block = LightBlock{};
-    plan.layers = 0;
+    plan.flat = plan.point = 0;
     all.clear();
     std::memcpy(block.projection, f.projection, sizeof block.projection);
     std::memcpy(block.view, f.view, sizeof block.view);
@@ -2439,6 +2481,9 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
             out.axisV[r] = v[r] * in.axisV[0] + v[4 + r] * in.axisV[1] + v[8 + r] * in.axisV[2];
         }
         out.axisU[3] = in.radius; out.axisV[3] = in.area;
+        if (!in.physical && in.falloff) {   // a plain light has no sides: they carry its falloff (scene.glsl)
+            out.axisU[0] = float(in.falloff); out.axisU[1] = in.falloffStart; out.axisU[2] = in.falloffEnd; out.axisU[3] = in.falloffExponent;
+        }
     }
     // what the effects need to know
     block.effects[0] = f.occlusion ? 1.0f : 0.0f; block.effects[1] = f.reflections ? 1.0f : 0.0f;
@@ -2457,12 +2502,19 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
         block.shadowRays[0] = float((std::min)((std::max)(f.rayShadowRays, 1), 16));
         block.shadowRays[1] = std::tan((std::min)((std::max)(f.rayShadowSize, 0.0f), 90.0f) * 0.5f * 3.14159265f / 180.0f);
     }
-    int casting = 0;
+    int casting = 0, points = 0;   // how many point lights take maps sets the size of theirs
+    for (int i = 0; i < count && i < int(f.lights.size()) && casting + points < f.shadowLights && !items.empty() && !traced; ++i) {
+        if (f.lights[i].type == 0) { if ((points + 1) * 6 <= kPointLayers) ++points; }
+        else if (casting < kFlatLayers) ++casting;
+    }
+    const float pointSize = float(points > 1 ? kShadowSize / 2 : kShadowSize);
+    casting = 0;
     for (int i = 0; i < count && casting < f.shadowLights && !items.empty(); ++i) {
         const SceneLight& in = f.lights[i];
         if (traced) { all[i].color[3] = -2.0f; ++casting; continue; }
         const int layers = in.type == 0 ? 6 : 1;
-        if (plan.layers + layers > kShadowLayers) continue;
+        if (in.type == 0 ? plan.point + layers > kPointLayers : plan.flat + layers > kFlatLayers) continue;
+        const int first = in.type == 0 ? kFlatLayers + plan.point : plan.flat;
         float direction[3] = {in.direction[0], in.direction[1], in.direction[2]};
         const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
         for (int k = 0; k < 3 && length > 1e-12f; ++k) direction[k] /= length;
@@ -2470,16 +2522,17 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
         for (int k = 0; k < 3; ++k) apart += (in.position[k] - shadowCentre[k]) * (in.position[k] - shadowCentre[k]);
         apart = std::sqrt(apart);
         const float farZ = apart + reach * 1.5f, nearZ = (std::max)((std::max)(apart - reach * 1.5f, farZ * 0.001f), 1e-4f);
-        all[i].color[3] = float(plan.layers);
+        all[i].color[3] = float(first);
         for (int face = 0; face < layers; ++face) {
             float view[16], projection[16], texel = 0, grows = 0;
+            const int layer = first + face;
             const float up[3] = {0, 1, 0}, side[3] = {1, 0, 0};
             if (in.type == 0) {
                 static const float axes[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
                 static const float ups[6][3] = {{0, -1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}, {0, -1, 0}, {0, -1, 0}};
                 const float fov = 92.0f * 3.14159265f / 180.0f;
                 LookAt(in.position, axes[face], ups[face], view); Perspective(fov, (std::max)(shadowRadius * 0.01f, 1e-4f), farZ, projection);
-                texel = 2.0f * std::tan(fov * 0.5f) / kShadowSize; grows = 1;
+                texel = 2.0f * std::tan(fov * 0.5f) / pointSize; grows = 1;
             } else if (in.type == 2 || in.type == 3) {   // an area light casts its shadows from its middle, over a wide cone
                 const float half = std::acos((std::max)(-1.0f, (std::min)(1.0f, in.cosHalfCone)));
                 const float fov = in.type == 3 ? 2.4f : (std::max)(0.35f, (std::min)(2.6f, 2.0f * half + 0.1f));
@@ -2490,10 +2543,10 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
                 LookAt(eye, direction, std::fabs(direction[1]) > 0.99f ? side : up, view); Orthographic(reach, 0.0f, reach * 4.0f, projection);
                 texel = 2.0f * reach / kShadowSize;
             }
-            Multiply(projection, view, plan.world[plan.layers]);
-            Multiply(plan.world[plan.layers], block.inverseView, block.shadows[plan.layers]);
-            block.shadowInfo[plan.layers][0] = texel; block.shadowInfo[plan.layers][1] = grows;
-            ++plan.layers;
+            Multiply(projection, view, plan.world[layer]);
+            Multiply(plan.world[layer], block.inverseView, block.shadows[layer]);
+            block.shadowInfo[layer][0] = texel; block.shadowInfo[layer][1] = grows;
+            ++(in.type == 0 ? plan.point : plan.flat);
         }
         ++casting;
     }
@@ -2520,9 +2573,10 @@ void CullLights(const std::vector<GpuLight>& lights, const float projection[16],
         const float level = (std::max)(std::fabs(l.color[0]), (std::max)(std::fabs(l.color[1]), std::fabs(l.color[2])));
         if (level <= 0.0f) continue;   // gives no light
         const int type = int(l.positionType[3] + 0.5f);
-        if (l.shape[0] < 0.5f || (type != 0 && type != 2 && type != 3)) { everywhere.push_back(uint32_t(i)); continue; }
+        const bool ends = l.shape[0] < 0.5f && l.axisU[0] > 0.5f && (type == 0 || type == 2);   // a plain light with Light Falloff
+        if (!ends && (l.shape[0] < 0.5f || (type != 0 && type != 2 && type != 3))) { everywhere.push_back(uint32_t(i)); continue; }
         // (an area light gives at most what a point light of its colour gives from the nearest point of the rectangle, divided by pi)
-        float radius = std::sqrt(level / cut);
+        float radius = ends ? l.axisU[2] : std::sqrt(level / cut);
         if (type == 3) {
             float half = 0.0f;
             for (int k = 0; k < 3; ++k) half += l.axisU[k] * l.axisU[k] + l.axisV[k] * l.axisV[k];
@@ -2652,8 +2706,11 @@ void DepthItem(VkCommandBuffer c, const DrawItem& d, const float mvp[16], bool m
         if (!maps) return;
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, S.layout, 0, 1, &maps, 0, nullptr);
         pc.normal[0][3] = d.alphaCutoff; pc.normal[1][3] = d.alpha; pc.normal[2][3] = d.alphaGrey ? 1.0f : 0.0f;
-        for (int k = 0; k < 3; ++k) pc.normal[0][k] = d.tile[k];
-        pc.normal[1][0] = d.tile[3];
+        // (a plain material's alpha picture has its tiling baked in; d.tile is its colour picture's)
+        const float whole[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+        const float* tile = d.pbr ? d.tile : whole;
+        for (int k = 0; k < 3; ++k) pc.normal[0][k] = tile[k];
+        pc.normal[1][0] = tile[3];
     }
     vkCmdPushConstants(c, S.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
     const VkBuffer both[2] = {m.vertices.buffer, VertexColours(m)};
@@ -3335,6 +3392,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     LightBlock lights;
     ShadowPlan plan;
     FillScene(f, items, lights, plan, t.allLights);
+    if (!FitPointShadows(plan.point, err)) return false;
     lights.skyInfo[3] = float(sample);
     // lights shadowed by rays (FillScene): while temporal anti-aliasing blends the frames their rays turn from frame to frame (a refined
     // still view's frames turn them already, see noise() in scene.glsl)
@@ -3458,7 +3516,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         e.glass[0] = through ? (blends ? 1.0f : d.transmission) : 0.0f; e.glass[1] = blends ? 1.0f : d.ior < 1.0f ? 1.45f : d.ior;
         e.glass[2] = blends ? 2.0f : Masks(d) ? 1.0f : 0.0f; e.glass[3] = d.alphaCutoff;   // alpha mode and cutoff
         e.maps[3] = d.alpha;
-        e.coat[0] = d.coat; e.coat[1] = d.coatRoughness; e.coat[2] = d.coatIor; e.coat[3] = 0.0f;
+        e.coat[0] = d.coat; e.coat[1] = d.coatRoughness; e.coat[2] = d.coatIor; e.coat[3] = d.bumpSlope;
         e.sheen[0] = d.sheen; e.sheen[1] = d.sheenRoughness; e.sheen[2] = d.anisotropy; e.sheen[3] = d.anisotropyRotation;
         for (int k = 0; k < 3; ++k) { e.coatTint[k] = d.coatTint[k]; e.sheenTint[k] = d.sheenTint[k]; }
         e.coatTint[3] = e.sheenTint[3] = 0.0f;
@@ -3582,8 +3640,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     // outside a light's frustum leaves that light's maps as they are)
     std::vector<uint64_t> casterKeys, layerKeys;
     std::vector<const DrawItem*> inLight;
-    if (plan.layers) { casterKeys.reserve(opaque.size()); for (const DrawItem* d : opaque) casterKeys.push_back(CasterKey(*d)); }
-    for (int i = 0; i < plan.layers; ++i) {
+    if (plan.flat + plan.point) { casterKeys.reserve(opaque.size()); for (const DrawItem* d : opaque) casterKeys.push_back(CasterKey(*d)); }
+    for (int i = 0; i < kShadowLayers; ++i) {
+        if (i < kFlatLayers ? i >= plan.flat : i - kFlatLayers >= plan.point) continue;
         inLight.clear(); layerKeys.clear();
         for (size_t k = 0; k < opaque.size(); ++k) {
             if (!casterKeys[k] || !MayShow(plan.world[i], *opaque[k])) continue;
@@ -3597,7 +3656,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         ++drawnLayers;
         S.shadowDraws += inLight.size();
         S.shadowCulled += opaque.size() - inLight.size();
-        BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], kShadowSize, kShadowSize, &far_, 1);
+        const uint32_t side = uint32_t(i < kFlatLayers ? kShadowSize : S.pointSize);
+        BeginPass(t.cmd, S.depthPass, S.shadowFramebuffer[i], side, side, &far_, 1);
         DrawDepth(t.cmd, inLight, plan.world[i], S.shadowPipeline);
         if (AnyMasked(inLight)) DrawDepth(t.cmd, inLight, plan.world[i], S.shadowMaskPipeline, true);
         vkCmdEndRenderPass(t.cmd);
@@ -3740,7 +3800,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
                 pc.color[3] = -(1.0f + (bumped ? 1.0f : 0.0f) + ((f.invertNormalY != 0) != (d.invertGreen != 0) ? 2.0f : 0.0f) + (deep ? 4.0f : 0.0f));
                 pc.normal[0][3] = d.roughness; pc.normal[1][3] = d.metallic; pc.normal[2][3] = d.heightScale;
             } else {
-                const float mode = d.color[3] <= 0.5f ? 0.0f : !bumped ? 1.0f : (f.invertNormalY != 0) != (d.invertGreen != 0) ? 3.0f : 2.0f;
+                const float mode = d.color[3] <= 0.5f ? 0.0f : !bumped ? 1.0f : !d.bakedNormals && (f.invertNormalY != 0) != (d.invertGreen != 0) ? 3.0f : 2.0f;
                 const float exponent = d.shininess < 0.0f ? 0.0f : d.shininess > 1000.0f ? 1000.0f : std::floor(d.shininess);
                 pc.color[3] = mode + 4.0f * exponent;
                 for (int c = 0; c < 3; ++c) pc.normal[c][3] = d.specular[c];
@@ -4385,7 +4445,9 @@ void InteropShutdown() {
         DestroyTexture(S.black);
         DestroyTexture(S.background);
         for (VkPipeline p : {S.depthPipeline, S.shadowPipeline, S.depthMaskPipeline, S.shadowMaskPipeline, S.occlusionPipeline, S.blurPipeline, S.finalPipeline}) if (p) vkDestroyPipeline(S.device, p, nullptr);
-        for (int i = 0; i < kShadowLayers; ++i) { if (S.shadowFramebuffer[i]) vkDestroyFramebuffer(S.device, S.shadowFramebuffer[i], nullptr); if (S.shadowLayer[i]) vkDestroyImageView(S.device, S.shadowLayer[i], nullptr); }
+        DestroyShadowLayers(S.pointShadowMaps, kFlatLayers, (std::max)(S.pointLayers, 2));
+        S.pointLayers = 0; S.pointSize = 1;
+        for (int i = 0; i < kFlatLayers; ++i) { if (S.shadowFramebuffer[i]) vkDestroyFramebuffer(S.device, S.shadowFramebuffer[i], nullptr); if (S.shadowLayer[i]) vkDestroyImageView(S.device, S.shadowLayer[i], nullptr); }
         DestroyImage(S.shadowMaps);
         for (VkRenderPass p : {S.depthPass, S.occlusionPass, S.meshPass}) if (p) vkDestroyRenderPass(S.device, p, nullptr);
         if (S.postPipelineLayout) vkDestroyPipelineLayout(S.device, S.postPipelineLayout, nullptr);

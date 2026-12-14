@@ -1016,7 +1016,19 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
     shadowed("a point light casts a shadow");
     f.lights[0] = SceneLight{2, {0.5f, 0.5f, 0.5f}, {0.9f, 0, 1.5f}, {-0.5145f, 0, -0.8575f}, 0.4f};
     shadowed("a spot light casts a shadow");
-    f.lights[0] = SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0};
+    {   // several point lights (their maps are an array of their own, made again as their number changes) beside a spot light
+        const SceneLight right{0, {0.4f, 0.4f, 0.4f}, {0.9f, 0, 1.5f}, {0, 0, -1}, 0}, left{0, {0.4f, 0.4f, 0.4f}, {-0.9f, 0, 1.5f}, {0, 0, -1}, 0};
+        const SceneLight above{2, {0.2f, 0.2f, 0.2f}, {0.0f, 0.9f, 1.5f}, {0.0f, -0.5145f, -0.8575f}, 0.4f};
+        f.lights = {above, right, left};
+        f.shadowLights = 0; draw(scene);
+        const Px litRight = at(-0.5f, 0.0f), litLeft = at(0.5f, 0.0f), litOpen = at(0.75f, -0.75f);
+        f.shadowLights = 3; draw(scene);
+        Check(at(-0.5f, 0.0f).c[0] + 20 < litRight.c[0] && at(0.5f, 0.0f).c[0] + 20 < litLeft.c[0], "two point lights both cast shadows");
+        Check(abs(int(at(0.75f, -0.75f).c[0]) - int(litOpen.c[0])) <= 3, "and leave the open floor lit");
+        f.lights = {right}; f.shadowLights = 1;
+        shadowed("one point light again casts its shadow");
+    }
+    f.lights = {SceneLight{1, {0.5f, 0.5f, 0.5f}, {0, 0, 0}, {-0.6f, 0, -0.8f}, 0}};
     DrawItem physical = Item(50, 255, 255, 255); physical.pbr = 1; physical.roughness = 1.0f;
     draw({physical, scene[1]});
     Check(at(-0.5f, 0.0f).c[0] + 40 < at(0.6f, 0.0f).c[0], "PBR materials receive shadows too");

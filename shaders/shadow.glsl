@@ -1,5 +1,7 @@
-// Shadow maps (after ISX's realtime display): one layer for a spot or infinite light, six for a point light.
+// Shadow maps (after ISX's realtime display): one layer for a spot or infinite light, six for a point light, those in an array of
+// their own whose layers are numbered on from the other's eight.
 layout(set = 1, binding = 4) uniform sampler2DArrayShadow shadowMaps;
+layout(set = 1, binding = 14) uniform sampler2DArrayShadow pointShadowMaps;
 #if defined(RAY_TRACED) || defined(RAY_SHADOWS)
 float tracedShadow(int i, vec3 p, vec3 n);   // (rt.glsl) a light shadowed by rays instead of maps
 #endif
@@ -27,7 +29,8 @@ float shadowOf(int i, vec3 p, vec3 n) {
     float sum = 0.0;
     for (int k = 0; k < 12; ++k) {
         const float a = float(k) * 2.399963 + angle, r = sqrt((float(k) + 0.5) / 12.0) * spread;
-        sum += texture(shadowMaps, vec4(at.xy + vec2(cos(a), sin(a)) * r, float(layer), at.z - 0.0006));
+        const vec2 uv = at.xy + vec2(cos(a), sin(a)) * r;
+        sum += layer < 8 ? texture(shadowMaps, vec4(uv, float(layer), at.z - 0.0006)) : texture(pointShadowMaps, vec4(uv, float(layer - 8), at.z - 0.0006));
     }
     return mix(1.0, sum / 12.0, scene.shadowing.y);
 }

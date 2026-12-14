@@ -180,7 +180,7 @@ bool shadowBlocked(vec3 from, vec3 direction, float farthest, float chance) {
             const uint v = indices.i[first + uint(k)] * 8u;
             uv += weight[k] * vec2(vertices.v[v + 6u], vertices.v[v + 7u]);
         }
-        const vec4 t = textureLod(maps[nonuniformEXT(uint(s.cutout.w + 0.5))], uv * s.tile.xy + s.tile.zw, 0.0);
+        const vec4 t = textureLod(maps[nonuniformEXT(uint(s.cutout.w + 0.5))], (s.color.w > 1.5 ? uv * s.tile.xy + s.tile.zw : uv), 0.0);   // (a plain material's alpha has its tiling baked in)
         const float alpha = clamp(s.cutout.y * (s.cutout.z > 0.5 ? (t.r + t.g + t.b) / 3.0 : t.a), 0.0, 1.0);
         if (alpha >= (s.cutout.x < 0.0 ? max(chance, 1e-3) : s.cutout.x)) rayQueryConfirmIntersectionEXT(query);
     }

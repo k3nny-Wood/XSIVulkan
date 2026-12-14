@@ -315,8 +315,10 @@ void main() {
     const float flags = -pc.color.a - 1.0;
     const float mode = physical ? 0.0 : mod(pc.color.a, 4.0), exponent = physical ? 0.0 : floor(pc.color.a / 4.0);
     const vec3 specular = vec3(pc.n0.w, pc.n1.w, pc.n2.w);
+    // a plain material's colour picture lies on the UVs by its tiling (the other maps have theirs baked in)
+    const vec2 paintUV = vUV * extras[vItem].tile.xy + extras[vItem].tile.zw;
     if (!physical && mode <= 0.5) {   // constant materials
-        oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb, 1.0);
+        oColor = vec4(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb, 1.0);
         if (scene.debug.x > 0.5) {
             const float screenAo = scene.effects.x > 0.5 ? texture(occlusionMap, gl_FragCoord.xy / scene.info.xy).r : 1.0;
             debugView(oColor.rgb, n, 1.0, screenAo, uvSpan);
@@ -329,7 +331,7 @@ void main() {
     if (dot(face, toEye) < 0.0) face = -face;
     gFace = dot(face, face) > 0.0 ? normalize(face) : toEye;
     const bool front = dot(n, face) >= 0.0;   // false: the inside of a surface is seen
-    seeThrough = physical && (extras[vItem].glass.x > 0.0 || extras[vItem].glass.z > 1.5);
+    seeThrough = (physical && extras[vItem].glass.x > 0.0) || extras[vItem].glass.z > 1.5;
     if (dot(n, face) < 0.0) n = -n;        // two sided
     vec3 t, b;
     tangents(n, p, t, b);
@@ -409,10 +411,33 @@ void main() {
         }
         return;
     }
-    if (mode > 1.5) n = tilt(n, t, b, texture(normalMap, vUV).xyz * 2.0 - 1.0, mode > 2.5);
-    oNormal = vec4(n, 0.0);
+    // a plain material's transparency: cut out (mode 1) or mixed with what is behind by the last pass (2)
+    const float alphaMode = extras[vItem].glass.z;
+    const float alpha = alphaMode > 0.5 ? clamp(extras[vItem].maps.w * texture(alphaMap, vUV).a, 0.0, 1.0) : 1.0;
+    if (alphaMode > 0.5 && alphaMode < 1.5 && alpha < extras[vItem].glass.w) discard;
+    const float steepest = extras[vItem].coat.w;   // above 0: a Bumpmap shader's height slopes per UV; below: see under
+    const vec3 unbumped = n;
+    if (mode > 1.5 && (steepest == 0.0 || steepest < -2.5)) {
+        const vec3 mapped = tilt(n, t, b, texture(normalMap, vUV).xyz * 2.0 - 1.0, mode > 2.5);
+        n = steepest < 0.0 ? normalize(n + mapped) : mapped;   // (-3: the shader's bump input adds it)
+    }
+    if (mode > 1.5 && steepest > 0.0) {   // made slopes in the world: a UV unit is `area / length(t)` long along u
+        const float area = abs(dot(cross(dFdx(p), dFdy(p)), n));
+        if (area > 0.0 && dot(t, t) > 0.0 && dot(b, b) > 0.0) {
+            const vec2 slope = (texture(normalMap, vUV).xy * 2.0 - 1.0) * steepest * vec2(length(t), length(b)) / area;
+            n = normalize(n - normalize(t) * slope.x - normalize(b) * slope.y);
+        }
+    }
+    const bool asColour = steepest < 0.0 && steepest > -2.5;
+    if (mode > 1.5 && asColour) {   // a picture in a bump port: its colour is a world direction (XSI's renderer)
+        // -1: it is the normal; -2: it is added to the normal. Black as the normal: turned away, so no light (and no NaN).
+        const vec3 d = transpose(mat3(scene.inverseView)) * texture(normalMap, vUV).rgb;
+        n = normalize(steepest > -1.5 ? d - 1e-5 * unbumped : n + d);
+    }
+    // (such normals can point anywhere: the screen space effects keep the surface's own)
+    oNormal = vec4(asColour ? unbumped : n, 0.0);
     // (a Phong exponent as a roughness: the usual match of Blinn-Phong to GGX)
-    if (debugView(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb, n, sqrt(2.0 / (exponent + 2.0)), occlusion, uvSpan)) return;
+    if (debugView(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb, n, sqrt(2.0 / (exponent + 2.0)), occlusion, uvSpan)) return;
     vec3 light, shine = vec3(0.0);
     // the environment, when there is one, replaces the fixed ambient level
     const vec3 ambient = scene.environment.x > 0.5 ? toScreen(clamp(irradiance(n), 0.0, 1.0)) : vec3(kAmbient);
@@ -440,5 +465,10 @@ void main() {
         }
         light += toScreen(clamp(measured, 0.0, 1.0));
     }
-    oColor = vec4(texture(baseMap, vUV).rgb * pc.color.rgb * vColour.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);
+    oColor = vec4(texture(baseMap, paintUV).rgb * pc.color.rgb * vColour.rgb * light + specular * texture(specularMap, vUV).rgb * shine, 1.0);
+    if (seeThrough) {
+        oColor.rgb = clamp(oColor.rgb, 0.0, 1.0);
+        oScatterColour = vec4(1.0, 1.0, 1.0, 1.0 - alpha);
+        oNormal = vec4(n, 1.0);
+    }
 }

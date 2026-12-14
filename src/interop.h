@@ -22,6 +22,10 @@ struct SceneLight {        // world space
     float axisU[3], axisV[3];   // area: half of each side; the light leaves along `direction`
     float area;            // area: the size of the glowing surface in world units
     float spreadTan, spreadScale;   // area lights sending light into less than the half space; scale 0: all of it
+    // The light shader's Light Falloff, for plain point and spot lights: 0 none, 1 linear (full to `falloffStart`,
+    // nothing from `falloffEnd`), 2 light exponent ((1 + distance - start)^-exponent, nothing past `falloffEnd`)
+    int falloff;
+    float falloffStart, falloffEnd, falloffExponent;
 };
 
 namespace fx { struct Graph; }
@@ -57,7 +61,7 @@ struct ViewFrame {
     int showBackground;    // draw the environment behind everything (perspective views only)
     float backgroundBlur;  // 0 sharp .. 1
     // effects, all off when zero
-    int shadowLights;      // how many lights cast shadows, in order (a point light takes six of the eight maps)
+    int shadowLights;      // how many lights cast shadows, in order (a point light takes six maps of its own set)
     float shadowSoftness, shadowStrength;   // filter radius in map texels; 0..1
     // 1: the shadow casting lights are shadowed by rays (where the GPU has ray queries) instead of shadow maps, soft by the light's
     // size: rays to each light per pixel, aimed at points spread over it, and the size in degrees of a light that has none of its
@@ -136,6 +140,11 @@ struct DrawItem {
     float heightScale;      // depth faked by shifting UVs; in UV units, 0 = off
     uint32_t roughnessMap, metallicMap, aoMap, heightMap;   // height: white is the surface, black the deepest
     int invertGreen;        // this material's normal map has its green channel the other way (with ViewFrame::invertNormalY)
+    bool bakedNormals;      // the normal map was made here from a bump picture: neither of the two applies
+    // below 0, not slopes: -1 a picture whose colour is the normal (a world direction), -2 the same added to the
+    // normal, -3 an ordinary normal map whose normal is added to the surface's
+    float bumpSlope;        // plain materials; above 0: the normal map holds height slopes per UV (red along u, green
+                            // along v), this much at full, to be divided by the world length of a UV unit
     // PBR only:
     float subsurface;       // 0..1: how much of the diffuse light goes under the surface
     float subsurfaceColor[3];    // linear; red below 0: the surface colour, and `subsurface` is the share of the light that scatters

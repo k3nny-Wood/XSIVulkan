@@ -225,6 +225,15 @@ void glass(vec2 uv, float depth) {
     const bool front = normal.a > 0.0;
     const float eta = front ? 1.0 / ior : ior;
     const float fresnel = ior < 1.0001 ? 0.0 : f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);   // an index of 1 is alpha blending: no reflection of its own
+    const vec4 own = textureLod(glassLitMap, uv, 0.0);
+    if (own.a < 1.5) {   // a plain material: mixed with what is straight behind, in the colours shown, as XSI's renderer does
+        const vec4 behind = throughScreen(p, -v, 0.0);
+        const vec3 back = max(behind.rgb, vec3(0.0)) * scene.exposure.x;
+        const vec3 shown = clamp(textureLod(litMap, uv, 0.0).a < 1.5 ? toScreen(back) : toScreen(filmic(back)), 0.0, 1.0);
+        const float cover = clamp(1.0 - tint.a * (1.0 - behind.a), 0.005, 1.0);
+        leaveShown((own.rgb * (1.0 - tint.a) + shown * tint.a * behind.a) / cover, cover);
+        return;
+    }
     const vec3 passes = tint.a * (1.0 - fresnel) * tint.rgb;   // the share of what is behind that comes through
     const vec3 seen = mirrored(p, n, v, roughness);
     vec4 behind = vec4(0.0);

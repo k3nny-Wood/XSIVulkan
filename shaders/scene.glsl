@@ -15,8 +15,8 @@ layout(std140, set = 1, binding = 0) uniform Scene {
     vec4 shadowing;     // softness in texels, strength, map size; w: 1 when post effects follow
     vec4 harmonics[9];
     Light lights[16];
-    mat4 shadows[8];    // view space -> a shadow map's clip space
-    vec4 shadowInfo[8]; // x: size of a texel in world units (1: at distance one), y: 1 when it grows with distance
+    mat4 shadows[56];    // view space -> a shadow map's clip space
+    vec4 shadowInfo[56]; // x: size of a texel in world units (1: at distance one), y: 1 when it grows with distance
     mat4 view;
     vec4 trace;         // bounce light on, ray traced reflections on, rays per pixel for each
     vec4 trace2;        // x: bounce light strength
@@ -184,6 +184,12 @@ vec3 towardsLight(int i, vec3 p, out float reach) {
     if (type == 2) {   // a soft rim over the outer part of the cone, however narrow it is
         const float edge = light.directionCone.w;
         reach = smoothstep(edge, edge + max((1.0 - edge) * (physical ? light.shape.y : 0.15), 1e-5), dot(-l, light.directionCone.xyz));
+    }
+    // Softimage's own Light Falloff (axisU: mode, start, end, exponent), as its renderer does it
+    if (!physical && placed && light.axisU.x > 0.5) {
+        const float far = length(to), start = light.axisU.y, end = light.axisU.z;
+        if (light.axisU.x < 1.5) reach *= clamp((end - far) / max(end - start, 1e-5), 0.0, 1.0);
+        else reach *= far > end ? 0.0 : pow(1.0 + max(far - start, 0.0), -light.axisU.w);
     }
     if (physical && placed) {
         const float shaped = reach;

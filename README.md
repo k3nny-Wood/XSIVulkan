@@ -194,8 +194,10 @@ outline, shadows, occlusion and reflections follow the relief.
 `Application.XsiVkEffectsSettings()` adds and opens the settings on the scene root. All are on by default except the
 ground shadow and shadows by rays.
 
-- **Shadows:** shadow maps for the first lights (a point light uses six of the eight maps), soft edges, and an optional
-  ground shadow that darkens the background or HDR picture below the scene.
+- **Shadows:** shadow maps for the first lights, up to eight of them (**Lights casting shadows**): spot, area and infinite
+  lights have eight maps at 2048, point lights a set of their own, six maps each (2048 for one point light, 1024 for
+  more: up to 192 MB at eight). Soft edges, and an optional ground shadow that darkens the background or HDR picture below
+  the scene.
   A map is drawn again only when its light or an object that casts into it changes, so orbiting a still scene costs no
   shadow drawing.
 - **Shadows by rays** (off by default; needs ray tracing): the lights that cast shadows are shadowed by rays against
@@ -207,7 +209,7 @@ ground shadow and shadows by rays.
   temporal anti-aliasing average them into a smooth soft edge; without either, a soft edge is grainy. Rays stop at
   the first thing in the way. Alpha masked surfaces are cut out as in the maps, alpha blended ones let their share of
   the light through (on average) instead of casting no shadow, and glass still casts none. These lights draw no maps,
-  so a point light no longer takes six of the eight, and get no contact shadows (the rays find those). The ground
+  so a point light costs no more than another, and get no contact shadows (the rays find those). The ground
   shadow and volumes trace them too (one ray per light at each step through a volume). Off by default: a still
   scene's maps are kept and cost nothing while the camera orbits, whereas the rays cost every frame (about one ray per
   light per pixel), so it is a trade of speed for quality except where objects or lights keep moving and the maps are
@@ -263,7 +265,7 @@ ground shadow and shadows by rays.
   is that much darker everywhere it reaches, so where very many overlap, lower it (or switch culling off) if they look
   darker than without culling. Lights without falloff (Softimage's own lights outside Match Cycles, infinite lights) reach
   everywhere and are taken by every pixel, so culling only speeds up scenes of lights with falloff. Shadow maps still go
-  to the first lights that cast shadows (eight maps); the rest light without shadows. Volumes take the first four lights
+  to the first lights that cast shadows (**Lights casting shadows**, eight at most); the rest light without shadows. Volumes take the first four lights
   that may reach the pixel. Bounce light and traced reflections light what they hit with every light (with the same
   falloff cut-off), one shadow ray each, so a thousand lights there are slow. Off: every pixel takes every light.
 
@@ -456,7 +458,10 @@ pixel with Softimage's renderer). As in Softimage, an instance shows what is vis
 it in the instances too, while **Instance Master Hidden** hides only the model's own object. A selected instance shows
 its wireframe. Materials are the model's.
 
-Not covered: lights belonging to a model do not light from its instances, visibility overrides set on an instance apart
+A model's lights shine from each of its instances too, turned and placed with it (hiding the instance switches them off).
+They count towards the scene's lights and the shadow-casting ones like any other light.
+
+Not covered: visibility overrides set on an instance apart
 from hiding the whole instance, the view menu's Instances switch, and geometry other than polygon meshes.
 
 ## Megascans (Quixel Bridge)
@@ -515,8 +520,32 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
 ## Current limits
 
 - Materials come from XSI's own OpenGL translation of each one (what its Textured view uses): diffuse colour or the
-  current image, per polygon cluster, with that material's current UVs. No
-  reflectivity setting, transparency or bump (height) maps yet; no procedural textures or UV tiling settings.
+  current image, per polygon cluster, with that material's current UVs. No reflectivity setting. The Constant shader
+  takes no light.
+- **Texture shaders** wired into a surface's diffuse (or colour) input: the tiling they all have (repeats, alternate,
+  min and max) as Softimage's renderer applies it, for the Image shader and for these procedural textures:
+  Checkerboard, Grid and Gradient are worked out as the renderer does them; Cell, Cloud, Flagstone, Fractal, Marble,
+  Rock, Vein and Wood are look-alikes (the same colours, settings and feature size on another noise, so the pattern
+  differs from the render). Ripple, Snow, Terrain and Fabric are not shown, nor is a texture reached through mixers or
+  other nodes. Tiled pictures used for bump, normals or transparency follow their tiling too. UVs outside 0..1 repeat
+  the picture here; the renderer leaves them black.
+- **Transparency** of Phong, Lambert, Blinn and Strauss shaders, as a value or a picture (with its scale, invert and
+  use-alpha settings), mixed over what is behind as the renderer does it: one layer of blended surfaces; a picture of
+  plain holes is cut out instead and casts their shadows, other see-through surfaces cast none. The index of
+  refraction is not followed.
+- **Bump maps** from a picture: the **Bumpmap** shader (strength by `scale`, in world units) and an Image shader's
+  own **Bump** option (by `factor` and `step`, in UVs), matched against Softimage's renderer (at strong factors on rounded
+  shapes the Image shader's own bump comes out stronger here than there). Not the Bumpmap
+  Generator node or procedural height textures. A normal map on the same material takes precedence. A picture used
+  only for bump, transparency or normals is not painted on the surface.
+- A picture wired **straight into a bump port**, with no bump node, is read as Softimage's renderer reads it: its
+  colour is a direction in world space (red, green, blue as x, y, z). In the material's Bump Map port it takes the
+  place of the normal; in the shader's bump input it is added to it.
+- **Normal map nodes** (XSINormalMap2/3) on either of those two ports; the bump input adds the map's normal to the
+  surface's, as the renderer does. The viewport works out tangents from the UVs, so it needs no tangent property.
+  It always reads the map as an ordinary tangent-space normal map. Softimage's renderer does so only with the node's
+  **Unbiased Tangents** and **Unbiased Normal Map** boxes off; with them on (the default) its result is skewed, and
+  the viewport does not copy that.
 - Pictures are shown at their full size. Plain JPEG, PNG and BMP files are read from disk, several at once, which is
   much faster than going through Softimage; other file types, image sequences and clips with edits (crop, flip, colour
   correction and the like) are read through Softimage. Painting that has not been saved to the file does not show.
@@ -526,7 +555,9 @@ one of the `Isolate...` commands (if a menu entry runs none) is not noticed unti
   read (a cycNormalMap's Strength and the Vulkan PBR node's Normal scale are). `Application.XsiVkFlipNormals()` turns the green channel over.
 - Phong highlights for Phong and Blinn materials: XSI's specular colour and decay, or an image wired to the surface
   shader's `specular` input; the shader's "Enable Specular" switch is honoured.
-- Up to 1024 scene lights (point, infinite, spot) with their colour and spot cone, a fixed ambient, no falloff; a
+- Up to 1024 scene lights (point, infinite, spot) with their colour, spot cone and **Light Falloff** (linear or light
+  exponent, from Start to End, as Softimage's renderer does it; with Match Cycles, lights fall off as in Cycles
+  instead), a fixed ambient; a
   headlight when the scene has none. Past 16, see [Many lights](#shadows-occlusion-reflections-and-bounce-light).
 - Without bounce light the environment reaches surfaces even where they are hidden from the sky.
 - Visibility is read from each object's visibility property; hiding by scene layer may not be honoured.
