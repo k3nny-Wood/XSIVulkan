@@ -366,6 +366,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"RayReflections", L"Ray traced reflections", true);
     whole(L"ReflectionRays", L"Rays per rough pixel", 4, 1, 32);
     flag(L"SmoothReflections", L"Smooth rough reflections", true);
+    flag(L"HalfReflections", L"Rough reflections at half resolution (faster)", true);
     flag(L"ScreenReflections", L"Screen space reflections", true);
     flag(L"Refraction", L"Refraction", true);
     flag(L"RayRefraction", L"Ray traced refraction", true);
@@ -409,7 +410,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_DefineLayout(CRef& in_context) {
     group(L"Ambient occlusion", {L"AO", L"AORadius", L"AOStrength", L"AODirect"});
     group(L"Bounce light (ray traced)", {L"BounceLight", L"BounceRays", L"BounceStrength", L"BounceDenoise"});
     group(L"Shadows from the HDR (ray traced)", {L"SkyShadows", L"SkyShadowLights"});
-    group(L"Reflections", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"ScreenReflections"});
+    group(L"Reflections", {L"RayReflections", L"ReflectionRays", L"SmoothReflections", L"HalfReflections", L"ScreenReflections"});
     group(L"Refraction (glass, transmission)", {L"Refraction", L"RayRefraction", L"RefractionRays"});
     group(L"Vertex colours (multiply the surface colour; not on displaced meshes)", {L"VertexColours"});
     group(L"Volumes (a mesh whose material has a Principled Volume; display only)", {L"Volumes", L"VolumeSteps", L"VolumeResolution"});

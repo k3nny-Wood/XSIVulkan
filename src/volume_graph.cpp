@@ -325,6 +325,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth);
 float F(const Ctx& c, const Input& in, int depth) {
     const Vec v = Eval(c, in, depth);
     if (in.node >= 0 && in.output == "color") return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z;
+    if (in.node >= 0 && in.output == "vector") return (v.x + v.y + v.z) / 3.0f;   // a vector wired to a number is averaged
     return v.x;
 }
 
@@ -390,6 +391,83 @@ float MathValue(int op, float a, float b, float c) {
 }
 
 bool Is(const std::string& s, const char* what) { return s == what; }
+
+enum VectorOp { VAdd = 1, VSubtract, VMultiply, VDivide, VMultiplyAdd, VCross, VProject, VReflect, VRefract, VFaceforward, VDot, VDistance_, VLength, VScale, VNormalize,
+                VSnap, VFloor, VCeil, VModulo, VFraction, VAbsolute, VMinimum, VMaximum, VWrap, VSine, VCosine, VTangent };
+const struct { const char* name; int op; } kVectorMath[] = {
+    {"add", VAdd}, {"subtract", VSubtract}, {"multiply", VMultiply}, {"divide", VDivide}, {"multiply_add", VMultiplyAdd}, {"cross_product", VCross}, {"project", VProject}, {"reflect", VReflect},
+    {"refract", VRefract}, {"faceforward", VFaceforward}, {"dot_product", VDot}, {"distance", VDistance_}, {"length", VLength}, {"scale", VScale}, {"normalize", VNormalize}, {"snap", VSnap},
+    {"floor", VFloor}, {"ceil", VCeil}, {"modulo", VModulo}, {"fraction", VFraction}, {"absolute", VAbsolute}, {"minimum", VMinimum}, {"maximum", VMaximum}, {"wrap", VWrap},
+    {"sine", VSine}, {"cosine", VCosine}, {"tangent", VTangent}};
+
+template <class F1> Vec Each(Vec a, F1 f) { return {f(a.x), f(a.y), f(a.z)}; }
+template <class F2> Vec Each(Vec a, Vec b, F2 f) { return {f(a.x, b.x), f(a.y, b.y), f(a.z, b.z)}; }
+
+// a Vector Math node; `value`: which of its two outputs is asked for
+Vec VectorValue(int op, Vec a, Vec b, Vec c, float scale) {
+    auto safe = [](float x, float y) { return y != 0.0f ? x / y : 0.0f; };
+    switch (op) {
+    case VAdd: return {a.x + b.x, a.y + b.y, a.z + b.z};
+    case VSubtract: return Sub(a, b);
+    case VMultiply: return {a.x * b.x, a.y * b.y, a.z * b.z};
+    case VDivide: return Each(a, b, safe);
+    case VMultiplyAdd: return {a.x * b.x + c.x, a.y * b.y + c.y, a.z * b.z + c.z};
+    case VCross: return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+    case VProject: { const float l = Dot(b, b); return l != 0.0f ? Scaled(b, Dot(a, b) / l) : Vec{}; }
+    case VReflect: { const Vec n = NormalizedVec(b); return Sub(a, Scaled(n, 2.0f * Dot(n, a))); }
+    case VRefract: {
+        const Vec n = NormalizedVec(b);
+        const float d = Dot(n, a), k = 1.0f - scale * scale * (1.0f - d * d);
+        return k < 0.0f ? Vec{} : Sub(Scaled(a, scale), Scaled(n, scale * d + std::sqrt(k)));
+    }
+    case VFaceforward: return Dot(c, b) < 0.0f ? a : Scaled(a, -1.0f);
+    case VScale: return Scaled(a, scale);
+    case VNormalize: return NormalizedVec(a);
+    case VSnap: return Each(a, b, [&](float x, float y) { return std::floor(safe(x, y)) * y; });
+    case VFloor: return Each(a, [](float x) { return std::floor(x); });
+    case VCeil: return Each(a, [](float x) { return std::ceil(x); });
+    case VModulo: return Each(a, b, [](float x, float y) { return y != 0.0f ? std::fmod(x, y) : 0.0f; });
+    case VFraction: return Each(a, [](float x) { return x - std::floor(x); });
+    case VAbsolute: return Each(a, [](float x) { return std::fabs(x); });
+    case VMinimum: return Each(a, b, [](float x, float y) { return (std::min)(x, y); });
+    case VMaximum: return Each(a, b, [](float x, float y) { return (std::max)(x, y); });
+    case VWrap: return {WrapValue(a.x, b.x, c.x), WrapValue(a.y, b.y, c.y), WrapValue(a.z, b.z, c.z)};
+    case VSine: return Each(a, [](float x) { return std::sin(x); });
+    case VCosine: return Each(a, [](float x) { return std::cos(x); });
+    case VTangent: return Each(a, [](float x) { return std::tan(x); });
+    }
+    return {};
+}
+
+// Cycles' Hue Saturation Value node
+Vec HueSaturation(Vec colour, float hue, float saturation, float value, float factor) {
+    const float most = (std::max)({colour.x, colour.y, colour.z}), least = (std::min)({colour.x, colour.y, colour.z}), span = most - least;
+    float h = 0.0f, s = most != 0.0f ? span / most : 0.0f, v = most;
+    if (s != 0.0f) {
+        const float r = (most - colour.x) / span, g = (most - colour.y) / span, b = (most - colour.z) / span;
+        h = colour.x == most ? b - g : colour.y == most ? 2.0f + r - b : 4.0f + g - r;
+        h /= 6.0f;
+        if (h < 0.0f) h += 1.0f;
+    }
+    h += hue + 0.5f;
+    h -= std::floor(h);
+    s = std::clamp(s * saturation, 0.0f, 1.0f);
+    v *= value;
+    Vec rgb{v, v, v};
+    if (s != 0.0f) {
+        const float at = h * 6.0f, part = at - std::floor(at);
+        const float p = v * (1.0f - s), q = v * (1.0f - s * part), t = v * (1.0f - s * (1.0f - part));
+        switch (int(at) % 6) {
+        case 0: rgb = {v, t, p}; break;
+        case 1: rgb = {q, v, p}; break;
+        case 2: rgb = {p, v, t}; break;
+        case 3: rgb = {p, q, v}; break;
+        case 4: rgb = {t, p, v}; break;
+        default: rgb = {v, p, q}; break;
+        }
+    }
+    return {(std::max)(Mixf(colour.x, rgb.x, factor), 0.0f), (std::max)(Mixf(colour.y, rgb.y, factor), 0.0f), (std::max)(Mixf(colour.z, rgb.z, factor), 0.0f)};
+}
 
 Vec Eval(const Ctx& c, const Input& in, int depth) {
     if (in.node < 0 || in.node >= int(c.graph->nodes.size()) || depth > 32) return in.value;
@@ -652,6 +730,32 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         return colour;
     }
     case CombineXYZ: return {F(c, n.in[0], d), F(c, n.in[1], d), F(c, n.in[2], d)};
+    case VectorMath: {   // in: vector 1, vector 2, vector 3, scale
+        const Vec a = Eval(c, n.in[0], d), b = Eval(c, n.in[1], d), third = Eval(c, n.in[2], d);
+        if (in.output == "value") {
+            const float r = n.op == VDot ? Dot(a, b) : n.op == VDistance_ ? std::sqrt(Dot(Sub(a, b), Sub(a, b))) : n.op == VLength ? std::sqrt(Dot(a, a)) : 0.0f;
+            return {r, r, r};
+        }
+        return VectorValue(n.op, a, b, third, F(c, n.in[3], d));
+    }
+    case HueSat: return HueSaturation(Eval(c, n.in[4], d), F(c, n.in[0], d), F(c, n.in[1], d), F(c, n.in[2], d), F(c, n.in[3], d));   // in: hue, saturation, value, factor, colour
+    case Gamma: {   // in: colour, gamma
+        const float g = F(c, n.in[1], d);
+        return Each(Eval(c, n.in[0], d), [g](float x) { return g == 0.0f ? 1.0f : x > 0.0f ? std::pow(x, g) : x; });
+    }
+    case BrightContrast: {   // in: colour, brightness, contrast
+        const float bright = F(c, n.in[1], d), contrast = F(c, n.in[2], d), shift = bright - contrast * 0.5f;
+        return Each(Eval(c, n.in[0], d), [=](float x) { return (std::max)((1.0f + contrast) * x + shift, 0.0f); });
+    }
+    case Curves: {   // in: factor, colour
+        const float f = F(c, n.in[0], d);
+        const Vec v = Eval(c, n.in[1], d);
+        if (!n.curves || n.curves->last <= n.curves->first) return v;
+        const float from[3] = {v.x, v.y, v.z};
+        float out[3];
+        for (int i = 0; i < 3; ++i) out[i] = n.curves->curve[i].size() < 2 ? from[i] : Mixf(from[i], CurveAt(*n.curves, i, from[i]), f);
+        return {out[0], out[1], out[2]};
+    }
     case MixColor: {   // in: factor, a, b; p: the blend's number, clamp the factor, clamp the result (color_mix.h works it out)
         MixNode mix;
         mix.type = MixType(int(n.p[0]));
@@ -709,6 +813,9 @@ void Graph::Prepare() {
         if (n.kind == Math) {
             for (const auto& m : kMath) if (n.mode == m.name) n.op = m.op;
             if (!n.op) { notes.push_back("Math: '" + n.mode + "' is not worked out (taken as 0)"); }
+        } else if (n.kind == VectorMath) {
+            for (const auto& m : kVectorMath) if (n.mode == m.name) n.op = m.op;
+            if (!n.op) { notes.push_back("Vector Math: '" + n.mode + "' is not worked out (taken as 0)"); }
         } else if (n.kind == Gradient) {
             static const char* names[] = {"Linear", "Quadratic", "Easing", "Diagonal", "Radial", "Quadratic Sphere", "Spherical"};
             for (int i = 0; i < 7; ++i) if (n.mode == names[i]) n.op = i;

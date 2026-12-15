@@ -1908,6 +1908,23 @@ static void EffectChecks(unsigned fbo, BindFn bindF) {
         f.smoothReflections = 0; draw({polished, unseen});
         Check(abs(int(sharp.c[0]) - int(at(0.0f, farY).c[0])) <= 1, "a mirror is left as it is");
         polished.roughness = 0.4f;
+        {   // half resolution: the same brightness from a quarter of the rays; a mirror is traced at full resolution as before
+            f.halfReflections = 1; f.smoothReflections = 1;
+            float halfMean = 0.0f;
+            const float half = grain(halfMean);
+            printf("half resolution: grain %.2f (full %.2f), red %.0f (64 rays %.0f)\n", half, calm, halfMean, fineMean);
+            Check(half < raw * 0.6f, "half resolution reflections are smooth");
+            Check(fabsf(halfMean - fineMean) < 14.0f, "and as bright as at full resolution");
+            f.smoothReflections = 0;
+            float bareMean = 0.0f;
+            grain(bareMean);
+            Check(fabsf(bareMean - fineMean) < 14.0f, "without smoothing too");
+            polished.roughness = 0.05f; draw({polished, unseen});
+            const Px halved = at(0.0f, farY);
+            f.halfReflections = 0; draw({polished, unseen});
+            Check(abs(int(halved.c[0]) - int(at(0.0f, farY).c[0])) <= 1, "a mirror is the same at half resolution");
+            polished.roughness = 0.4f;
+        }
         {   // a still view averages its frames
             f.refineSamples = 64; f.reflectionRays = 2;
             float firstMean = 0.0f, lastMean = 0.0f;
@@ -2016,7 +2033,7 @@ static void StressChecks(unsigned fbo, BindFn bindF) {
     if (InteropHasRayTracing()) { f.rayShadows = 1; timed("  the same shadows by rays (1 ray a light)"); f.rayShadows = 0; }
     f.occlusion = 1; timed("+ ambient occlusion");
     f.reflections = 1; timed("+ screen space reflections");
-    if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.smoothReflections = 1; timed("+ reflection smoothing"); f.refineSamples = 64; timed("+ refinement"); f.refineSamples = 0; f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
+    if (InteropHasRayTracing()) { f.reflectionRays = 4; timed("+ ray traced reflections (4)"); f.smoothReflections = 1; timed("+ reflection smoothing"); f.halfReflections = 1; timed("  the same at half resolution"); f.halfReflections = 0; f.refineSamples = 64; timed("+ refinement"); f.refineSamples = 0; f.bounceRays = 4; timed("+ ray traced bounce light (4)"); }
     b.transmission = 1.0f; b.pbr = 1; b.roughness = 0.1f; f.refraction = 1; f.refractionRays = 0; timed("+ refraction (screen space)");
     if (InteropHasRayTracing()) { f.refractionRays = 4; timed("+ refraction, ray traced (4)"); }
     f.refraction = 0; b.transmission = 0; f.refractionRays = 0; f.post = PostEffects{}; f.post.antiAliasing = 1; timed("+ anti-aliasing");

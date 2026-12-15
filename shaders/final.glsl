@@ -305,17 +305,56 @@ float groundDarkness(vec3 p, vec3 up) {
     return total > 0.0 ? blocked / total * 0.75 : 0.0;
 }
 
+#ifndef REFLECT_ONLY
+// The reflection for this pixel from the half resolution picture: of the four traced pixels around it, those on the same
+// surface, facing the same way and about as rough. Where none is (a thin part, an edge) the pixel traces its own.
+vec3 fromHalf(vec3 p, vec3 n, vec3 v, float roughness) {
+    if (roughness < kSharp) return mirrored(p, n, v, roughness);
+    const ivec2 pixel = ivec2(gl_FragCoord.xy), size = (ivec2(scene.info.xy) + 1) / 2;
+    const vec2 grid = vec2(pixel - tracedAt(ivec2(0))) * 0.5, part = fract(grid);
+    const float wide = length(at(gl_FragCoord.xy / scene.info.xy + vec2(1.0 / scene.info.x, 0.0)) - p);   // about a pixel's size here
+    vec3 sum = vec3(0.0);
+    float weights = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        const ivec2 corner = ivec2(k & 1, k >> 1), h = clamp(ivec2(floor(grid)) + corner, ivec2(0), size - 1);
+        const vec4 value = texelFetch(reflectionMap, h, 0);
+        if (value.a <= 0.0) continue;
+        const ivec2 q = tracedAt(h);
+        const vec3 there = viewAt((vec2(q) + 0.5) / scene.info.xy, texelFetch(depthMap, q, 0).r);
+        const float off = abs(dot(there - p, n)) / max(wide, 1e-9);
+        const float facing = max(dot(n, normalize(texelFetch(normalsMap, q, 0).xyz)), 0.0);
+        const vec2 near = mix(1.0 - part, part, vec2(corner));
+        const float w = (near.x * near.y + 0.02) * exp(-off * 0.5 - abs(value.a - roughness) * 12.0) * pow(facing, 24.0);
+        sum += value.rgb * w;
+        weights += w;
+    }
+    return weights > 0.004 ? sum / weights : mirrored(p, n, v, roughness);
+}
+#endif
+
 void shadePixel() {
+#ifdef REFLECT_ONLY
+    const bool halved = scene.skyInfo.z > 1.5;
+    const vec2 uv = (halved ? vec2(tracedAt(ivec2(gl_FragCoord.xy))) + 0.5 : gl_FragCoord.xy) / scene.info.xy;
+#else
     const vec2 uv = gl_FragCoord.xy / scene.info.xy;
+#endif
     const vec4 lit = textureLod(litMap, uv, 0.0);
     const vec4 gloss = textureLod(reflectMap, uv, 0.0);
     const bool plain = lit.a < 1.5, reflective = !plain || max(gloss.r, max(gloss.g, gloss.b)) > 0.0;
 #ifdef REFLECT_ONLY
-    if (!reflective) { oColor = vec4(0.0); return; }
+    if (!reflective || (halved && gloss.a < kSharp)) { oColor = vec4(0.0); return; }
 #endif
     if (scene.trace2.y > 0.5) {
         const float front = textureLod(glassDepthMap, uv, 0.0).r;
-        if (front < 0.999999 && front <= textureLod(depthMap, uv, 0.0).r) { glass(uv, front); return; }
+        if (front < 0.999999 && front <= textureLod(depthMap, uv, 0.0).r) {
+#ifdef REFLECT_ONLY
+            oColor = vec4(0.0);   // the last pass works a see-through pixel out as a whole
+#else
+            glass(uv, front);
+#endif
+            return;
+        }
     }
     if (lit.a > 0.5) {   // a mesh
         oDepth = textureLod(hostDepthMap, uv, 0.0).r;
@@ -326,7 +365,7 @@ void shadePixel() {
 #ifdef REFLECT_ONLY
         oColor = vec4(mirrored(p, n, v, gloss.a), gloss.a);
 #else
-        const vec3 seen = scene.skyInfo.z > 0.5 ? texelFetch(reflectionMap, ivec2(gl_FragCoord.xy), 0).rgb : mirrored(p, n, v, gloss.a);
+        const vec3 seen = scene.skyInfo.z > 1.5 ? fromHalf(p, n, v, gloss.a) : scene.skyInfo.z > 0.5 ? texelFetch(reflectionMap, ivec2(gl_FragCoord.xy), 0).rgb : mirrored(p, n, v, gloss.a);
         // (a Softimage material is shown in its own colours, what it mirrors added to them)
         if (plain) leaveShown(lit.rgb + gloss.rgb * clamp(toScreen(max(seen, vec3(0.0)) * scene.exposure.x), 0.0, 1.0), 1.0);
         else leave((lit.rgb + gloss.rgb * seen) * scene.exposure.x, 1.0);

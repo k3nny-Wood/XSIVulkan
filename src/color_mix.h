@@ -41,6 +41,9 @@ struct MixNode {
 // A colour counts by its brightness where a number is wanted.
 float MixNumber(const float c[3]);
 
+// The value of a Curves node's curve of one channel at `at`.
+float CurveAt(const MixNode& n, int channel, float at);
+
 // The value at a place of the texture (u to the right, v upwards, both 0 to 1).
 void MixEvaluate(const MixInput& input, float u, float v, float out[3]);
 

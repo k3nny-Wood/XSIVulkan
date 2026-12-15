@@ -118,7 +118,8 @@ struct ViewFrame {
     float lightCutoff = 0.001f;
     // (fills what would be padding at the end. A frame holds a std::vector, so a copy no longer carries padding bytes, yet
     // Signature in interop.cpp hashes the frame's bytes: keep the struct free of padding; interop_test checks it)
-    int unusedPadding[2] = {0, 0};
+    int halfReflections = 0;   // traced reflections of rough surfaces at half resolution, then scaled up; mirrors stay at full
+    int unusedPadding[1] = {0};
 };
 
 // What a debug view shows (ViewFrame::debugView).

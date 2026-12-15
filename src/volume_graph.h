@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+struct MixNode;   // color_mix.h
+
 namespace volgraph {
 
 struct Vec { float x = 0, y = 0, z = 0; };
@@ -18,7 +20,7 @@ struct Input {
 };
 
 enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi,
-            Checker, Brick, Wave, Magic, CombineXYZ, MixColor };
+            Checker, Brick, Wave, Magic, CombineXYZ, MixColor, VectorMath, HueSat, Gamma, BrightContrast, Curves };
 
 struct Node {
     Kind kind = Constant;
@@ -30,6 +32,7 @@ struct Node {
     // Image: rgba bytes, bottom row first; mode is the extension (repeat, extend, clip, mirror); p[0]: 1 closest, p[1]: 1 colours are sRGB
     std::shared_ptr<const std::vector<uint8_t>> image;
     int imageWidth = 0, imageHeight = 0;
+    std::shared_ptr<const MixNode> curves;   // Curves: the sampled curves
 };
 
 struct Graph {

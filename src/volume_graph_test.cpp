@@ -1,5 +1,6 @@
 // Checks the density evaluator: Cycles' noise values (reference numbers from Cycles' own code), the nodes' arithmetic, the grid.
 #include "volume_graph.h"
+#include <array>
 #include <cmath>
 #include <chrono>
 #include <cstdio>
@@ -109,6 +110,36 @@ int main() {
         const auto t0 = std::chrono::steady_clock::now();
         Bake(n, lowc, size, 64, 64, 64, big);
         printf("bake 64^3 noise: %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+    {   // Vector Math, Hue Saturation and Gamma, as surfaces are painted
+        auto value = [](Node node, const char* output) {
+            Graph q;
+            q.nodes.push_back(node);
+            q.root = {0, output, {}};
+            q.Prepare();
+            const float at[3] = {0, 0, 0}, uv[2] = {0, 0};
+            std::array<float, 3> out{};
+            Surface(q, q.root, at, at, uv, false, out.data());
+            return out;
+        };
+        auto is = [](const std::array<float, 3>& v, float r, float g, float b) { return std::fabs(v[0] - r) < 1e-4f && std::fabs(v[1] - g) < 1e-4f && std::fabs(v[2] - b) < 1e-4f; };
+        Node v;
+        v.kind = VectorMath; v.mode = "cross_product"; v.in[0].value = {1, 0, 0}; v.in[1].value = {0, 1, 0}; v.in[3].value = {2, 2, 2};
+        Check(is(value(v, "vector"), 0, 0, 1), "vector cross product");
+        v.mode = "scale";
+        Check(is(value(v, "vector"), 2, 0, 0), "vector scale");
+        v.mode = "distance";
+        Check(std::fabs(value(v, "value")[0] - std::sqrt(2.0f)) < 1e-4f, "vector distance");
+        Node hsv;
+        hsv.kind = HueSat; hsv.in[0].value = {0.5f, 0, 0}; hsv.in[1].value = {1, 0, 0}; hsv.in[2].value = {1, 0, 0}; hsv.in[3].value = {1, 0, 0}; hsv.in[4].value = {0.8f, 0.2f, 0.1f};
+        Check(is(value(hsv, "color"), 0.8f, 0.2f, 0.1f), "a hue of one half changes nothing");
+        hsv.in[0].value = {0.5f + 1.0f / 3.0f, 0, 0};
+        Check(is(value(hsv, "color"), 0.1f, 0.8f, 0.2f), "a third of a turn takes red to green");
+        hsv.in[0].value = {0.5f, 0, 0}; hsv.in[1].value = {0, 0, 0}; hsv.in[2].value = {0.5f, 0, 0};
+        Check(is(value(hsv, "color"), 0.4f, 0.4f, 0.4f), "no saturation and half the value");
+        Node gamma;
+        gamma.kind = Gamma; gamma.in[0].value = {0.5f, 1.0f, 0.0f}; gamma.in[1].value = {2, 0, 0};
+        Check(is(value(gamma, "color"), 0.25f, 1.0f, 0.0f), "gamma");
     }
     printf(failures ? "volume graph test FAILED\n" : "volume graph test OK\n");
     return failures ? 1 : 0;

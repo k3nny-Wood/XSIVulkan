@@ -3197,10 +3197,10 @@ void RecordPost(Target& t, const ViewFrame& f, bool glass) {
 }
 
 // `source` replaces the post set (the bounce light blurs); `traced` adds the ray tracing set.
-void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebuffer framebuffer, VkPipeline pipeline, VkDescriptorSet source = VK_NULL_HANDLE, bool traced = false) {
+void FullScreen(VkCommandBuffer c, const Target& t, VkRenderPass pass, VkFramebuffer framebuffer, VkPipeline pipeline, VkDescriptorSet source = VK_NULL_HANDLE, bool traced = false, bool upperHalf = false) {   // upperHalf: half size, rounded up, in a full size image
     const VkClearValue clear[2] = {};
     const bool halved = pass == S.bouncePass;
-    BeginPass(c, pass, framebuffer, uint32_t(halved ? (std::max)(t.w / 2, 1) : t.w), uint32_t(halved ? (std::max)(t.h / 2, 1) : t.h), clear, pass == S.handoff[t.handoff].pass || pass == S.hdrPass ? 2u : 1u);
+    BeginPass(c, pass, framebuffer, uint32_t(upperHalf ? (t.w + 1) / 2 : halved ? (std::max)(t.w / 2, 1) : t.w), uint32_t(upperHalf ? (t.h + 1) / 2 : halved ? (std::max)(t.h / 2, 1) : t.h), clear, pass == S.handoff[t.handoff].pass || pass == S.hdrPass ? 2u : 1u);
     vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const VkDescriptorSet sets[3] = {source ? source : t.postSet, t.lightSet, t.raySet};
     vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, traced ? S.rayPipelineLayout : S.postPipelineLayout, 0, traced ? 3u : 2u, sets, 0, nullptr);
@@ -3497,8 +3497,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const bool glass = !clear_.empty(), bent = glass && S.rays && f.refractionRays > 0;
     lights.trace2[1] = glass ? 1.0f : 0.0f; lights.trace2[2] = bent ? 1.0f : 0.0f; lights.trace2[3] = float((std::min)((std::max)(f.refractionRays, 0), 16));
     const bool smoothed = mirrors && f.smoothReflections;
-    if (smoothed && !EnsureMirrored(t, err)) return false;
-    lights.skyInfo[2] = smoothed ? 1.0f : 0.0f;
+    const bool halfMirrored = mirrors && f.halfReflections;
+    const bool apart = smoothed || halfMirrored;   // the reflections are traced into an image of their own
+    if (apart && !EnsureMirrored(t, err)) return false;
+    lights.skyInfo[2] = halfMirrored ? 2.0f : smoothed ? 1.0f : 0.0f;
     // the bounce light's denoiser: each frame's traced light is added to what the view kept (written into its set after the
     // latest), then filtered across the picture. While a still view is refined its average takes over: from the view's second
     // still frame on, the denoised light gives way to the traced light blurred as it is without the denoiser, all of it by
@@ -3529,7 +3531,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     Sampled(t.lightSet, 2, S.environmentSampler, sky ? S.background.view : S.black.view, readable);
     Sampled(t.lightSet, 3, S.pointSampler, screen ? t.blurred.view : S.textures[0].view, readable);
     Sampled(t.lightSet, 5, S.environmentSampler, around ? t.bounce.view : S.textures[0].view, readable);
-    Sampled(t.lightSet, 8, S.pointSampler, smoothed ? t.mirrored[1].view : S.textures[0].view, readable);
+    Sampled(t.lightSet, 8, S.pointSampler, apart ? t.mirrored[smoothed ? 1 : 0].view : S.textures[0].view, readable);
     // the extra material values, one per item, found by the instance index
     std::vector<GpuExtra> extras((std::max)(items.size(), size_t(1)));
     bool scatters = false;
@@ -3894,10 +3896,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const VkDescriptorSet finished = scatters ? t.scatteredSet : VK_NULL_HANDLE;
     // (the ground shadow and the volumes find the shadows of lights shadowed by rays by rays too)
     const bool traced = rays && (mirrors || bent || (shadowRays && (f.groundShadow || !S.volumes.empty())));
-    if (rays && smoothed) {   // traced into an image, then filtered: 0 -> 1 -> 0 -> 1
-        FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[0], S.reflectPipeline, finished, true);
-        for (int i = 0; i < 3; ++i) FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[(i + 1) & 1], S.smoothPipeline[i], t.mirroredSet[i & 1]);
-        stamp("traced reflections, smoothing");
+    if (rays && apart) {   // traced into an image, then (smoothed) filtered: 0 -> 1 -> 0 -> 1
+        FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[0], S.reflectPipeline, finished, true, halfMirrored);
+        for (int i = 0; smoothed && i < 3; ++i) FullScreen(t.cmd, t, S.scatterPass, t.fbMirrored[(i + 1) & 1], S.smoothPipeline[i], t.mirroredSet[i & 1], false, halfMirrored);
+        stamp(halfMirrored ? "traced reflections at half resolution" : "traced reflections, smoothing");
     }
     const State::HandoffPasses& last = S.handoff[t.handoff];
     FullScreen(t.cmd, t, post ? S.hdrPass : last.pass, post ? t.fbHdr : t.framebuffer, traced ? (post ? S.tracedFinalHdrPipeline : last.tracedFinal) : (post ? S.finalHdrPipeline : last.final), finished, traced);
@@ -4268,7 +4270,7 @@ ViewFrame ForDebugView(const ViewFrame& f) {
     d.groundShadow = 0;
     d.reflections = 0;
     d.bounceRays = d.reflectionRays = d.skyShadows = d.refractionRays = 0;
-    d.smoothReflections = 0;
+    d.smoothReflections = d.halfReflections = 0;
     d.refraction = 0;
     d.showBackground = 0;
     return d;

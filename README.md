@@ -139,7 +139,12 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   texture with nothing on its Vector is read at the object's own coordinates, in object units, as Sycles renders it
   (its **Generated** output gives the same as **Object**); such a material gets a picture for each object. The mesh
   needs UVs, and detail is limited by the picture's size. Fresnel and Layer Weight count as their face-on value.
-- Not read: other texture coordinates than UVs, Object and Generated, bump, thin film, pictures on the coat, sheen and anisotropy inputs, images on other settings.
+- **Vector Math** (all its operations), **Hue Saturation Value**, **Gamma** and **RGB** are worked out in the same way,
+  as are Bright/Contrast and curve nodes inside such a chain.
+- **Bump** on a material's Normal input: its height is painted as slopes over the UVs, with Strength, Distance and
+  Invert, and chained Bump nodes are added up. A normal map on the Bump's own Normal input is kept. Very fine relief is
+  limited by the picture's size.
+- Not read: other texture coordinates than UVs, Object and Generated, thin film, pictures on the coat, sheen and anisotropy inputs, images on other settings.
   What cannot be followed in a tiled or blended setup is said in a line of its own in the script editor.
 - Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
   some of the light from the front leaves at the far side (so thin red parts look darker and bluer), and light falling
@@ -238,6 +243,11 @@ ground shadow and shadows by rays.
 - **Smooth rough reflections** (on by default): traced reflections on rough surfaces are blended with neighbouring
   pixels on the same surface, wider the rougher it is, which takes out their grain; mirrors stay sharp. Rough
   reflections lose some fine detail.
+- **Rough reflections at half resolution** (on by default): traced reflections are worked out for one pixel in four and
+  scaled up along the surface they lie on, so they do not bleed over edges. In a test scene their pass took half the time.
+  Surfaces with a roughness under 0.1 are mirrors and are still traced for every pixel, so a scene of mirrors gains
+  nothing. While the view moves, faint highlights in rough reflections can look a little more speckled; a still view
+  refines to the same picture as at full resolution.
 - **Refine when still** (on by default): while the camera, objects, lights and settings stay unchanged, the view keeps
   drawing and averages up to 64 frames, each with other rays and shifted by part of a pixel. Grain clears, the
   reflection smoothing fades out so rough reflections regain detail, and edges become smooth. Any change starts over.

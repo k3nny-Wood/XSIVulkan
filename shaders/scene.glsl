@@ -73,6 +73,15 @@ vec2 screenOf(vec3 p) {
     const vec4 c = scene.projection * vec4(p, 1.0);
     return c.xy / c.w * 0.5 + 0.5;
 }
+// Half resolution reflections (scene.skyInfo.z is 2): the full size pixel that the traced pixel h stands for, one of the
+// four it covers; while a still view is refined, another of them each frame. Surfaces smoother than kSharp are mirrors:
+// half resolution would show on them, so the last pass traces those itself.
+const float kSharp = 0.1;
+ivec2 tracedAt(ivec2 h) {
+    const int k = int(mod(scene.skyInfo.w, 4.0));
+    return min(h * 2 + ivec2(k == 1 || k == 2 ? 1 : 0, k == 1 || k == 3 ? 1 : 0), ivec2(scene.info.xy) - 1);
+}
+
 float stillNoise(vec2 pixel) { return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715)))); }
 // while a still view is refined each frame takes other samples (scene.skyInfo.w: which frame of the average this is)
 float noise(vec2 pixel) { return fract(stillNoise(pixel) + scene.skyInfo.w * 0.61803398875); }

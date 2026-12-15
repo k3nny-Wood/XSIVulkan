@@ -378,16 +378,24 @@ void shadeSurface() {
         const vec2 uvA = uv * extra.tile.xy + extra.tile.zw, dxA = dx * extra.tile.xy, dyA = dy * extra.tile.xy;
         const vec2 uvB = uv * extra.tileB.xy + extra.tileB.zw, dxB = dx * extra.tileB.xy, dyB = dy * extra.tileB.xy;
         const float where = extra.layers.x > 0.5 ? textureGrad(maskMap, uv * extra.tileMask.xy + extra.tileMask.zw, dx * extra.tileMask.xy, dy * extra.tileMask.xy).r : 0.0;
+        const vec3 surface = n;
         if (hasNormal) {
             vec3 m = textureGrad(normalMap, uvA, dxA, dyA).xyz * 2.0 - 1.0;
             m.xy *= sign(extra.tile.xy);   // a mirrored tiling leans the other way
-            if (extra.layers.z > 0.5) {
+            if (extra.layers.z > 0.5 && !(extra.coat.w > 0.0)) {   // (else normalMapB holds a Bump node's slopes)
                 vec3 above = textureGrad(normalMapB, uvB, dxB, dyB).xyz * 2.0 - 1.0;
                 above.xy *= sign(extra.tileB.xy);
                 m = mix(m, above, where);
             }
             m.xy *= extra.maps.y;
             n = tilt(n, t, b, m, invert);
+        }
+        if (extra.coat.w > 0.0) {   // a Cycles Bump node: its heights' slopes per UV, steepest at coat.w, over the normal map
+            const float area = abs(dot(cross(dFdx(p), dFdy(p)), surface));
+            if (area > 0.0 && dot(t, t) > 0.0 && dot(b, b) > 0.0) {
+                const vec2 slope = (textureGrad(normalMapB, uv, dx, dy).xy * 2.0 - 1.0) * extra.coat.w * vec2(length(t), length(b)) / area;
+                n = normalize(n - normalize(t) * slope.x - normalize(b) * slope.y);
+            }
         }
         const vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
         vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb * vColour.rgb, 0.0, 1.0));

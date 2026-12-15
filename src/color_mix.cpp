@@ -124,6 +124,8 @@ void Sample(const MixInput& in, float u, float v, float out[3]) {
 
 }  // namespace
 
+float CurveAt(const MixNode& n, int channel, float at) { return Lookup(n, channel, at); }
+
 float MixNumber(const float c[3]) { return c[0] == c[1] && c[1] == c[2] ? c[0] : 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
 
 void MixEvaluate(const MixInput& input, float u, float v, float out[3]) {

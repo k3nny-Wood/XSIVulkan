@@ -105,7 +105,7 @@ struct ParticleMaster { X3DObject root; std::vector<uint32_t> members; };
 // the particle's place in the cloud, and where it will be a little later (motion blur; `moves`: not where it is now)
 struct ParticleCopy { uint32_t master = 0; MATH::CMatrix4 local, later; bool moves = false; };
 
-struct PartPaint { std::string made; uint32_t texture[5] = {}; float strength = 0; };   // PaintSlot's order
+struct PartPaint { std::string made; uint32_t texture[6] = {}; float strength = 0, steepest = 0; };   // PaintSlot's order
 
 struct Entry {
     std::vector<PartPaint> painted;   // by part: the pictures of materials that are painted per object
@@ -224,7 +224,8 @@ struct VolumeSpec {
 // Inputs of a Cycles material that come from nodes worked out here (procedural textures, math, a turned Mapping, mixed
 // shaders): painted over the UVs, from the material alone when they depend on the UVs only, else for each object that
 // wears it, from where on the object each place of the UVs is.
-enum PaintSlot { PaintColour, PaintRoughness, PaintMetallic, PaintAlpha, PaintEmission, kPaintSlots };
+enum PaintSlot { PaintColour, PaintRoughness, PaintMetallic, PaintAlpha, PaintEmission, PaintBump, kPaintSlots };
+static_assert(kPaintSlots == 6, "PartPaint::texture holds one picture a slot");
 struct SurfacePaint {
     volgraph::Graph graph;
     volgraph::Input input[kPaintSlots];
@@ -2017,6 +2018,11 @@ bool NeedsPaint(const CRef& source, int depth);
 void PaintInputs(const Shader& shader, const std::vector<std::pair<int, Parameter>>& inputs, MaterialInfo& info, std::string& text);
 bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text);
 
+bool BumpHeights(const Parameter& normal, std::vector<std::pair<int, Parameter>>& painted);
+struct VolumeReader;
+volgraph::Input BumpReader(VolumeReader& reader, const Parameter& normal, int depth);
+Shader BumpNodeOn(const Parameter& normal);
+
 void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::string& text) {
     const bool principled = kind == CyclesPrincipled, glass = kind == CyclesGlass || kind == CyclesRefraction;
     info.pbr = true;
@@ -2041,6 +2047,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             if (slot == PaintColour) base[0] = base[1] = base[2] = 1.0f;
             continue;
         }
+        const bool bumped = wired && normal && BumpHeights(p, painted);   // (a normal map under the Bump node is still read below)
         uint32_t map = 0;
         float mixed[3] = {0, 0, 0};
         // two layers blended by a mask are drawn as such; other colour nodes are worked out into one picture
@@ -2057,7 +2064,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             // for the normal input only an image behind a normal map node counts (a bump node's height map does not)
             if (FindNormalClip(p.GetSource(), !normal, 0, clipRef)) { ImageClip2 clip(clipRef); map = LoadClip(clip, normal, loaded); }
             if (map) text += "; " + name + " " + loaded;
-            if (!map) Warn(text, name + " is wired to something without a readable image");
+            if (!map && !bumped) Warn(text, name + " is wired to something without a readable image");
         } else if (wired && name == "Alpha") {   // a picture: its alpha channel (the Alpha output) or its grey (the Color output) makes the surface transparent
             CRef clipRef;
             std::string loaded;
@@ -2384,6 +2391,39 @@ struct VolumeReader {
             n.p[2] = (old ? on(L"UseClamp", false) : on(L"UseClampResult", false)) ? 1.0f : 0.0f;
             in(0, old ? L"Fac" : L"Factor", 0.5f); Colour(shader, old ? L"Color1" : L"A", n.in[1]); Colour(shader, old ? L"Color2" : L"B", n.in[2]);
             key += chosen + std::to_string(n.p[1]) + std::to_string(n.p[2]);
+        } else if (has("VectorMath")) {
+            n.kind = volgraph::VectorMath; n.mode = TextOf(shader.GetParameter(L"Type"), "add");
+            const wchar_t* vectors[3] = {L"Vector1", L"Vector2", L"Vector3"};
+            for (int k = 0; k < 3; ++k) {   // wired, else the three numbers the node's page edits
+                const Parameter v = shader.GetParameter(vectors[k]);
+                if (v.IsValid() && v.GetSource().IsValid()) { in(k, vectors[k], 0.0f); continue; }
+                const std::wstring base = vectors[k];
+                n.in[k].value = {NumberOf(shader.GetParameter((base + L"X").c_str()), 0.0f), NumberOf(shader.GetParameter((base + L"Y").c_str()), 0.0f), NumberOf(shader.GetParameter((base + L"Z").c_str()), 0.0f)};
+                key += std::to_string(n.in[k].value.x) + "," + std::to_string(n.in[k].value.y) + "," + std::to_string(n.in[k].value.z) + ";";
+            }
+            in(3, L"Scale", 1.0f);
+            key += n.mode;
+        } else if (has("CyclesHSV")) {
+            n.kind = volgraph::HueSat;
+            in(0, L"Hue", 0.5f); in(1, L"Saturation", 1.0f); in(2, L"Value", 1.0f); in(3, L"Fac", 1.0f); Colour(shader, L"Color", n.in[4]);
+        } else if (has("CyclesGamma")) {
+            n.kind = volgraph::Gamma;
+            Colour(shader, L"Color", n.in[0]); in(1, L"Gamma", 1.0f);
+        } else if (has("CyclesColor.")) {   // the RGB node
+            n.kind = volgraph::Constant;
+            Colour(shader, L"ColorIn", n.in[0]);
+        } else if (has("CyclesBrightContrast")) {
+            n.kind = volgraph::BrightContrast;
+            Colour(shader, L"Color", n.in[0]); in(1, L"Bright", 0.0f); in(2, L"Contrast", 0.0f);
+        } else if (has("CyclesColorCurves") || has("CyclesRGBCurves")) {
+            n.kind = volgraph::Curves;
+            in(0, L"Fac", 1.0f); Colour(shader, L"Color", n.in[1]);
+            auto curves = std::make_shared<MixNode>();
+            curves->extrapolate = shader.GetParameter(L"extrapolate").IsValid() && bool(shader.GetParameter(L"extrapolate").GetValue());
+            const unsigned long long hash = ReadCurves(shader, *curves);
+            g_curves[shader.GetFullName().GetWideString()] = {shader, hash};
+            n.curves = curves;
+            key += std::to_string(hash) + (curves->extrapolate ? "on" : "");
         } else if (has("CyclesUVMap")) {
             n.kind = volgraph::Coordinates;
         } else if (has("CyclesFresnel") || has("CyclesLayerWeight")) {   // depends on the view: taken as seen face on
@@ -2480,7 +2520,7 @@ bool NeedsPaint(const CRef& source, int depth) {
     const Shader shader = ShaderBehind(source);
     if (!shader.IsValid() || depth > 16) return false;
     const std::string program = shader.GetProgID().GetAsciiString();
-    for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW"})
+    for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor."})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;
@@ -2498,6 +2538,7 @@ struct Place { float g[3], o[3]; };
 template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, const Where& place, uint32_t& baked, std::string& text) {
     const int side = paint.size;
     const bool colour = slot == PaintColour || slot == PaintEmission;
+    const bool heights = slot == PaintBump;
     std::vector<float> values(size_t(side) * size_t(side) * 3, 0.0f);
     auto rows = [&](int from, int to) {
         for (int y = from; y < to; ++y)
@@ -2511,6 +2552,28 @@ template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, c
     std::vector<std::thread> pool;
     for (int t = 0; t < threads; ++t) pool.emplace_back(rows, side * t / threads, side * (t + 1) / threads);
     for (std::thread& t : pool) t.join();
+    if (heights) {   // a Bump node's height: handed over as its slopes per UV (red along u, green along v), returning the steepest
+        std::vector<float> slopes(size_t(side) * size_t(side) * 2);
+        float steepest = 0.0f;
+        auto at = [&](int x, int y) { return values[(size_t(y) * side + x) * 3]; };
+        for (int y = 0; y < side; ++y)
+            for (int x = 0; x < side; ++x) {   // (one sided at the square's edges: the heights need not repeat)
+                const int l = (std::max)(x - 1, 0), r = (std::min)(x + 1, side - 1), d = (std::max)(y - 1, 0), u = (std::min)(y + 1, side - 1);
+                float* to = &slopes[(size_t(y) * side + x) * 2];
+                to[0] = (at(r, y) - at(l, y)) * float(side) / float(r - l);
+                to[1] = (at(x, u) - at(x, d)) * float(side) / float(u - d);
+                for (int k = 0; k < 2; ++k) { if (!(std::fabs(to[k]) < 1e6f)) to[k] = 0.0f; steepest = (std::max)(steepest, std::fabs(to[k])); }
+            }
+        std::vector<uint8_t> packed(size_t(side) * size_t(side) * 4, 255);
+        for (size_t i = 0; i < size_t(side) * size_t(side); ++i)
+            for (int k = 0; k < 2; ++k) packed[i * 4 + k] = uint8_t((slopes[i * 2 + k] / (std::max)(steepest, 1e-6f) + 1.0f) * 127.5f + 0.5f);
+        const uint32_t id = baked ? baked : g_nextTexture;
+        std::string err;
+        if (!InteropSetTexture(id, packed.data(), side, side, err)) { Warn(text, "a bump picture could not be made: " + err); return 0.0f; }
+        if (!baked) ++g_nextTexture;
+        baked = id;
+        return steepest;
+    }
     float strength = 1.0f;
     if (slot == PaintEmission) for (float v : values) strength = (std::max)(strength, v);   // brighter than 1: kept in the strength
     std::vector<uint8_t> rgba(size_t(side) * size_t(side) * 4, 255);
@@ -2534,7 +2597,7 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
     for (int slot = 0; slot < kPaintSlots; ++slot) if (paint->use[slot] && volgraph::Uses3D(paint->graph, paint->input[slot])) paint->deep = true;
     for (const volgraph::Node& n : paint->graph.nodes) if (n.kind == volgraph::Image) paint->size = (std::min)((std::max)(paint->size, (std::max)(n.imageWidth, n.imageHeight)), 2048);
     for (const std::string& note : paint->graph.notes) Warn(text, note);
-    const char* names[] = {"colour", "roughness", "metallic", "alpha", "emission"};
+    const char* names[] = {"colour", "roughness", "metallic", "alpha", "emission", "bump"};
     for (int slot = 0; slot < kPaintSlots; ++slot) {
         if (!paint->use[slot]) continue;
         const std::wstring key = owner + L"|paint" + std::to_wstring(slot);
@@ -2548,6 +2611,7 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
         else if (slot == PaintRoughness) { info.roughnessMap = baked.id; info.roughness = 1.0f; info.packedMaps &= ~2; }
         else if (slot == PaintMetallic) { info.metallicMap = baked.id; info.metallic = 1.0f; info.packedMaps &= ~4; }
         else if (slot == PaintAlpha) { info.alphaMap = baked.id; info.alphaGrey = true; info.alpha = 1.0f; info.alphaMode = 2; }
+        else if (slot == PaintBump) { if (g_paintStrength[key] > 0.0f) { info.normalB = baked.id; info.bumpSlope = g_paintStrength[key]; } }
         else { info.emissiveMap = baked.id; info.paintStrength = g_paintStrength[key]; for (int k = 0; k < 3; ++k) info.emission[k] *= info.paintStrength; }
         text += std::string("; ") + names[slot] + " painted from its nodes" + (paint->deep ? " on each object's UVs" : "");
     }
@@ -2558,11 +2622,63 @@ void PaintInputs(const Shader& shader, const std::vector<std::pair<int, Paramete
     auto paint = std::make_shared<SurfacePaint>();
     VolumeReader reader{paint->graph, {}, {}, 0};
     for (const auto& one : inputs) {
-        paint->input[one.first] = reader.Read(one.second, 0.0f);
+        paint->input[one.first] = one.first == PaintBump ? BumpReader(reader, one.second, 0) : reader.Read(one.second, 0.0f);
         paint->use[one.first] = paint->input[one.first].node >= 0;
     }
     paint->key = reader.key;
     WearPaint(shader.GetFullName().GetWideString(), paint, info, text);
+}
+
+// The Bump node on a Normal input (past Softimage's converters), if there is one.
+Shader BumpNodeOn(const Parameter& normal) {
+    const Shader node = ShaderBehind(CRef(Through(normal).GetSource()));
+    return node.IsValid() && std::string(node.GetProgID().GetAsciiString()).find("CyclesBump") != std::string::npos ? node : Shader();
+}
+
+// Whether a Normal input is given heights by a Bump node: then they are one more thing to paint.
+bool BumpHeights(const Parameter& normal, std::vector<std::pair<int, Parameter>>& painted) {
+    const Shader node = BumpNodeOn(normal);
+    if (!node.IsValid()) return false;
+    const Parameter height = node.GetParameter(L"Height");
+    if (height.IsValid() && height.GetSource().IsValid()) painted.push_back({PaintBump, normal});
+    return true;
+}
+
+// The height a Bump node, and any Bump nodes under it, stand for: each height times its distance and strength.
+volgraph::Input BumpReader(VolumeReader& reader, const Parameter& normal, int depth) {
+    volgraph::Input none;
+    const Shader node = BumpNodeOn(normal);
+    if (!node.IsValid() || depth > 4) return none;
+    const Parameter height = node.GetParameter(L"Height");
+    auto math = [&](const char* mode, const volgraph::Input& a, const volgraph::Input& b) {
+        volgraph::Node n;
+        n.kind = volgraph::Math; n.mode = mode;
+        n.in[0] = a; n.in[1] = b;
+        reader.graph.nodes.push_back(n);
+        volgraph::Input made;
+        made.node = int(reader.graph.nodes.size()) - 1;
+        made.output = "value";
+        reader.key += mode;
+        return made;
+    };
+    const bool inverted = node.GetParameter(L"Invert").IsValid() && bool(node.GetParameter(L"Invert").GetValue());
+    const float scale = (std::max)(NumberOf(node.GetParameter(L"Strength"), 1.0f), 0.0f) * NumberOf(node.GetParameter(L"Distance"), 0.1f) * (inverted ? -1.0f : 1.0f);
+    reader.key += "bump" + std::to_string(scale) + ";";
+    volgraph::Input sum;
+    bool any = false;
+    if (height.IsValid() && height.GetSource().IsValid()) {
+        volgraph::Input factor;
+        factor.value = {scale, scale, scale};
+        const volgraph::Input read = reader.Read(height, 0.0f);
+        sum = math("multiply", read, factor);
+        any = true;
+    }
+    const Parameter below = node.GetParameter(L"Normal");
+    if (below.IsValid() && below.GetSource().IsValid() && BumpNodeOn(below).IsValid()) {
+        const volgraph::Input more = BumpReader(reader, below, depth + 1);
+        if (more.node >= 0) { sum = any ? math("add", sum, more) : more; any = true; }
+    }
+    return any ? sum : none;
 }
 
 // What a shader that is mixed with others says of a surface.
@@ -2695,6 +2811,10 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
         if (FindNormalClip(leaf.normal.GetSource(), false, 0, clip)) { ImageClip2 picture(clip); info.normalMap = LoadClip(picture, true, loaded); }
         if (info.normalMap) { float amount = 1.0f; if (NormalStrength(leaf.normal.GetSource(), 0, amount)) info.normalScale = amount; }
     }
+    if (leaf.normal.IsValid() && BumpNodeOn(leaf.normal).IsValid()) {
+        paint->input[PaintBump] = BumpReader(reader, leaf.normal, 0);
+        paint->use[PaintBump] = paint->input[PaintBump].node >= 0;
+    }
     paint->key = reader.key;
     text += "; Cycles shaders shown as one surface";
     WearPaint(surface.GetFullName().GetWideString(), paint, info, text);
@@ -2768,6 +2888,7 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                 return place;
             }, made.texture[slot], text);
             if (slot == PaintEmission) made.strength = strength;
+            if (slot == PaintBump) made.steepest = strength;
         }
         made.made = key;
     }
@@ -4566,7 +4687,9 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
                 if (own.texture[PaintAlpha]) d.alphaMap = own.texture[PaintAlpha];
                 if (own.texture[PaintEmission]) d.emissiveMap = own.texture[PaintEmission];
             }
+            const float slope = info.paint && info.paint->deep && p < e.painted.size() && info.paint->use[PaintBump] ? e.painted[p].steepest : 0.0f;
             d.mask = info.mask; d.textureB = info.textureB; d.normalB = info.normalB; d.roughnessB = info.roughnessB;
+            if (slope > 0.0f) { d.normalB = e.painted[p].texture[PaintBump]; d.bumpSlope = slope; }   // this object's own heights
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);
@@ -5338,6 +5461,7 @@ void MirrorEffects(ViewFrame& frame) {
     frame.reflections = on(L"ScreenReflections", true) ? 1 : 0;
     frame.reflectionRays = on(L"RayReflections", true) ? int(number(L"ReflectionRays", 4)) : 0;
     frame.smoothReflections = on(L"SmoothReflections", true) ? 1 : 0;
+    frame.halfReflections = on(L"HalfReflections", true) ? 1 : 0;
     frame.refineSamples = on(L"Refine", true) ? int(number(L"RefineSamples", 64)) : 0;
     frame.temporalAA = on(L"TemporalAA", true) ? 1 : 0;
     frame.lightCulling = on(L"LightCulling", true) ? 1 : 0;
