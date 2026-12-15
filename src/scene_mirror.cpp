@@ -44,6 +44,8 @@
 #include <xsi_project.h>
 #include <xsi_scene.h>
 #include <xsi_polygonmesh.h>
+#include <xsi_edge.h>
+#include <xsi_polygonnode.h>
 #include <xsi_primitive.h>
 #include <xsi_property.h>
 #include <xsi_selection.h>
@@ -109,6 +111,8 @@ struct PartPaint { std::string made; uint32_t texture[6] = {}; float strength = 
 
 struct Entry {
     std::vector<PartPaint> painted;   // by part: the pictures of materials that are painted per object
+    int placeUse = 0;   // ... which of the object's own values they read, and those values when last painted
+    unsigned long long placeKey = 0;
     X3DObject object;
     std::map<uint32_t, ParticleMaster> masters;   // a point cloud's instanced objects, by object id
     std::vector<ParticleCopy> copies;             // ... and its particles showing them
@@ -2246,14 +2250,64 @@ struct VolumeReader {
         std::string output;
         if (!shader.IsValid()) { output = Lower(SIObject(source).GetName().GetAsciiString()); shader = Shader(SIObject(source).GetParent()); }
         if (!shader.IsValid()) return in;
+        const size_t dot = output.rfind('.');
+        std::string name = dot == std::string::npos ? output : output.substr(dot + 1);
+        if (name.size() > 3 && name.compare(0, 3, "out") == 0) name = name.substr(3);   // outFac, outColor, outObject, outX ...
+        const std::string program = shader.GetProgID().GetAsciiString();
+        if (program.find("CyclesObjectInfo") != std::string::npos) return ObjectValue(name);
+        if (program.find("CyclesGeometry") != std::string::npos) return GeometryValue(name);
         const int node = NodeOf(shader);
         if (node < 0) return in;
         in.node = node;
-        const size_t dot = output.rfind('.');
-        in.output = dot == std::string::npos ? output : output.substr(dot + 1);
-        if (in.output.size() > 3 && in.output.compare(0, 3, "out") == 0) in.output = in.output.substr(3);   // outFac, outColor, outObject, outX ...
+        in.output = name;
         key += "<" + in.output + ">";
         return in;
+    }
+    // What a mesh or its object says of a place: read like a colour set, under a name no colour set can have (PaintParts
+    // fills it in). `output` says what a number gets of it: "vector" the average, "color" the brightness, "fac" itself.
+    volgraph::Input OwnValue(const char* what, const char* output) {
+        const std::string name = std::string("\x01") + what;
+        const auto found = std::find(graph.attributes.begin(), graph.attributes.end(), name);
+        const float place = float(found - graph.attributes.begin());
+        if (found == graph.attributes.end()) graph.attributes.push_back(name);
+        volgraph::Input in;
+        in.output = output;
+        for (size_t i = 0; i < graph.nodes.size() && in.node < 0; ++i)
+            if (graph.nodes[i].kind == volgraph::Attribute && graph.nodes[i].p[0] == place) in.node = int(i);
+        if (in.node < 0) {
+            volgraph::Node n;
+            n.kind = volgraph::Attribute;
+            n.p[0] = place;
+            in.node = int(graph.nodes.size());
+            graph.nodes.push_back(n);
+        }
+        key += std::string("<") + what + ">";
+        return in;
+    }
+    volgraph::Input Plain(float v) {
+        volgraph::Input in;
+        in.value = {v, v, v};
+        key += "=" + std::to_string(v) + ",";
+        return in;
+    }
+    void Once(const char* note) { if (std::find(graph.notes.begin(), graph.notes.end(), note) == graph.notes.end()) graph.notes.push_back(note); }
+    volgraph::Input ObjectValue(const std::string& output) {
+        if (output == "random") return OwnValue("random", "x");
+        if (output == "location") return OwnValue("location", "vector");
+        if (output == "color") return OwnValue("color", "color");
+        if (output == "objectindex") return OwnValue("passid", "x");
+        return Plain(output == "alpha" ? 1.0f : 0.0f);   // (Sycles gives every object alpha 1 and every material index 0)
+    }
+    volgraph::Input GeometryValue(const std::string& output) {
+        if (output == "position") return OwnValue("position", "vector");
+        if (output == "normal") return OwnValue("normal", "vector");
+        if (output == "truenormal") return OwnValue("truenormal", "vector");
+        if (output == "tangent") return OwnValue("tangent", "vector");
+        if (output == "pointiness") return OwnValue("pointiness", "x");
+        if (output == "randomperisland") return OwnValue("island", "x");
+        if (output == "incoming") { Once("Geometry Incoming depends on the view: the surface's normal stands for it"); return OwnValue("normal", "vector"); }
+        Once(output == "backfacing" ? "Geometry Backfacing depends on the view: taken as the front" : "Geometry Parametric is not read (taken as 0)");
+        return Plain(0.0f);
     }
     // a colour input: the node on it, else its own colour
     void Colour(const Shader& shader, const wchar_t* name, volgraph::Input& into) {
@@ -2304,6 +2358,11 @@ struct VolumeReader {
             n.p[0] = float(at_name - graph.attributes.begin());
             if (at_name == graph.attributes.end()) graph.attributes.push_back(name);
             key += name;
+        } else if (has("CyclesWhiteNoise")) {
+            n.kind = volgraph::WhiteNoise; n.mode = Lower(TextOf(shader.GetParameter(L"NoiseDimensions"), "3d"));
+            Vector(shader, L"Vector", L"Vector", n.in[0], 0.0f);
+            in(1, L"W", 0.0f);
+            key += n.mode;
         } else if (has("CyclesNoiseTexture")) {
             n.kind = volgraph::Noise; n.mode = TextOf(shader.GetParameter(L"type"), "fbm");
             n.p[0] = shader.GetParameter(L"normalize").IsValid() && bool(shader.GetParameter(L"normalize").GetValue()) ? 1.0f : 0.0f;
@@ -2626,7 +2685,8 @@ bool NeedsPaint(const CRef& source, int depth) {
     if (!shader.IsValid() || depth > 16) return false;
     const std::string program = shader.GetProgID().GetAsciiString();
     for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute",
-                             "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody"})
+                             "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody",
+                             "WhiteNoise", "CyclesObjectInfo", "CyclesGeometry"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;
@@ -2697,13 +2757,19 @@ template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, c
     return strength;
 }
 
+// (names no colour set can have: what an object or its mesh says of a place)
+bool OwnName(const std::string& name) { return !name.empty() && name[0] == '\x01'; }
+
 // Puts a paint's pictures in a material (without an object the UVs stand in for where on it a place is).
 void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& paint, MaterialInfo& info, std::string& text) {
     paint->graph.Prepare();
-    if (!paint->graph.attributes.empty()) {   // Cycles takes vertex colours only where a node asks for them
+    bool sets = false;
+    for (const std::string& name : paint->graph.attributes) sets = sets || !OwnName(name);
+    if (sets) {   // Cycles takes vertex colours only where a node asks for them
         info.colourMode = 2;
         const volgraph::Input& base = paint->input[PaintColour];
-        if (paint->use[PaintColour] && base.node >= 0 && paint->graph.nodes[size_t(base.node)].kind == volgraph::Attribute && (base.output == "color" || base.output == "vector")) {
+        if (paint->use[PaintColour] && base.node >= 0 && paint->graph.nodes[size_t(base.node)].kind == volgraph::Attribute && (base.output == "color" || base.output == "vector")
+            && !OwnName(paint->graph.attributes[size_t(paint->graph.nodes[size_t(base.node)].p[0])])) {
             // straight into the base colour: on the mesh's points, which needs no UVs
             info.colourMode = 1;
             info.colourSet = paint->graph.attributes[size_t(paint->graph.nodes[size_t(base.node)].p[0])];
@@ -3051,7 +3117,187 @@ bool ColourSet(const CRefArray& sets, const std::string& name, long nodes, std::
     return false;
 }
 
-void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint32_t>& indices, unsigned long long uvs, const CRefArray& colourSets) {
+// Sycles' random number of an object is a hash of its full name and of how many Cycles objects there are once it is added:
+// the number of renderable things up to it, in the order Softimage lists the scene's objects (cyc_scene.cpp, cyc_geometry.cpp).
+std::map<uint32_t, int> g_exportNumbers;
+bool g_exportNumbered = false;
+int ExportNumber(const X3DObject& object) {
+    if (!g_exportNumbered) {
+        g_exportNumbered = true;
+        g_exportNumbers.clear();
+        const CRefArray all = Application().FindObjects(siX3DObjectID);
+        int count = 0;
+        for (LONG i = 0; i < all.GetCount(); ++i) {
+            const CRef ref(all[i]);
+            if (ref.GetClassID() != siX3DObjectID && ref.GetClassID() != siLightID) continue;
+            const X3DObject o(ref);
+            const Property visibility(o.GetProperties().GetItem(L"visibility"));
+            if (visibility.IsValid() && (!bool(visibility.GetParameterValue(L"rendvis")) || bool(visibility.GetParameterValue(L"hidemaster")))) continue;
+            const std::string type = o.GetType().GetAsciiString();
+            auto has = [&](const wchar_t* property) { return o.GetProperties().GetItem(property).IsValid(); };
+            const bool exported = ref.GetClassID() == siLightID || type == "polymsh" || type == "hair" || type == "pointcloud" || type == "VDBPrimitive" || type.compare(0, 6, "cycles") == 0
+                                  || (type == "crvlist" && has(L"CyclesCurve")) || (type == "surfmsh" && has(L"CyclesSurface"));
+            if (exported) g_exportNumbers[uint32_t(o.GetObjectID())] = ++count;
+        }
+    }
+    const auto found = g_exportNumbers.find(uint32_t(object.GetObjectID()));
+    return found == g_exportNumbers.end() ? 0 : found->second;
+}
+
+float ObjectRandom(const X3DObject& object) {
+    const std::string name = std::string(object.GetFullName().GetAsciiString()) + "_" + std::to_string(ExportNumber(object));
+    uint32_t hashed = 0;
+    for (const char c : name) hashed = hashed * 37u + uint32_t(int(c));   // Cycles' hash_string
+    return volgraph::Hash2ToFloat(hashed, 0);
+}
+
+// Sycles hands Cycles the wireframe colour as the object's colour (linear)
+void ObjectColour(const X3DObject& object, float out[3]) {
+    out[0] = out[1] = out[2] = 0.0f;
+    const Property display(object.GetProperties().GetItem(L"Display"));
+    if (!display.IsValid()) return;
+    const wchar_t* parts[3] = {L"wirecolorr", L"wirecolorg", L"wirecolorb"};
+    for (int k = 0; k < 3; ++k) out[k] = LinearOf(float(double(display.GetParameterValue(parts[k]))));
+}
+
+// which of an object's values a painted material reads: what has to be watched for changes (bits: 1 place, 2 number, 4 colour)
+int PlaceUse(const volgraph::Graph& graph) {
+    int use = 0;
+    for (const std::string& name : graph.attributes) {
+        if (!OwnName(name)) continue;
+        const std::string what = name.substr(1);
+        use |= what == "random" ? 2 : what == "color" ? 4 : what == "passid" || what == "pointiness" || what == "island" ? 0 : 1;
+    }
+    return use;
+}
+
+unsigned long long PlaceKey(const X3DObject& object, int use) {
+    unsigned long long key = 1469598103934665603ull;
+    auto add = [&](float v) { uint32_t bits; memcpy(&bits, &v, 4); key = (key ^ bits) * 1099511628211ull; };
+    if (use & 1) {
+        const MATH::CMatrix4 m = object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+        for (short r = 0; r < 4; ++r) for (short c = 0; c < 4; ++c) add(float(m.GetValue(r, c)));
+    }
+    if (use & 2) add(ObjectRandom(object));
+    if (use & 4) { float c[3]; ObjectColour(object, c); for (float v : c) add(v); }
+    return key;
+}
+
+// How pointed a mesh is at each node, as Sycles works it out (from Blender): points at one place count as one; the angle
+// between the normal there and the mean direction of its edges, as a share of a half turn, then averaged with the neighbours'.
+std::vector<float> Pointiness(const std::vector<float>& data, const CGeometryAccessor& acc) {
+    const size_t nodes = data.size() / 8;
+    std::vector<uint32_t> one(nodes);
+    std::map<std::array<float, 3>, uint32_t> places;
+    for (size_t n = 0; n < nodes; ++n) one[n] = places.emplace(std::array<float, 3>{data[n * 8], data[n * 8 + 1], data[n * 8 + 2]}, uint32_t(n)).first->second;
+    std::vector<float> normal(nodes * 3, 0.0f), along(nodes * 3, 0.0f), raw(nodes, 0.0f), out(nodes, 0.0f);
+    std::vector<int> count(nodes, 0);
+    for (size_t n = 0; n < nodes; ++n) for (int k = 0; k < 3; ++k) normal[size_t(one[n]) * 3 + k] += data[n * 8 + 3 + k];
+    CLongArray sizes, order;
+    acc.GetPolygonVerticesCount(sizes);
+    acc.GetNodeIndices(order);
+    std::set<std::pair<uint32_t, uint32_t>> edges;
+    LONG at = 0;
+    for (LONG p = 0; p < sizes.GetCount(); ++p) {
+        const LONG size = sizes[p];
+        for (LONG c = 0; c < size && at + c < order.GetCount(); ++c) {
+            const LONG a = order[at + c], b = order[at + (c + 1) % size];
+            if (a < 0 || b < 0 || size_t(a) >= nodes || size_t(b) >= nodes || one[size_t(a)] == one[size_t(b)]) continue;
+            edges.insert(std::minmax(one[size_t(a)], one[size_t(b)]));
+        }
+        at += size;
+    }
+    for (const auto& edge : edges) {
+        float d[3], length = 0.0f;
+        for (int k = 0; k < 3; ++k) { d[k] = data[size_t(edge.second) * 8 + k] - data[size_t(edge.first) * 8 + k]; length += d[k] * d[k]; }
+        length = std::sqrt(length);
+        for (int k = 0; k < 3; ++k) { along[size_t(edge.first) * 3 + k] += d[k] / length; along[size_t(edge.second) * 3 + k] -= d[k] / length; }
+        ++count[edge.first]; ++count[edge.second];
+    }
+    for (size_t n = 0; n < nodes; ++n) {
+        if (one[n] != n || !count[n]) continue;
+        float length = 0.0f, dot = 0.0f;
+        for (int k = 0; k < 3; ++k) length += normal[n * 3 + k] * normal[n * 3 + k];
+        length = std::sqrt(length);
+        for (int k = 0; k < 3; ++k) dot += length > 0.0f ? normal[n * 3 + k] / length * along[n * 3 + k] / float(count[n]) : 0.0f;
+        raw[n] = std::acos((std::min)((std::max)(dot, -1.0f), 1.0f)) / 3.14159265358979f;
+    }
+    std::vector<float> sum = raw;
+    for (const auto& edge : edges) { sum[edge.first] += raw[edge.second]; sum[edge.second] += raw[edge.first]; }
+    for (size_t n = 0; n < nodes; ++n) out[n] = sum[one[n]] / float(count[one[n]] + 1);
+    return out;
+}
+
+// Each node's random number of the piece of mesh it belongs to: a hash of the node the piece's nodes are gathered under
+// (Cycles' DisjointSet, joined edge by edge as Sycles does). A subdivided mesh: gathered by its triangles instead.
+std::vector<float> Islands(const Entry& e, size_t nodes, const std::vector<uint32_t>& indices) {
+    std::vector<size_t> parent(nodes), rank(nodes, 0);
+    for (size_t n = 0; n < nodes; ++n) parent[n] = n;
+    auto find = [&](size_t x) {
+        size_t root = x;
+        while (parent[root] != root) root = parent[root];
+        while (parent[x] != root) { const size_t up = parent[x]; parent[x] = root; x = up; }
+        return root;
+    };
+    auto join = [&](size_t x, size_t y) {
+        if (x >= nodes || y >= nodes) return;
+        size_t a = find(x), b = find(y);
+        if (a == b) return;
+        if (rank[a] < rank[b]) std::swap(a, b);
+        parent[b] = a;
+        if (rank[a] == rank[b]) ++rank[a];
+    };
+    if (e.subdivision) {
+        for (size_t i = 0; i + 2 < indices.size(); i += 3) { join(indices[i], indices[i + 1]); join(indices[i], indices[i + 2]); }
+    } else {
+        const PolygonMesh mesh(e.object.GetActivePrimitive().GetGeometry(DBL_MAX, siConstructionModeSecondaryShape));
+        const CEdgeRefArray edges = mesh.GetEdges();
+        for (LONG i = 0; i < edges.GetCount(); ++i) {
+            const CPolygonNodeRefArray of = Edge(edges[i]).GetNodes();
+            for (LONG k = 1; k < of.GetCount(); ++k) join(size_t(PolygonNode(of[0]).GetIndex()), size_t(PolygonNode(of[k]).GetIndex()));
+        }
+    }
+    std::vector<float> out(nodes);
+    for (size_t n = 0; n < nodes; ++n) out[n] = volgraph::HashToFloat(uint32_t(find(n)));
+    return out;
+}
+
+// The values at each node of one of the names an object or its mesh stands behind (r, g, b, a)
+void OwnValues(const Entry& e, const std::string& what, const std::vector<float>& data, const std::vector<uint32_t>& indices, const CGeometryAccessor& acc, std::vector<float>& out) {
+    const size_t nodes = data.size() / 8;
+    out.assign(nodes * 4, 1.0f);
+    auto all = [&](float r, float g, float b) { for (size_t n = 0; n < nodes; ++n) { out[n * 4] = r; out[n * 4 + 1] = g; out[n * 4 + 2] = b; } };
+    auto each = [&](const std::vector<float>& values) { for (size_t n = 0; n < nodes; ++n) out[n * 4] = out[n * 4 + 1] = out[n * 4 + 2] = values[n]; };
+    if (what == "random") { const float v = ObjectRandom(e.object); all(v, v, v); return; }
+    if (what == "color") { float c[3]; ObjectColour(e.object, c); all(c[0], c[1], c[2]); return; }
+    if (what == "passid") {
+        const Property own(e.object.GetProperties().GetItem(L"CyclesMesh"));
+        const float v = own.IsValid() ? float(double(own.GetParameterValue(L"pass_id"))) : 0.0f;
+        all(v, v, v);
+        return;
+    }
+    if (what == "pointiness") { each(Pointiness(data, acc)); return; }
+    if (what == "island") { each(Islands(e, nodes, indices)); return; }
+    MATH::CMatrix4 m = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+    if (what == "location") { all(float(m.GetValue(3, 0)), float(m.GetValue(3, 1)), float(m.GetValue(3, 2))); return; }
+    if (what == "position") {
+        for (size_t n = 0; n < nodes; ++n)
+            for (short k = 0; k < 3; ++k)
+                out[n * 4 + k] = float(data[n * 8] * m.GetValue(0, k) + data[n * 8 + 1] * m.GetValue(1, k) + data[n * 8 + 2] * m.GetValue(2, k) + m.GetValue(3, k));
+        return;
+    }
+    // normals: by the inverse transposed; the tangent's place is worked out texel by texel from them
+    if (!m.InvertInPlace()) return;
+    for (size_t n = 0; n < nodes; ++n) {
+        double to[3], length = 0.0;
+        for (short k = 0; k < 3; ++k) { to[k] = data[n * 8 + 3] * m.GetValue(k, 0) + data[n * 8 + 4] * m.GetValue(k, 1) + data[n * 8 + 5] * m.GetValue(k, 2); length += to[k] * to[k]; }
+        length = length > 0.0 ? std::sqrt(length) : 1.0;
+        for (int k = 0; k < 3; ++k) out[n * 4 + k] = float(to[k] / length);
+    }
+}
+
+void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint32_t>& indices, unsigned long long uvs, const CRefArray& colourSets, const CGeometryAccessor& acc) {
+    e.placeUse = 0;
     e.painted.resize(e.parts.size());
     float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
     for (size_t n = 0; n < data.size() / 8; ++n)
@@ -3066,13 +3312,31 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
         if (!info.paint || !info.paint->deep) continue;
         const SurfacePaint& paint = *info.paint;
         const size_t named = paint.graph.attributes.size();
+        e.placeUse |= PlaceUse(paint.graph);
         std::vector<std::vector<float>> sets(named);
         unsigned long long values = 1469598103934665603ull;
+        int normals = -1, tangents = -1, trueNormals = -1;   // the names whose values are finished texel by texel
+        bool byPlace = false;   // whether any value differs from texel to texel
+        std::vector<char> whole(named, 0), island(named, 0);   // the same all over the object, or over each piece: not blended (to the last bit)
         for (size_t a = 0; a < named; ++a) {
-            if (!ColourSet(colourSets, paint.graph.attributes[a], long(data.size() / 8), sets[a]) && !paint.graph.attributes[a].empty())
-                ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no vertex colours named " + paint.graph.attributes[a] + ": black, as in the render");
+            const std::string& name = paint.graph.attributes[a];
+            if (OwnName(name)) {
+                const std::string what = name.substr(1);
+                OwnValues(e, what, data, indices, acc, sets[a]);
+                if (what == "normal") normals = int(a);
+                if (what == "tangent") tangents = int(a);
+                if (what == "truenormal") trueNormals = int(a);
+                whole[a] = what == "random" || what == "color" || what == "passid" || what == "location";
+                island[a] = what == "island";
+                byPlace = byPlace || !whole[a];
+            } else {
+                byPlace = true;
+                if (!ColourSet(colourSets, name, long(data.size() / 8), sets[a]) && !name.empty())
+                    ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no vertex colours named " + name + ": black, as in the render");
+            }
             for (float v : sets[a]) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; }
         }
+        if (PlaceUse(paint.graph) & 1) values ^= PlaceKey(e.object, 1);
         const std::string key = paint.key + " " + std::to_string(uvs) + " " + std::to_string(values) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
         if (made.made == key) continue;
         const int side = paint.size;
@@ -3090,6 +3354,21 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
             const float area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
             if (std::fabs(area) < 1e-6f) continue;
             any = true;
+            float face[3] = {0, 0, 0};   // the triangle's own normal, the mean of its corners' side of it
+            if (trueNormals >= 0) {
+                float a[3], b[3], length = 0.0f, side3 = 0.0f;
+                for (int k = 0; k < 3; ++k) { a[k] = v[1][k] - v[0][k]; b[k] = v[2][k] - v[0][k]; }
+                face[0] = a[1] * b[2] - a[2] * b[1]; face[1] = a[2] * b[0] - a[0] * b[2]; face[2] = a[0] * b[1] - a[1] * b[0];
+                for (int k = 0; k < 3; ++k) side3 += face[k] * (v[0][3 + k] + v[1][3 + k] + v[2][3 + k]);
+                MATH::CMatrix4 m = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+                const float way = side3 < 0.0f ? -1.0f : 1.0f;
+                if (m.InvertInPlace()) {
+                    float to[3];
+                    for (short k = 0; k < 3; ++k) to[k] = float(face[0] * m.GetValue(k, 0) + face[1] * m.GetValue(k, 1) + face[2] * m.GetValue(k, 2)) * way;
+                    for (int k = 0; k < 3; ++k) { face[k] = to[k]; length += to[k] * to[k]; }
+                    for (float& c : face) c /= length > 0.0f ? std::sqrt(length) : 1.0f;
+                }
+            }
             const int left = int(std::floor((std::min)({x[0], x[1], x[2]}))), right = (std::min)(int(std::ceil((std::max)({x[0], x[1], x[2]}))), left + side);
             const int bottom = int(std::floor((std::min)({y[0], y[1], y[2]}))), top = (std::min)(int(std::ceil((std::max)({y[0], y[1], y[2]}))), bottom + side);
             for (int py = bottom; py <= top; ++py)
@@ -3103,12 +3382,21 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                     for (size_t a = 0; a < named; ++a)
                         for (int k = 0; k < 4; ++k)
                             with[(texel * named + a) * 4 + k] = w0 * sets[a][size_t(indices[i]) * 4 + k] + w1 * sets[a][size_t(indices[i + 1]) * 4 + k] + w2 * sets[a][size_t(indices[i + 2]) * 4 + k];
+                    if (trueNormals >= 0) for (int k = 0; k < 3; ++k) with[(texel * named + size_t(trueNormals)) * 4 + k] = face[k];
+                    for (size_t a = 0; a < named; ++a)
+                        if (whole[a] || island[a]) for (int k = 0; k < 4; ++k) with[(texel * named + a) * 4 + k] = sets[a][size_t(indices[i]) * 4 + k];
                     covered[texel] = 1;
                 }
         }
-        if (!any) {   // no UVs: the material's own pictures stay
-            if (named) ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no UVs: vertex colours used by texture nodes cannot be shown on it");
-            continue;
+        if (!any) {   // no UVs: what is the same all over the object can still be shown
+            if (byPlace) {   // the material's own pictures stay
+                ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no UVs: what texture nodes read from its surface cannot be shown on it");
+                continue;
+            }
+            for (size_t t = 0; t < size_t(side) * side; ++t) {
+                for (size_t a = 0; a < named; ++a) for (int k = 0; k < 4; ++k) with[(t * named + a) * 4 + k] = sets[a].empty() ? 0.0f : sets[a][k];
+                covered[t] = 1;
+            }
         }
         for (int pass = 0; pass < 4; ++pass) {   // a few texels past the edges, for the filtering at seams
             std::vector<uint8_t> next = covered;
@@ -3126,6 +3414,25 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                         }
                 }
             covered.swap(next);
+        }
+        if (normals >= 0 || tangents >= 0) {
+            MATH::CMatrix4 m = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+            const bool placed = m.InvertInPlace();
+            auto unit = [](float x[3]) { const float l = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]); if (l > 0.0f) for (int k = 0; k < 3; ++k) x[k] /= l; };
+            for (size_t t = 0; t < size_t(side) * side; ++t) {
+                if (normals >= 0) unit(&with[(t * named + size_t(normals)) * 4]);
+                if (tangents < 0 || !placed) continue;
+                // Cycles' tangent without one wired: around the object's z axis through 0.5, 0.5 (of its own coordinates)
+                float* value = &with[(t * named + size_t(tangents)) * 4];
+                float n[3] = {value[0], value[1], value[2]};
+                const float around[3] = {-(at[t * 3 + 1] - 0.5f), at[t * 3] - 0.5f, 0.0f};
+                float d[3];
+                for (short k = 0; k < 3; ++k) d[k] = float(around[0] * m.GetValue(k, 0) + around[1] * m.GetValue(k, 1) + around[2] * m.GetValue(k, 2));
+                unit(n); unit(d);
+                float side2[3] = {d[1] * n[2] - d[2] * n[1], d[2] * n[0] - d[0] * n[2], d[0] * n[1] - d[1] * n[0]};
+                unit(side2);
+                value[0] = n[1] * side2[2] - n[2] * side2[1]; value[1] = n[2] * side2[0] - n[0] * side2[2]; value[2] = n[0] * side2[1] - n[1] * side2[0];
+            }
         }
         std::string text;
         for (int slot = 0; slot < kPaintSlots; ++slot) {
@@ -4302,7 +4609,8 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         if (indices != e.baseIndices || HashFloats(normals) != e.normalsHash) e.split.reset();
         e.baseIndices = indices;
     }
-    PaintParts(e, data, e.baseIndices, uvHash, acc.GetVertexColors());
+    PaintParts(e, data, e.baseIndices, uvHash, acc.GetVertexColors(), acc);
+    if (e.placeUse) e.placeKey = PlaceKey(e.object, e.placeUse);
     // true displacement
     std::vector<DisplaceRange> ranges;
     bool displaced = false;
@@ -4862,6 +5170,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
     }
     const int what = g_pending;
     g_pending = 0;
+    if (what) g_exportNumbered = false;   // (objects added, removed, hidden: the numbers behind their random values)
     // whatever way this ends, the pictures asked for here are in place before anything is drawn or cleared
     struct Pictures { ~Pictures() { FinishPictures(); } } pictures;
     timer.Lap(kMaterials);
@@ -4895,6 +5204,13 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             *work = "displace";
             if (!SplitMesh(m.first, e, false, err)) return false;
         }
+    // objects whose pictures hold their place, number or colour: painted again when that has changed
+    for (auto& m : g_meshes) {
+        Entry& e = m.second;
+        if (!e.placeUse || !e.uploaded || !e.visible || !e.object.IsValid() || PlaceKey(e.object, e.placeUse) == e.placeKey) continue;
+        *work = "repaint";
+        if (!Upload(m.first, e, false, err)) return false;
+    }
     FinishPictures();
     // (the sub-phases inside were counted twice: "meshes" is the whole, the indented ones its parts)
     if (g_phases.on) { g_phases.ms[kMeshes] += PhaseNow() - meshesStart; timer.start = PhaseNow(); }

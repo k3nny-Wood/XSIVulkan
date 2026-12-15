@@ -22,7 +22,8 @@ struct Input {
 enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi,
             Checker, Brick, Wave, Magic, CombineXYZ, MixColor, VectorMath, HueSat, Gamma, BrightContrast, Curves,
             Attribute,   // a mesh's colour set by name (p[0]: its place in Graph::attributes)
-            SeparateColor, CombineColor, VectorMapRange, MixVector, VectorRotate, Blackbody };
+            SeparateColor, CombineColor, VectorMapRange, MixVector, VectorRotate, Blackbody,
+            WhiteNoise };   // mode: "1d" .. "4d"; in: vector, w
 
 struct Node {
     Kind kind = Constant;
@@ -67,5 +68,9 @@ bool Uses3D(const Graph& graph, const Input& root);
 
 // For the tests: the Cycles noise itself, -1..1 (about) and the fractal noise with the Noise node's settings.
 float PerlinNoise(float x, float y, float z);
+
+// Cycles' hashes of one and two numbers, as a number in 0..1 (the random numbers of objects and of a mesh's islands).
+float HashToFloat(uint32_t kx);
+float Hash2ToFloat(uint32_t kx, uint32_t ky);
 
 }  // namespace volgraph

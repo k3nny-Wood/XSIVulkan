@@ -9,7 +9,16 @@ using namespace volgraph;
 static int failures = 0;
 static void Check(bool ok, const char* what) { printf(ok ? "ok   %s\n" : "FAIL %s\n", what); if (!ok) ++failures; }
 
+// Cycles' hashes, against values its own renders showed (hash of "name_count" for an object's random number)
+static void Hashes() {
+    auto name = [](const char* text) { uint32_t h = 0; for (; *text; ++text) h = h * 37u + uint32_t(*text); return volgraph::Hash2ToFloat(h, 0); };
+    Check(std::fabs(name("alpha_6") - 0.737f) < 0.002f, "object random alpha_6");
+    Check(std::fabs(name("grid_3") - 0.713f) < 0.002f, "object random grid_3");
+    Check(std::fabs(volgraph::HashToFloat(0) - 0.584f) < 0.002f, "island of node 0");
+}
+
 int main() {
+    Hashes();
     // noise is zero on the lattice and stays within about +-1
     Check(std::fabs(PerlinNoise(0, 0, 0)) < 1e-6f && std::fabs(PerlinNoise(3, -2, 7)) < 1e-6f, "noise is zero at lattice points");
     float lo = 1e9f, hi = -1e9f;

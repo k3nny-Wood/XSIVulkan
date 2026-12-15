@@ -159,6 +159,18 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
     streaks can point another way.
   - A Mix Closure averages the colours of its two shaders, so a mix of a coloured Diffuse and a metal or Glossy looks
     paler than the render.
+- **Object Info**, **Geometry** and **White Noise**:
+  - Object Info gives Location, Color (the object's wire colour), Object Index, Material Index, Alpha and Random.
+    Random is the number Sycles gives the object. It depends on the order Softimage lists the scene's objects in, so it
+    can change between renders; the view follows the order as it is now.
+  - Geometry gives Position, Normal, True Normal, Tangent, Pointiness and Random Per Island. Incoming changes with the
+    view, so the surface normal stands in for it; Backfacing and Parametric are taken as 0.
+  - White Noise in all its dimensions. On coordinates that change from point to point the view shows the speckle
+    itself, where a render averages it.
+  - Values that vary over the surface are painted onto the UVs, so the mesh needs UVs, and parts that share UVs share
+    values. Values that are one per object (Location, Color, Random) need none.
+  - Instances show the values of their master. On subdivided meshes Pointiness and Random Per Island can differ from
+    the render.
 - **Vertex Color** and **Attribute** read the mesh's vertex colour sets by name, taken as sRGB like Sycles does. Fed
   straight into the base colour they need no UVs; in a chain (Color Ramp, Mix, roughness, alpha) they are painted onto
   the UVs. A missing or empty name is black, as in the render. Weight maps are black too: Sycles does not hand them to

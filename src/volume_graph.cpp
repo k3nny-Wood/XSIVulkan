@@ -322,6 +322,40 @@ VoronoiOut VoronoiFractal(const VoronoiParams& p, Vec coord) {
 struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; const float* attributes = nullptr; };
 Vec Eval(const Ctx& c, const Input& in, int depth);
 
+// Cycles' hashes (Bob Jenkins' lookup3, util/hash.h) as numbers in 0..1
+inline uint32_t Turn(uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
+float Jenkins(int count, const uint32_t* k) {
+    uint32_t a = 0xdeadbeefu + (uint32_t(count) << 2) + 13u, b = a, c = a;
+    if (count == 4) {
+        a += k[0]; b += k[1]; c += k[2];
+        a -= c; a ^= Turn(c, 4); c += b; b -= a; b ^= Turn(a, 6); a += c; c -= b; c ^= Turn(b, 8); b += a;
+        a -= c; a ^= Turn(c, 16); c += b; b -= a; b ^= Turn(a, 19); a += c; c -= b; c ^= Turn(b, 4); b += a;
+        a += k[3];
+    } else {
+        if (count > 2) c += k[2];
+        if (count > 1) b += k[1];
+        a += k[0];
+    }
+    c ^= b; c -= Turn(b, 14); a ^= c; a -= Turn(c, 11); b ^= a; b -= Turn(a, 25); c ^= b; c -= Turn(b, 16);
+    a ^= c; a -= Turn(c, 4); b ^= a; b -= Turn(a, 14); c ^= b; c -= Turn(b, 24);
+    return float(c) * (1.0f / float(0xffffffffu));
+}
+// the White Noise node: hash_floatN_to_float(3) with the floats' bits (dimensions 1 takes w, 4 the vector and w)
+Vec WhiteNoiseColour(int dimensions, Vec p, float w) {
+    auto hash = [](std::initializer_list<float> v) {
+        uint32_t k[4] = {0, 0, 0, 0};
+        int n = 0;
+        for (float x : v) std::memcpy(&k[n++], &x, 4);
+        return Jenkins(n, k);
+    };
+    switch (dimensions) {
+    case 1: return {hash({w}), hash({w, 1.0f}), hash({w, 2.0f})};
+    case 2: return {hash({p.x, p.y}), hash({p.x, p.y, 1.0f}), hash({p.x, p.y, 2.0f})};
+    case 4: return {hash({p.x, p.y, p.z, w}), hash({w, p.x, p.y, p.z}), hash({p.z, w, p.x, p.y})};
+    default: return {hash({p.x, p.y, p.z}), hash({p.x, p.y, p.z, 1.0f}), hash({p.x, p.y, p.z, 2.0f})};
+    }
+}
+
 // a colour wired to a number becomes its luminance, as in Cycles
 float F(const Ctx& c, const Input& in, int depth) {
     const Vec v = Eval(c, in, depth);
@@ -516,6 +550,11 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     const int d = depth + 1;
     switch (n.kind) {
     case Constant: return n.in[0].value;
+    case WhiteNoise: {   // the value is the colour's first number
+        const int dimensions = n.mode == "1d" ? 1 : n.mode == "2d" ? 2 : n.mode == "4d" ? 4 : 3;
+        const Vec colour = WhiteNoiseColour(dimensions, Eval(c, n.in[0], d), F(c, n.in[1], d));
+        return in.output == "color" ? colour : Vec{colour.x, colour.x, colour.x};
+    }
     case Attribute: {
         if (!c.attributes) return {};
         const float* a = c.attributes + int(n.p[0]) * 4;
@@ -868,6 +907,8 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
 }  // namespace
 
 float PerlinNoise(float x, float y, float z) { return SNoise3({x, y, z}); }
+float HashToFloat(uint32_t kx) { return Jenkins(1, &kx); }
+float Hash2ToFloat(uint32_t kx, uint32_t ky) { const uint32_t k[2] = {kx, ky}; return Jenkins(2, k); }
 
 void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes) {
     Ctx c{&graph, {g[0], g[1], g[2]}, {o[0], o[1], o[2]}, {uv[0], uv[1], 0.0f}, true};
