@@ -272,6 +272,7 @@ struct MaterialInfo {
     // from the other side (translucent): a colour, or in [3] that share of the surface's own picture
     float edgeTint[3] = {1, 1, 1}, diffuseShare = 1.0f, translucent[4] = {0, 0, 0, 0};
     int sheenKind = 0;   // as in mesh.frag
+    float toon[4] = {0, 0, 0, 0};   // a Toon shader: kind (1 diffuse, 2 glossy; 0 none), size and smoothness (radians), its share of the surface
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     // the mesh's vertex colours: 0 its first set (multiplies the colour), 1 the set colourSet names (the Cycles node on
     // the base colour), 2 none (the nodes that read them paint them)
@@ -3134,6 +3135,7 @@ struct Leaf {
     float sheen = 0.0f, sheenRoughness = 0.5f, sheenColour[3] = {0, 0, 0};
     bool microfiber = true;   // (a Sheen shader's other model, Ashikhmin's, is drawn as the PBR node's sheen)
     float edge[3] = {1, 1, 1}, anisotropy = 0.0f, rotation = 0.0f;   // a Metallic shader's
+    float toon[4] = {0, 0, 0, 0};   // a Toon shader's (MaterialInfo::toon)
 };
 
 // the parts of a mix which are not painted: their shares are worked out from a plain factor (a painted one counts as half)
@@ -3154,6 +3156,11 @@ void MixLayers(Leaf& leaf, const Leaf& a, const Leaf& b, float t, bool add) {
     const Leaf& metal = ma >= mb ? a : b;
     for (int k = 0; k < 3; ++k) leaf.edge[k] = metal.edge[k];
     leaf.anisotropy = metal.anisotropy; leaf.rotation = metal.rotation;
+    const float shareA = a.toon[0] > 0 ? a.toon[3] * wa : 0.0f, shareB = b.toon[0] > 0 ? b.toon[3] * wb : 0.0f;
+    const Leaf& toon = shareA > 0 || shareB <= 0 ? a : b;   // one toon shader's shape for the whole surface
+    for (int k = 0; k < 3; ++k) leaf.toon[k] = toon.toon[k];
+    leaf.toon[3] = (std::min)(shareA + shareB, 1.0f);
+    if (shareA + shareB <= 0) leaf.toon[0] = 0.0f;
 }
 
 // A conductor's reflectance from its index of refraction and extinction, at the given cosine
@@ -3291,6 +3298,14 @@ bool ReadLeaf(const Shader& shader, VolumeReader& reader, Leaf& leaf, int depth)
         leaf.sheen = 1.0f; leaf.sheenColour[0] = in.value.x; leaf.sheenColour[1] = in.value.y; leaf.sheenColour[2] = in.value.z;
         leaf.sheenRoughness = NumberOf(shader.GetParameter(L"Roughness"), 0.5f);
         reader.key += std::to_string(leaf.sheenRoughness) + ",";
+    } else if (has("CyclesToonBSDF")) {
+        const bool glossy = TextOf(shader.GetParameter(L"Component"), "Diffuse") == "Glossy";
+        leaf.colour = colour(L"Color"); leaf.roughness = Fixed(1.0f);
+        if (glossy) { leaf.metallic = Fixed(1.0f); leaf.specular = 1.0f; leaf.front = 0.0f; }   // its light is the lobe's (mesh.frag skips the GGX highlight); the surroundings mirror as a metal's
+        const float size = (std::min)((std::max)(NumberOf(shader.GetParameter(L"Size"), 0.5f), 1e-5f), 1.0f), smooth = (std::min)((std::max)(NumberOf(shader.GetParameter(L"Smooth"), 0.5f), 0.0f), 1.0f);
+        leaf.toon[0] = glossy ? 2.0f : 1.0f; leaf.toon[1] = size * 1.5707964f; leaf.toon[2] = smooth * 1.5707964f; leaf.toon[3] = 1.0f;
+        if (glossy) leaf.roughness = Fixed((std::min)((std::max)(size + smooth, 0.1f), 1.0f));   // the cone's width, for the surroundings' mirror image
+        reader.key += std::to_string(size) + "," + std::to_string(smooth) + (glossy ? "g," : "d,");
     } else if (has("CyclesHoldout")) { leaf.front = 0.0f; leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.roughness = Fixed(1.0f); }
     else return false;
     return true;
@@ -3301,7 +3316,7 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     const std::string program = surface.GetProgID().GetAsciiString();
     bool ours = false;
     for (const char* part : {"CyclesMixClosure", "CyclesAddClosure", "CyclesDiffuseBSDF", "CyclesGlossyBSDF", "CyclesEmission", "CyclesTransparentBSDF",
-                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesHoldout"})
+                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesToonBSDF", "CyclesHoldout"})
         ours = ours || program.find(part) != std::string::npos;
     if (!ours) return false;
     auto paint = std::make_shared<SurfacePaint>();
@@ -3323,6 +3338,7 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     info.translucent[3] = leaf.throughPicture ? leaf.through : 0.0f;
     info.sheen = leaf.sheen; info.sheenRoughness = leaf.sheenRoughness;
     info.sheenKind = leaf.microfiber ? 2 : 0;
+    std::memcpy(info.toon, leaf.toon, sizeof info.toon);
     info.anisotropy = leaf.anisotropy; info.anisotropyRotation = leaf.rotation;
     const auto plain = [](const volgraph::Input& in) { return in.node < 0; };
     for (int k = 0; k < 3; ++k) info.color[k] = 1.0f;
@@ -5654,7 +5670,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.coat = info.coat; d.coatRoughness = info.coatRoughness; d.coatIor = info.coatIor; d.sheen = info.sheen; d.sheenRoughness = info.sheenRoughness;
             d.anisotropy = info.anisotropy; d.anisotropyRotation = info.anisotropyRotation;
             std::memcpy(d.coatTint, info.coatTint, sizeof d.coatTint); std::memcpy(d.sheenTint, info.sheenTint, sizeof d.sheenTint);
-            std::memcpy(d.edgeTint, info.edgeTint, sizeof d.edgeTint); d.diffuseShare = info.diffuseShare; d.sheenKind = info.sheenKind; std::memcpy(d.translucent, info.translucent, sizeof d.translucent);
+            std::memcpy(d.edgeTint, info.edgeTint, sizeof d.edgeTint); d.diffuseShare = info.diffuseShare; d.sheenKind = info.sheenKind; std::memcpy(d.toon, info.toon, sizeof d.toon); std::memcpy(d.translucent, info.translucent, sizeof d.translucent);
             std::memcpy(d.tile, info.tile, sizeof d.tile); std::memcpy(d.tileB, info.tileB, sizeof d.tileB); std::memcpy(d.tileMask, info.tileMask, sizeof d.tileMask);
             d.angleMap = info.angleMap; std::memcpy(d.angle, info.angle, sizeof d.angle);
             if (info.paint && info.paint->deep && p < e.painted.size()) {   // painted on this object

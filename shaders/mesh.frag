@@ -24,12 +24,13 @@ layout(set = 0, binding = 13) uniform sampler2D angleMap;     // what changes wi
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; vec4 angle; vec4 angleMore; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; vec4 angle; vec4 angleMore; vec4 toon; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
 // maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
 // glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
 // coat: weight, roughness, index of refraction; coatTint: colour the light takes through it
 // sheen: weight, roughness, anisotropy, anisotropy rotation (turns); sheenTint: colour
+// toon: kind (1 a diffuse toon, 2 a glossy one), size and smoothness in radians, share of the surface
 // glass: transmission (0 in every pass but the one for see-through surfaces), index of refraction; shade: off the specular tint
 layout(set = 1, binding = 6, std430) readonly buffer Extras { Extra extras[]; };
 layout(location = 2) flat in uint vItem;
@@ -89,6 +90,8 @@ float gCoat = 0.0, gCoatRough = 0.03, gCoatF0 = 0.04, gSheen = 0.0, gSheenRough 
 vec3 gCoatTint = vec3(1.0), gSheenTint = vec3(1.0), gT = vec3(0.0);
 vec3 gEdge = vec3(1.0), gBehind = vec3(0.0);   // a metal's colour towards grazing (F82); what a translucent surface lets through
 float gDiffuseShare = 1.0;
+vec4 gToon = vec4(0.0);   // a Toon shader: kind (1 diffuse, 2 glossy), size, smoothness (radians), share
+vec3 gToonColour = vec3(1.0);
 int gSheenKind = 0;   // 0: the PBR node's (Charlie); 1: Cycles Principled's, which dims what is under it; 2: a Sheen shader's
 
 // Schlick's reflectance; none at all for a surface that reflects nothing head on (a diffuse or translucent shader)
@@ -148,6 +151,16 @@ vec3 microfiberLobe(vec3 n, vec3 v, vec3 l, vec3 radiance) {
     const vec3 fit = sheenFit(nv), o = vec3(dot(l, t), dot(l, cross(n, t)), nl);
     const float u = fit.x * o.x + fit.y * o.z, w = fit.x * o.y, long2 = max(u * u + w * w + o.z * o.z, 1e-8), scale = fit.x / long2;
     return gSheen * gSheenTint * (fit.z * scale * scale * nl / kPi) * radiance;
+}
+
+// Cycles' Toon BSDF: full strength within `size` of the axis (the normal, or the mirror direction), falling off over `smooth`
+// further, spread over the cone it covers, with no cosine (bsdf_toon.h). `c` is the cosine of the angle off the axis.
+float toonLobe(float c) {
+    const float size = gToon.y, smoothed = gToon.z, angle = acos(clamp(c, -1.0, 1.0));
+    const float cone = min(size + smoothed, 1.5707964);
+    if (angle >= cone) return 0.0;
+    const float strength = angle < size ? 1.0 : smoothed > 0.0 ? 1.0 - (angle - size) / smoothed : 0.0;
+    return strength / (2.0 * kPi * max(1.0 - cos(cone), 1e-5));
 }
 
 // metallic-roughness: the GGX highlight, returned, and Lambert's diffuse light without the surface colour in `diffuse`
@@ -231,7 +244,15 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
             if (light.shape.x > 0.5) shown = 1.0 - lampShare(roughness);   // the rest is what the surface mirrors
         }
         const vec3 radiance = light.color.rgb * (kPi * reach * open);
-        colour += shown * reflectance(n, v, l, s, wider, radiance, f0, roughness, metallic, diffuse);
+        vec3 lambert = vec3(0.0);
+        const vec3 ggx = shown * reflectance(n, v, l, s, wider, radiance, f0, roughness, metallic, lambert);
+        colour += gToon.x > 1.5 ? ggx * (1.0 - gToon.w) : ggx;
+        if (gToon.x > 0.5) {
+            const float share = gToon.w;
+            if (gToon.x < 1.5) lambert = mix(lambert, radiance * toonLobe(dot(n, l)), share);   // a diffuse toon replaces Lambert's light
+            else if (dot(n, v) > 0.0) colour += share * gToonColour * radiance * toonLobe(dot(reflect(-v, n), l));
+        }
+        diffuse += lambert;
         if (gSheen > 0.0) {
             if (gSheenKind == 0) colour += sheenLobe(n, v, l, radiance);
             else sheen += microfiberLobe(n, v, l, radiance);
@@ -505,6 +526,7 @@ void shadeSurface() {
         gAniso = extra.sheen.z; gAnisoTurn = extra.sheen.w; gT = t;
         gSheenKind = int(extra.sheenTint.w + 0.5);
         gEdge = extra.edge.rgb; gDiffuseShare = extra.edge.w;
+        gToon = extra.toon; gToonColour = albedo;
         gBehind = extra.behind.rgb + albedo * extra.behind.w;
         vec3 diffuse, weight;
         vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(glows);
