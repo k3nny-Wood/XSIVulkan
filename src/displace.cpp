@@ -35,6 +35,51 @@ void HeightMap::Make(const uint8_t* rgba, int width, int height) {
     }
 }
 
+void HeightMap::MakeColour(const uint8_t* rgba, int width, int height) {
+    levels.clear();
+    channels = 3;
+    if (!rgba || width < 1 || height < 1) return;
+    Level first;
+    first.width = width;
+    first.height = height;
+    first.value.resize(size_t(width) * height * 3);
+    for (size_t i = 0; i < size_t(width) * height; ++i)
+        for (int k = 0; k < 3; ++k) first.value[i * 3 + k] = rgba[i * 4 + k] / 255.0f;
+    levels.push_back(std::move(first));
+    while (levels.back().width > 1 || levels.back().height > 1) {
+        const Level& above = levels.back();
+        Level next;
+        next.width = (std::max)(above.width / 2, 1);
+        next.height = (std::max)(above.height / 2, 1);
+        next.value.resize(size_t(next.width) * next.height * 3);
+        for (int y = 0; y < next.height; ++y) {
+            const int y0 = (std::min)(y * 2, above.height - 1), y1 = (std::min)(y * 2 + 1, above.height - 1);
+            for (int x = 0; x < next.width; ++x) {
+                const int x0 = (std::min)(x * 2, above.width - 1), x1 = (std::min)(x * 2 + 1, above.width - 1);
+                for (int k = 0; k < 3; ++k)
+                    next.value[(size_t(y) * next.width + x) * 3 + k] = 0.25f * (above.value[(size_t(y0) * above.width + x0) * 3 + k] + above.value[(size_t(y0) * above.width + x1) * 3 + k]
+                                                                                + above.value[(size_t(y1) * above.width + x0) * 3 + k] + above.value[(size_t(y1) * above.width + x1) * 3 + k]);
+            }
+        }
+        levels.push_back(std::move(next));
+    }
+}
+
+void HeightMap::SampleColour(float u, float v, int level, float out[3]) const {
+    out[0] = out[1] = out[2] = 0.0f;
+    if (levels.empty() || channels != 3 || !std::isfinite(u) || !std::isfinite(v)) return;
+    const Level& l = levels[size_t((std::min)((std::max)(level, 0), int(levels.size()) - 1))];
+    const float x = (u - std::floor(u)) * l.width - 0.5f, y = (v - std::floor(v)) * l.height - 0.5f;
+    const float left = std::floor(x), low = std::floor(y), tx = x - left, ty = y - low;
+    auto wrap = [](int i, int n) { i %= n; return i < 0 ? i + n : i; };
+    const int x0 = wrap(int(left), l.width), x1 = wrap(int(left) + 1, l.width), y0 = wrap(int(low), l.height), y1 = wrap(int(low) + 1, l.height);
+    for (int k = 0; k < 3; ++k) {
+        const float below = l.value[(size_t(y0) * l.width + x0) * 3 + k] * (1.0f - tx) + l.value[(size_t(y0) * l.width + x1) * 3 + k] * tx;
+        const float above = l.value[(size_t(y1) * l.width + x0) * 3 + k] * (1.0f - tx) + l.value[(size_t(y1) * l.width + x1) * 3 + k] * tx;
+        out[k] = below * (1.0f - ty) + above * ty;
+    }
+}
+
 float HeightMap::Sample(float u, float v, int level) const {
     if (levels.empty() || !std::isfinite(u) || !std::isfinite(v)) return 0.0f;
     const Level& l = levels[size_t((std::min)((std::max)(level, 0), int(levels.size()) - 1))];
@@ -81,8 +126,20 @@ float Displacement::Sample(float u, float v, float lod) const {
     return a + (read(*mapB, tileB) - a) * where;
 }
 
+void Displacement::SampleVector(float u, float v, float lod, float out[3]) const {
+    out[0] = out[1] = out[2] = 0.0f;
+    if (!map || map->levels.empty()) return;
+    const float l = (std::min)((std::max)(lod + Bias(*map, tile), 0.0f), float(map->levels.size() - 1));
+    const int level = int(l);
+    const float x = u * tile[0] + tile[2], y = v * tile[1] + tile[3];
+    float a[3], b[3];
+    map->SampleColour(x, y, level, a);
+    if (l > float(level)) { map->SampleColour(x, y, level + 1, b); for (int k = 0; k < 3; ++k) a[k] += (b[k] - a[k]) * (l - float(level)); }
+    for (int k = 0; k < 3; ++k) out[k] = a[k];
+}
+
 bool Displacement::Same(const Displacement& o) const {
-    return on == o.on && map == o.map && mapB == o.mapB && mask == o.mask && scale == o.scale && midlevel == o.midlevel && height == o.height
+    return vector == o.vector && space == o.space && std::equal(world, world + 9, o.world) && on == o.on && map == o.map && mapB == o.mapB && mask == o.mask && scale == o.scale && midlevel == o.midlevel && height == o.height
            && std::equal(tile, tile + 4, o.tile) && std::equal(tileB, tileB + 4, o.tileB) && std::equal(tileMask, tileMask + 4, o.tileMask);
 }
 
@@ -526,6 +583,10 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
         from = upto;
     }
 
+    bool vectors = false;
+    for (const DisplaceRange& r : ranges) vectors = vectors || (r.how.on && r.how.vector && r.how.map && !r.how.map->levels.empty());
+    std::vector<float> offset(vectors ? size_t(split.welds) * 3 : 0, 0.0f);   // what vector displacements ask for, summed per point
+    std::vector<float> tangent(vectors ? nodes * 3 : 0, 0.0f), bitangent(vectors ? nodes * 3 : 0, 0.0f);   // along u and along v on the surface
     std::vector<float> amount(split.welds, 0.0f), direction(size_t(split.welds) * 3, 0.0f);
     std::vector<uint32_t> asked(split.welds, 0);
     std::vector<uint8_t> seen(nodes, 0), displaced(split.welds, 0);
@@ -554,15 +615,59 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
             if (!seen[n]) { seen[n] = 1; mine.push_back(n); }
         }
         moves.assign(mine.size(), 0.0f);
+        const bool vector = how.on && how.vector && picture;
+        std::vector<float> asks(vector ? mine.size() * 3 : 0, 0.0f);
+        if (vector && how.space == 1)   // tangent space: the surface's own directions along u and v, from the UVs of its triangles
+            for (size_t t = first; t + 2 < end; t += 3) {
+                const uint32_t i0 = split.indices[t], i1 = split.indices[t + 1], i2 = split.indices[t + 2];
+                const float* a = &out[size_t(i0) * 8]; const float* b = &out[size_t(i1) * 8]; const float* c = &out[size_t(i2) * 8];
+                float e1[3], e2[3];
+                for (int k = 0; k < 3; ++k) { e1[k] = b[k] - a[k]; e2[k] = c[k] - a[k]; }
+                const float du1 = b[6] - a[6], dv1 = b[7] - a[7], du2 = c[6] - a[6], dv2 = c[7] - a[7], det = du1 * dv2 - du2 * dv1;
+                if (std::fabs(det) < 1e-20f) continue;
+                float alongU[3], alongV[3];
+                for (int k = 0; k < 3; ++k) { alongU[k] = (e1[k] * dv2 - e2[k] * dv1) / det; alongV[k] = (e2[k] * du1 - e1[k] * du2) / det; }
+                const float lu = std::sqrt(alongU[0] * alongU[0] + alongU[1] * alongU[1] + alongU[2] * alongU[2]), lv = std::sqrt(alongV[0] * alongV[0] + alongV[1] * alongV[1] + alongV[2] * alongV[2]);
+                if (lu < 1e-20f || lv < 1e-20f) continue;
+                for (uint32_t i : {i0, i1, i2}) for (int k = 0; k < 3; ++k) { tangent[size_t(i) * 3 + k] += alongU[k] / lu; bitangent[size_t(i) * 3 + k] += alongV[k] / lv; }
+            }
         if (how.on)
             InPieces(mine.size(), [&](size_t, size_t begin, size_t stop) {
                 for (size_t i = begin; i < stop; ++i) {
                     const uint32_t n = mine[i];
                     float h = how.height;
-                    if (picture) {   // a copy of the picture whose texels are about as far apart as the points: no stray spikes
+                    if (picture && !vector) {   // a copy of the picture whose texels are about as far apart as the points: no stray spikes
                         int mip = 0;
                         for (float e = edgesAt[n] ? spacing[n] / float(edgesAt[n]) : 0.0f; e >= 2.0f && std::isfinite(e); e *= 0.5f) ++mip;
                         h = how.Sample(out[size_t(n) * 8 + 6], out[size_t(n) * 8 + 7], float(mip));
+                    }
+                    if (vector) {   // Cycles' node: (colour - midlevel) * scale, in the chosen space
+                        int mip2 = 0;
+                        for (float e = edgesAt[n] ? spacing[n] / float(edgesAt[n]) : 0.0f; e >= 2.0f && std::isfinite(e); e *= 0.5f) ++mip2;
+                        float c[3], d[3];
+                        how.SampleVector(out[size_t(n) * 8 + 6], out[size_t(n) * 8 + 7], float(mip2), c);
+                        for (int k = 0; k < 3; ++k) d[k] = (c[k] - how.midlevel) * how.scale;
+                        float* to = &asks[i * 3];
+                        if (how.space == 1) {   // x along the tangent, y along the normal, z along the bitangent (Cycles' order)
+                            float N[3] = {out[size_t(n) * 8 + 3], out[size_t(n) * 8 + 4], out[size_t(n) * 8 + 5]}, T[3], B[3];
+                            const float ln = std::sqrt(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]);
+                            for (float& x : N) x = ln > 0.0f ? x / ln : x;
+                            const float* tu = &tangent[size_t(n) * 3];
+                            const float along = tu[0] * N[0] + tu[1] * N[1] + tu[2] * N[2];
+                            for (int k = 0; k < 3; ++k) T[k] = tu[k] - N[k] * along;
+                            const float lt = std::sqrt(T[0] * T[0] + T[1] * T[1] + T[2] * T[2]);
+                            for (float& x : T) x = lt > 1e-12f ? x / lt : 0.0f;
+                            B[0] = N[1] * T[2] - N[2] * T[1]; B[1] = N[2] * T[0] - N[0] * T[2]; B[2] = N[0] * T[1] - N[1] * T[0];
+                            const float* bv = &bitangent[size_t(n) * 3];
+                            if (B[0] * bv[0] + B[1] * bv[1] + B[2] * bv[2] < 0.0f) for (float& x : B) x = -x;   // (the UVs may run the other way)
+                            for (int k = 0; k < 3; ++k) to[k] = T[k] * d[0] + N[k] * d[1] + B[k] * d[2];
+                        } else if (how.space == 2) {   // the renderer's world axes (z up) to Softimage's, then into the mesh
+                            const float s[3] = {d[0], d[2], -d[1]};
+                            for (int k = 0; k < 3; ++k) to[k] = s[0] * how.world[k] + s[1] * how.world[3 + k] + s[2] * how.world[6 + k];
+                        } else {   // object space: Sycles hands Cycles the mesh as it is, so the colours are the mesh's own axes
+                            for (int k = 0; k < 3; ++k) to[k] = d[k];
+                        }
+                        continue;
                     }
                     moves[i] = (h - how.midlevel) * how.scale;
                 }
@@ -572,6 +677,7 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
             if (how.on) displaced[w] = 1;
             amount[w] += moves[i];
             ++asked[w];
+            if (!asks.empty()) for (int k = 0; k < 3; ++k) offset[size_t(w) * 3 + k] += asks[i * 3 + k];
             const float* d = &out[size_t(n) * 8 + 3];
             for (int k = 0; k < 3; ++k) direction[size_t(w) * 3 + k] += d[k];
         }
@@ -580,6 +686,7 @@ void Displace(const Subdivision& split, const std::vector<float>& base, const st
         for (size_t n = begin; n < stop; ++n) {
             const uint32_t w = split.weld[n];
             if (!displaced[w] || !asked[w]) continue;
+            if (vectors) for (int k = 0; k < 3; ++k) out[n * 8 + k] += offset[size_t(w) * 3 + k] / float(asked[w]);
             const float* d = &direction[size_t(w) * 3];
             const float length = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
             if (length < 1e-12f) continue;

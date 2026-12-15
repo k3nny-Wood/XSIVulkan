@@ -9,11 +9,14 @@
 
 // A height picture with its smaller copies, each half the one before.
 struct HeightMap {
-    struct Level { int width = 0, height = 0; std::vector<float> value; };   // bottom row first
+    struct Level { int width = 0, height = 0; std::vector<float> value; };   // bottom row first (three numbers a texel when `channels` is 3)
     std::vector<Level> levels;   // 0 is the picture itself
+    int channels = 1;
 
     void Make(const uint8_t* rgba, int width, int height);   // the grey of an RGBA picture, 0 to 1
+    void MakeColour(const uint8_t* rgba, int width, int height);   // its red, green and blue, 0 to 1 (a vector displacement)
     float Sample(float u, float v, int level) const;         // blends the four nearest; the picture repeats
+    void SampleColour(float u, float v, int level, float out[3]) const;
 };
 
 // How the triangles of one material move: by (height - midlevel) * scale along the normal. The height comes from a
@@ -26,6 +29,12 @@ struct Displacement {
     float tile[4] = {1, 1, 0, 0};
     std::shared_ptr<const HeightMap> mapB, mask;   // both, or neither: map where the mask is black, mapB where it is white
     float tileB[4] = {1, 1, 0, 0}, tileMask[4] = {1, 1, 0, 0};
+    // a Vector Displacement node: `map` holds colours, the point moves by (colour - midlevel) * scale in this space (0 object,
+    // 1 tangent, 2 world); `world` takes a direction in the world to the mesh's own space (as rows)
+    bool vector = false;
+    int space = 0;
+    float world[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    void SampleVector(float u, float v, float lod, float out[3]) const;
 
     bool Blended() const { return map && mapB && mask && !mapB->levels.empty() && !mask->levels.empty(); }
     // texels that one unit of the mesh's UVs spans, by the finer of the layers

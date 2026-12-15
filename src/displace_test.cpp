@@ -197,6 +197,40 @@ int main() {
     for (size_t n = 0; n < split.weld.size(); ++n) outward = outward && out[n * 8] * out[n * 8 + 3] + out[n * 8 + 1] * out[n * 8 + 4] + out[n * 8 + 2] * out[n * 8 + 5] > 0.0f;
     Check(outward, "the normals still point outward");
 
+    // a Vector Displacement: a picture of one colour moves every point alike
+    auto colour = [](uint8_t r, uint8_t g, uint8_t b) {
+        std::vector<uint8_t> rgba(16 * 4, 255);
+        for (int i = 0; i < 16; ++i) { rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; }
+        auto map = std::make_shared<HeightMap>();
+        map->MakeColour(rgba.data(), 4, 4);
+        return std::shared_ptr<const HeightMap>(map);
+    };
+    auto moved = [&](uint8_t r, uint8_t g, uint8_t b, int space, float mean[3]) {
+        Square(base, indices, weld);
+        std::vector<DisplaceRange> vec(1);
+        vec[0].count = 6;
+        vec[0].how.on = true; vec[0].how.vector = true; vec[0].how.space = space;
+        vec[0].how.map = colour(r, g, b);
+        vec[0].how.midlevel = 0.5f; vec[0].how.scale = 1.0f;
+        Subdivide(base, indices, weld, 4, vec, unseen, 1000000, 2, split);
+        Displace(split, base, vec, out);
+        mean[0] = mean[1] = mean[2] = 0.0f;
+        for (size_t n = 0; n < split.weld.size(); ++n) for (int k = 0; k < 3; ++k) mean[k] += out[n * 8 + k] / float(split.weld.size());
+    };
+    float at[3];
+    moved(255, 128, 128, 0, at);   // object space: (colour - 0.5) is (0.5, 0, 0) in the mesh's own axes
+    Check(std::fabs(at[0] - 0.5f) < 0.02f && std::fabs(at[1]) < 0.02f, "a vector displacement in object space moves along x");
+    moved(128, 128, 255, 0, at);   // z stays z (Cycles was seen moving a mesh by its own axes)
+    Check(std::fabs(at[2] - 0.5f) < 0.02f && std::fabs(at[1]) < 0.02f, "its z is the mesh's z");
+    moved(128, 255, 128, 0, at);
+    Check(std::fabs(at[1] - 0.5f) < 0.02f && std::fabs(at[2]) < 0.02f, "its y is the mesh's y");
+    moved(255, 128, 128, 1, at);   // tangent space: x along u (here +x)
+    Check(at[0] > 0.2f && std::fabs(at[1]) < 0.02f, "in tangent space x runs along u");
+    moved(128, 255, 128, 1, at);   // y is along the normal
+    Check(std::fabs(at[1] - 0.5f) < 0.02f && std::fabs(at[0]) < 0.1f, "in tangent space y runs along the normal");
+    moved(128, 128, 255, 1, at);   // z along the bitangent (here -z: v runs towards -z)
+    Check(at[2] < -0.2f && std::fabs(at[1]) < 0.02f, "in tangent space z runs along v");
+
     // how long a large mesh takes
     Square(base, indices, weld);
     ranges[0].how.on = true;

@@ -477,6 +477,34 @@ std::shared_ptr<const HeightMap> LoadHeight(ImageClip2& clip, std::string& text)
     return map;
 }
 
+// The clip's picture as colours (a vector displacement), kept on the processor
+std::shared_ptr<const HeightMap> LoadColours(ImageClip2& clip, bool srgb, std::string& text) {
+    const std::wstring path = clip.GetFileName().GetWideString();
+    const bool plainFile = ShowsItsFile(clip);
+    const std::wstring key = (plainFile ? (srgb ? L"coloursS|" : L"colours|") + path : std::wstring(clip.GetFullName().GetWideString()) + (srgb ? L"|coloursS|" : L"|colours|") + path);
+    const auto known = g_heights.find(key);
+    if (known != g_heights.end()) return known->second;
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    std::string note;
+    std::shared_ptr<HeightMap> map;
+    if ((plainFile && ImageFileRead(path, rgba, w, h)) || ReadImage(clip, rgba, w, h, note)) {
+        if (srgb) {   // an image node left on Color is read as sRGB, so Cycles moves by the linear values
+            uint8_t linear[256];
+            for (int v = 0; v < 256; ++v) {
+                const double s = v / 255.0, l = s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+                linear[v] = uint8_t(l * 255.0 + 0.5);
+            }
+            for (size_t k = 0; k + 3 < rgba.size(); k += 4) for (int c = 0; c < 3; ++c) rgba[k + c] = linear[rgba[k + c]];
+        }
+        map = std::make_shared<HeightMap>();
+        map->MakeColour(rgba.data(), w, h);
+        while (map->levels.size() > 1 && (std::max)(map->levels[0].width, map->levels[0].height) > 2048) map->levels.erase(map->levels.begin());
+    } else text += "; displacement picture " + std::string(clip.GetFileName().GetAsciiString()) + " NOT loaded: " + note;
+    g_heights[key] = map;
+    return map;
+}
+
 std::string ProgramOf(const Shader& shader) {
     std::string program = shader.GetProgID().GetAsciiString();
     std::transform(program.begin(), program.end(), program.begin(), [](char c) { return char(tolower(static_cast<unsigned char>(c))); });
@@ -519,7 +547,7 @@ std::string ShiftOf(const MaterialInfo& info) {
         for (int k = 0; k < 4; ++k) layers += " " + std::to_string(tile[k]);
     return std::to_string(d.height) + " " + std::to_string(d.midlevel) + " " + std::to_string(d.scale) + " " + std::to_string(reinterpret_cast<uintptr_t>(d.map.get()))
         + " " + std::to_string(reinterpret_cast<uintptr_t>(d.mapB.get())) + " " + std::to_string(reinterpret_cast<uintptr_t>(d.mask.get())) + layers
-        + (info.displaceWorld ? " world" : "") + (info.displaceCycles ? " cycles" : "") + paint;
+        + (info.displaceWorld ? " world" : "") + (info.displaceCycles ? " cycles" : "") + (d.vector ? " vector" + std::to_string(d.space) : "") + paint;
 }
 
 uint32_t TextureOf(const Material& material, std::string& text) {
@@ -1850,16 +1878,46 @@ void DisplacementOf(const Material& material, MaterialInfo& info, std::string& t
         if (std::string(p.GetScriptName().GetAsciiString()) == "normal") { source = p.GetSource(); break; }
     }
     Shader shader = ShaderBehind(source);
-    for (int pass = 0; pass < 3 && shader.IsValid() && ProgramOf(shader).find("cyclesdisplacement") == std::string::npos; ++pass) {   // past a type converter
+    const auto displaces = [](const Shader& s) { const std::string p = ProgramOf(s); return p.find("cyclesdisplacement") != std::string::npos || p.find("cyclesvectordisplacement") != std::string::npos; };
+    for (int pass = 0; pass < 3 && shader.IsValid() && !displaces(shader); ++pass) {   // past a type converter
         CRef next;
         CParameterRefArray& own = shader.GetParameters();
         for (LONG i = 0; i < own.GetCount() && !next.IsValid(); ++i) next = Parameter(own[i]).GetSource();
         shader = ProgramOf(shader).find("converter") != std::string::npos || ProgramOf(shader).find("_to_") != std::string::npos ? ShaderBehind(next) : Shader();
     }
-    if (!shader.IsValid() || ProgramOf(shader).find("cyclesdisplacement") == std::string::npos) return;
+    if (!shader.IsValid() || !displaces(shader)) return;
     Displacement d;
     d.scale = 1.0f;
     CParameterRefArray& inputs = shader.GetParameters();
+    if (ProgramOf(shader).find("cyclesvectordisplacement") != std::string::npos) {   // colours: where the point moves, not how far along the normal
+        d.vector = true;
+        for (LONG i = 0; i < inputs.GetCount(); ++i) {
+            const Parameter p(inputs[i]);
+            const std::string name = p.GetScriptName().GetAsciiString();
+            if (name == "Midlevel") d.midlevel = float(double(p.GetValue()));
+            else if (name == "Scale") d.scale = float(double(p.GetValue()));
+            else if (name == "Space") { const CString space = CString(p.GetValue()); d.space = space == L"tangent" ? 1 : space == L"world" ? 2 : 0; }
+            else if (name == "Vector") {
+                CRef clipRef;
+                if (!p.GetSource().IsValid() || !FindNormalClip(p.GetSource(), true, 0, clipRef)) { Warn(text, "vector displacement: its Vector is not wired to an image that can be read"); return; }
+                ImageClip2 clip(clipRef);
+                const Shader image = ShaderBehind(p.GetSource());
+                bool srgb = false;
+                if (image.IsValid() && IsProgram(image, "CyclesImageTexture")) {
+                    const Parameter space = image.GetParameter(L"ColorSpace");
+                    srgb = !space.IsValid() || CString(space.GetValue()) == L"color";
+                }
+                d.map = LoadColours(clip, srgb, text);
+                if (!d.map) return;
+                if (image.IsValid()) { float tile[4]; TilingOf(image, tile, text); std::memcpy(d.tile, tile, sizeof tile); }
+            }
+        }
+        d.on = true;
+        info.displacement = d;
+        info.displaceCycles = true;
+        text += "; vector displacement " + std::to_string(d.scale) + (d.space == 1 ? " in tangent space" : d.space == 2 ? " in world space" : " in object space");
+        return;
+    }
     for (LONG i = 0; i < inputs.GetCount(); ++i) {
         const Parameter p(inputs[i]);
         const std::string name = p.GetScriptName().GetAsciiString();
@@ -4438,7 +4496,9 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
                + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count()) + " ms\n", true);
     };
     std::string why;
-    if (!g_cardFailed && InteropCanDisplace(why)) {
+    bool vectors = false;   // (colours of vectors are for the processor only)
+    for (const DisplaceRange& r : in.ranges) vectors = vectors || (r.how.on && r.how.vector);
+    if (!g_cardFailed && !vectors && InteropCanDisplace(why)) {
         GpuDisplaced done;
         if (InteropDisplaceMesh(id, in.data.data(), uint32_t(in.data.size() / 8), e.baseIndices.data(), uint32_t(e.baseIndices.size()), e.nodeVertex.data(), in.vertices,
                                 in.ranges, view, uint32_t(g_displace.budget), in.most, done, why, in.stamp)) {
@@ -4458,7 +4518,7 @@ bool SplitMesh(uint32_t id, Entry& e, bool topology, std::string& err) {
     for (const DisplaceRange& r : in.ranges)
         key += " " + std::to_string(r.first) + "," + std::to_string(r.count) + "," + std::to_string(r.how.on && r.how.scale != 0.0f) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.map.get()))
                + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.mapB.get())) + "," + std::to_string(reinterpret_cast<uintptr_t>(r.how.mask.get()))
-               + "," + std::to_string(r.how.tile[0]) + "," + std::to_string(r.how.tile[1]) + "," + std::to_string(r.how.tileB[0]) + "," + std::to_string(r.how.tileB[1]);
+               + "," + std::to_string(r.how.tile[0]) + "," + std::to_string(r.how.tile[1]) + "," + std::to_string(r.how.tileB[0]) + "," + std::to_string(r.how.tileB[1]) + (r.how.vector ? ",v" + std::to_string(r.how.space) + "," + std::to_string(r.how.scale) + "," + std::to_string(r.how.midlevel) : std::string());
     bool newTriangles = topology;
     const bool splitting = !e.split || e.splitKey != key || (view.on && e.splitCamera != g_camera.version);
     if (splitting) {
@@ -5195,6 +5255,10 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
                 const MaterialInfo& info = MaterialOf(material);
                 if (info.displacement.on && (!info.displaceCycles || g_displace.cycles)) {
                     range.how = info.displacement;
+                    if (range.how.vector) {   // a world direction to the mesh's own space: the inverse of the object's placement (rows)
+                        MATH::CMatrix4 back = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+                        if (back.InvertInPlace()) for (short r = 0; r < 3; ++r) for (short k = 0; k < 3; ++k) range.how.world[r * 3 + k] = float(back.GetValue(r, k));
+                    }
                     if (info.displaceWorld) {   // in scene units: the mesh here is in its own
                         const MATH::CVector3 size = e.object.GetKinematics().GetGlobal().GetTransform().GetScaling();
                         const double mean = (std::fabs(size.GetX()) + std::fabs(size.GetY()) + std::fabs(size.GetZ())) / 3.0;

@@ -270,6 +270,10 @@ outline, shadows, occlusion and reflections follow the relief.
   only split when its **CyclesMesh** property (Subdivision Type) or its render subdivision level asks for it; without
   either, its own points are moved. With the displacement method of the Cycles options set to Bump, the view shows no
   displacement (nor the bump Cycles makes of it).
+- **cycVectorDisplacement:** wired the same way. Its Vector image gives where each point moves (colour minus
+  Midlevel, times Scale) in the **object**, **tangent** (x along U, y along the normal, z along the bitangent) or
+  **world** space. An image node left on Color is read as sRGB, as Cycles does; set it to Non-Color for true vectors.
+  8-bit pictures only. Matches Cycles on moved planes in object and tangent space (world space is untested).
 - **Vulkan PBR node:** set **Displacement** to 1. **Displacement depth** is then a distance in the object's units and
   **Height that does not move** is the midlevel.
 - **How fine:** in a perspective view, finely near the camera (edges of about three pixels), coarsely far away and out
