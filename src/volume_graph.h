@@ -27,6 +27,7 @@ enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordina
             LightPath,      // the view's own camera ray: Is Camera Ray 1, every other output 0
             SceneTime,      // p[0]: seconds, p[1]: frame (outputs "seconds", "frame")
             PassFirst,      // its first input, whatever the output (Light Falloff outside a light)
+            Raycast,        // in: position, direction (world), length; outputs ishit, selfhit, hitdistance, hitposition, hitnormal (needs a RayCaster)
             NoData,         // Hair, Particle, Point and Volume Info on a plain mesh: every output 0, but "random" is p[0]
             WhiteNoise,     // mode: "1d" .. "4d"; in: vector, w
             Gabor,          // mode: "2d" or "3d"; in: vector, scale, frequency, anisotropy, 2D angle, 3D direction; outputs value, phase, intensity
@@ -92,6 +93,13 @@ void Bake(const Graph& graph, const float low[3], const float size[3], int nx, i
 // linear rgb and alpha at the point for each of Graph::attributes (null: all black).
 void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes = nullptr,
              float cosine = 1.0f);   // cosine: of the angle the surface is seen at (1: face on), for Fresnel and Layer Weight
+// What a Raycast node asks of the surface around a point: the nearest hit along position + t * direction, 0 < t < length (t in
+// steps of the direction as given), in the world. The thread that evaluates a graph hands it over (null: nothing is ever hit).
+struct RayCaster {
+    virtual ~RayCaster() {}
+    virtual bool Cast(const float position[3], const float direction[3], float length, float& distance, float hit[3], float normal[3]) const = 0;
+};
+void SetRayCaster(const RayCaster* caster);   // for the calling thread
 // Whether `root` depends on where a point is on the object, not only on its UVs.
 bool Uses3D(const Graph& graph, const Input& root);
 // Whether `root` changes with the angle of view, and whether that and plain numbers are all it depends on.

@@ -83,6 +83,46 @@ static void PathAndTime() {
     Check(out[0] == 0.0f, "Particle Info: the rest 0");
 }
 
+// A stand-in for a mesh: a wall at x = 3, facing -x
+struct Wall : volgraph::RayCaster {
+    bool Cast(const float p[3], const float d[3], float length, float& distance, float hit[3], float normal[3]) const override {
+        if (d[0] <= 0.0f) return false;
+        const float t = (3.0f - p[0]) / d[0];
+        if (t <= 0.0f || t >= length) return false;
+        distance = t;
+        for (int k = 0; k < 3; ++k) hit[k] = p[k] + d[k] * t;
+        normal[0] = -1.0f; normal[1] = normal[2] = 0.0f;
+        return true;
+    }
+};
+static void RaycastNode() {
+    using namespace volgraph;
+    Graph g;
+    g.nodes.resize(1);
+    g.nodes[0].kind = Raycast;
+    g.nodes[0].in[0].value = {0, 1, 2}; g.nodes[0].in[1].value = {1, 0, 0}; g.nodes[0].in[2].value = {5, 5, 5};
+    g.Prepare();
+    const float zero[3] = {0, 0, 0};
+    float out[3];
+    Wall wall;
+    SetRayCaster(&wall);
+    Surface(g, {0, "ishit", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 1.0f, "Raycast: a hit");
+    Surface(g, {0, "hitdistance", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(std::fabs(out[0] - 3.0f) < 1e-5f, "Raycast: the distance");
+    Surface(g, {0, "hitposition", {}}, zero, zero, zero, false, out, nullptr, 1.0f);
+    Check(std::fabs(out[0] - 3.0f) < 1e-5f && std::fabs(out[1] - 1.0f) < 1e-5f && std::fabs(out[2] - 2.0f) < 1e-5f, "Raycast: the position");
+    Surface(g, {0, "hitnormal", {}}, zero, zero, zero, false, out, nullptr, 1.0f);
+    Check(out[0] == -1.0f, "Raycast: the normal");
+    g.nodes[0].in[2].value = {2, 2, 2};   // too short
+    Surface(g, {0, "ishit", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 0.0f, "Raycast: out of reach");
+    Surface(g, {0, "hitdistance", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 2.0f, "Raycast: a miss gives the length");
+    SetRayCaster(nullptr);
+    Check(Uses3D(g, {0, "ishit", {}}), "Raycast depends on where on the object");
+}
+
 static void GaborNoise() {
     using namespace volgraph;
     for (const char* mode : {"2d", "3d"}) {
@@ -153,6 +193,7 @@ int main() {
     VectorNodes();
     GaborNoise();
     PathAndTime();
+    RaycastNode();
     Hashes();
     // noise is zero on the lattice and stays within about +-1
     Check(std::fabs(PerlinNoise(0, 0, 0)) < 1e-6f && std::fabs(PerlinNoise(3, -2, 7)) < 1e-6f, "noise is zero at lattice points");

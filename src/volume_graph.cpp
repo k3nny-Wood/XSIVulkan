@@ -319,6 +319,7 @@ VoronoiOut VoronoiFractal(const VoronoiParams& p, Vec coord) {
 }
 
 // ---- evaluation ----
+thread_local const RayCaster* g_caster = nullptr;
 struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; const float* attributes = nullptr; float cosine = 1.0f; };
 Vec Eval(const Ctx& c, const Input& in, int depth);
 
@@ -643,6 +644,18 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     case LightPath: { const float v = in.output == "iscameraray" ? 1.0f : 0.0f; return {v, v, v}; }
     case SceneTime: { const float v = in.output == "frame" ? n.p[1] : n.p[0]; return {v, v, v}; }
     case PassFirst: return Eval(c, n.in[0], d);
+    case Raycast: {
+        const Vec position = Eval(c, n.in[0], d), direction = Eval(c, n.in[1], d);
+        const float length = F(c, n.in[2], d);
+        const float p[3] = {position.x, position.y, position.z}, dir[3] = {direction.x, direction.y, direction.z};
+        float distance = length, hit[3] = {0, 0, 0}, normal[3] = {0, 0, 0};
+        const bool found = g_caster && length > 0.0f && g_caster->Cast(p, dir, length, distance, hit, normal);
+        if (!found) { distance = length; hit[0] = hit[1] = hit[2] = normal[0] = normal[1] = normal[2] = 0.0f; }
+        if (in.output == "ishit" || in.output == "selfhit") { const float v = found ? 1.0f : 0.0f; return {v, v, v}; }   // (only the object's own mesh is seen)
+        if (in.output == "hitdistance") return {distance, distance, distance};
+        if (in.output == "hitnormal") return {normal[0], normal[1], normal[2]};
+        return {hit[0], hit[1], hit[2]};
+    }
     case NoData: { const float v = in.output == "random" ? n.p[0] : 0.0f; return {v, v, v}; }
     case WhiteNoise: {   // the value is the colour's first number
         const int dimensions = n.mode == "1d" ? 1 : n.mode == "2d" ? 2 : n.mode == "4d" ? 4 : 3;
@@ -1143,6 +1156,8 @@ float PerlinNoise(float x, float y, float z) { return SNoise3({x, y, z}); }
 float HashToFloat(uint32_t kx) { return Jenkins(1, &kx); }
 float Hash2ToFloat(uint32_t kx, uint32_t ky) { const uint32_t k[2] = {kx, ky}; return Jenkins(2, k); }
 
+void SetRayCaster(const RayCaster* caster) { g_caster = caster; }
+
 void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes, float cosine) {
     Ctx c{&graph, {g[0], g[1], g[2]}, {o[0], o[1], o[2]}, {uv[0], uv[1], 0.0f}, true};
     c.attributes = attributes;
@@ -1186,7 +1201,7 @@ bool Uses3D(const Graph& graph, const Input& root) {
         const Node& n = graph.nodes[size_t(at)];
         const bool textured = n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic || n.kind == Gabor;
         if (textured && n.in[0].node < 0) return true;
-        if (n.kind == Attribute) return true;   // a mesh's own values
+        if (n.kind == Attribute || n.kind == Raycast) return true;   // a mesh's own values, and rays against it
         for (const Input& in : n.in) {
             if (in.node >= 0 && in.node < int(graph.nodes.size()) && graph.nodes[size_t(in.node)].kind == Coordinates && in.output != "uv") return true;
             open.push_back(in.node);

@@ -2667,6 +2667,14 @@ struct VolumeReader {
             n.p[0] = float(frame / rate); n.p[1] = float(frame);
             g_usesSceneTime = true; g_sceneTimeFrame = frame;
             key += std::to_string(frame) + "@" + std::to_string(rate);
+        } else if (has("CyclesRaycast")) {
+            // unwired, Cycles links the position to the surface's own and the direction to its normal
+            n.kind = volgraph::Raycast;
+            const Parameter position = shader.GetParameter(L"Position"), direction = shader.GetParameter(L"Direction");
+            n.in[0] = position.IsValid() && position.GetSource().IsValid() ? Read(position, 0.0f) : OwnValue("position", "vector");
+            n.in[1] = direction.IsValid() && direction.GetSource().IsValid() ? Read(direction, 0.0f) : OwnValue("normal", "vector");
+            in(2, L"Length", 1.0f);
+            Once("Raycast: only the object's own mesh is hit (the viewport has no other objects' geometry to cast against), so Self Hit equals Is Hit");
         } else if (has("CyclesHairInfo") || has("CyclesParticleInfo") || has("CyclesPointInfo") || has("CyclesVolumeInfo")) {
             // what these read (hair curves, particles, point clouds, volume grids) a mesh does not have: Cycles gives 0 for them,
             // except Particle Info's Random, which hashes the particle index 0 of an object without particles
@@ -2859,7 +2867,7 @@ bool NeedsPaint(const CRef& source, int depth) {
     const std::string program = shader.GetProgID().GetAsciiString();
     for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute",
                              "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody",
-                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion", "CyclesLightPath", "CyclesSceneTime", "CyclesLightFalloff", "CyclesHairInfo", "CyclesParticleInfo", "CyclesPointInfo", "CyclesVolumeInfo"})
+                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion", "CyclesLightPath", "CyclesSceneTime", "CyclesLightFalloff", "CyclesHairInfo", "CyclesParticleInfo", "CyclesPointInfo", "CyclesVolumeInfo", "CyclesRaycast"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;
@@ -3652,6 +3660,52 @@ std::vector<float> Occlusion(const Entry& e, const std::string& what, const std:
     return out;
 }
 
+// What a Raycast node asks of an object: rays against its own mesh, the ray and the answer in the world
+struct ObjectRays : volgraph::RayCaster {
+    MeshRays rays;
+    double place[4][3] = {}, back[4][3] = {};   // object to world, and the way back (points as rows: x * m + translation)
+    float lift = 0.0f;                          // hits this close to the start are the surface the point is on
+    ObjectRays(const Entry& e, const std::vector<float>& data, const std::vector<uint32_t>& indices) {
+        rays.Build(data, indices);
+        MATH::CMatrix4 m = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4(), inverse = m;
+        const bool inverted = inverse.InvertInPlace();
+        for (short r = 0; r < 4; ++r) for (short k = 0; k < 3; ++k) { place[r][k] = m.GetValue(r, k); back[r][k] = inverted ? inverse.GetValue(r, k) : (r == k ? 1.0 : 0.0); }
+        float extent = 0.0f;
+        for (int k = 0; k < 3; ++k) extent = (std::max)(extent, e.high[k] - e.low[k]);
+        lift = (std::max)(extent, 1e-3f) * 1e-4f;
+    }
+    bool Cast(const float position[3], const float direction[3], float length, float& distance, float hit[3], float normal[3]) const override {
+        float o[3], d[3];
+        for (int k = 0; k < 3; ++k) {
+            o[k] = float(position[0] * back[0][k] + position[1] * back[1][k] + position[2] * back[2][k] + back[3][k]);
+            d[k] = float(direction[0] * back[0][k] + direction[1] * back[1][k] + direction[2] * back[2][k]);
+        }
+        const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (!(dd > 0.0f)) return false;
+        float best = length, smooth[3] = {0, 0, 0};
+        bool found = false;
+        const float start = lift / std::sqrt(dd);
+        rays.Each(o, d, length, [&](const MeshRays::Strike& s) {
+            const float t = ((s.p[0] - o[0]) * d[0] + (s.p[1] - o[1]) * d[1] + (s.p[2] - o[2]) * d[2]) / dd;
+            if (t < start || t >= best) return;
+            best = t; found = true;
+            for (int k = 0; k < 3; ++k) smooth[k] = s.n[k];
+        });
+        if (!found) return false;
+        distance = best;
+        float w[3], longest = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            hit[k] = position[k] + direction[k] * best;
+            w[k] = float(smooth[0] * back[k][0] + smooth[1] * back[k][1] + smooth[2] * back[k][2]);   // (the inverse transposed)
+            longest += w[k] * w[k];
+        }
+        longest = std::sqrt(longest);
+        const float way = (w[0] * direction[0] + w[1] * direction[1] + w[2] * direction[2]) > 0.0f ? -1.0f : 1.0f;   // facing the ray
+        for (int k = 0; k < 3; ++k) normal[k] = longest > 0.0f ? w[k] / longest * way : 0.0f;
+        return true;
+    }
+};
+
 // The values at each node of one of the names an object or its mesh stands behind (r, g, b, a)
 void OwnValues(const Entry& e, const std::string& what, const std::vector<float>& data, const std::vector<uint32_t>& indices, const CGeometryAccessor& acc, std::vector<float>& out) {
     const size_t nodes = data.size() / 8;
@@ -3754,7 +3808,9 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
             for (float v : sets[a]) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; }
         }
         if (PlaceUse(paint.graph) & 1) values ^= PlaceKey(e.object, 1);
-        if (!bevels.empty()) { for (float v : data) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; } for (uint32_t i : indices) values = (values ^ i) * 1099511628211ull; }
+        bool rayed = false;
+        for (const volgraph::Node& n : paint.graph.nodes) rayed = rayed || n.kind == volgraph::Raycast;
+        if (!bevels.empty() || rayed) { for (float v : data) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; } for (uint32_t i : indices) values = (values ^ i) * 1099511628211ull; }
         const std::string key = paint.key + " " + std::to_string(uvs) + " " + std::to_string(values) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
         if (made.made == key) continue;
         const int side = paint.size;
@@ -3902,7 +3958,10 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
             }
         }
         std::string text;
+        std::unique_ptr<ObjectRays> caster;
+        if (rayed) caster.reset(new ObjectRays(e, data, indices));
         auto here = [&](int x, int y, const float*) {
+            volgraph::SetRayCaster(caster.get());   // (this runs on the painting threads)
             Place place{};
             for (int k = 0; k < 3; ++k) { place.o[k] = at[(size_t(y) * side + x) * 3 + k]; place.g[k] = high[k] > low[k] ? (place.o[k] - low[k]) / (high[k] - low[k]) : 0.5f; }
             place.attributes = named ? &with[(size_t(y) * side + x) * named * 4] : nullptr;

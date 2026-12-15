@@ -176,6 +176,10 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   - A normal wired to the node is not read, and the back of a surface counts as its front.
   - Elsewhere (volumes, bump heights, sheen, translucent) they are still taken at the face-on value.
   - Pictures that depend on the angle are at most 512 pixels a side.
+- **Raycast**: rays from each place of the surface against the object's own mesh (painted per object, like Bevel): Is Hit,
+  Hit Distance, Hit Position and Hit Normal (facing the ray), with Length as the reach. Unwired, Position and Direction are the surface's
+  own position and normal, as Cycles links them. Other objects are not hit (the viewport has only the one mesh to cast against), so
+  Self Hit equals Is Hit and Only Local makes no difference. Matches a Cycles render on stretched spheres.
 - **Bevel** and **Set Normal**, wired to a shader's Normal input: painted per object into a picture of world directions (like the
   other nodes that depend on where on the object a texel is) that the shader takes as its normal. Bevel follows Cycles' sampling
   (kernel/svm/bevel.h, `src/bevel.h`): rays across a disk of the Radius against the object's own mesh, their normals averaged by the
