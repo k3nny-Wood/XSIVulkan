@@ -78,6 +78,7 @@
 #include <algorithm>
 #include "displace.h"
 #include "volume_graph.h"
+#include "sky_texture.h"
 #include "mesh_rays.h"
 #include <deque>
 #include <future>
@@ -2374,6 +2375,11 @@ struct VolumeReader {
             Vector(shader, L"Vector", L"Vector", n.in[0], 0.0f);
             in(1, L"W", 0.0f);
             key += n.mode;
+        } else if (has("CyclesGaborTexture")) {
+            n.kind = volgraph::Gabor; n.mode = Lower(TextOf(shader.GetParameter(L"gabor_type"), "2d"));
+            in(0, L"vector", 0.0f); in(1, L"scale", 5.0f); in(2, L"frequency", 2.0f); in(3, L"anisotropy", 1.0f); in(4, L"orientation_2d", 45.0f);
+            Vector(shader, L"orientation_3d", L"orientation_3d_", n.in[5], 0.0f);
+            key += n.mode;
         } else if (has("CyclesNoiseTexture")) {
             n.kind = volgraph::Noise; n.mode = TextOf(shader.GetParameter(L"type"), "fbm");
             n.p[0] = shader.GetParameter(L"normalize").IsValid() && bool(shader.GetParameter(L"normalize").GetValue()) ? 1.0f : 0.0f;
@@ -2820,7 +2826,7 @@ bool NeedsPaint(const CRef& source, int depth) {
     const std::string program = shader.GetProgID().GetAsciiString();
     for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute",
                              "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody",
-                             "WhiteNoise", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion"})
+                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;
@@ -6158,6 +6164,8 @@ struct CyclesSky {
     float colour[3] = {0.8f, 0.8f, 0.8f};
     float strength = 1.0f, rotation = 0.0f;
     bool srgb = true;             // the texture's Color Space is "color": its values are converted from sRGB
+    bool procedural = false;      // a Sky Texture on Color: `sunSky` says which
+    skytex::Params sunSky;
     std::string note;             // why a background object is not shown, or what of it is left out
 };
 
@@ -6182,7 +6190,30 @@ CyclesSky ReadCyclesSky(const X3DObject& object) {
         return sky;
     }
     const Shader texture = SourceShader(colour);
-    if (!IsProgram(texture, "CyclesEnvironmentTexture")) { sky.note = name + ": only a cycEnvironmentTexture can be read on Color"; return sky; }
+    if (IsProgram(texture, "CyclesSkyTexture")) {
+        const CParameterRefArray& s = texture.GetParameters();
+        auto number = [&](const wchar_t* n, float fallback) { const Parameter p(s.GetItem(n)); return p.IsValid() ? float(double(p.GetValue())) : fallback; };
+        const Parameter type(s.GetItem(L"Type")), disc(s.GetItem(L"SunDisc"));
+        const std::wstring kind = type.IsValid() ? CString(type.GetValue()).GetWideString() : L"multiple_scattering";
+        const float rad = 3.14159265f / 180.0f;
+        skytex::Params& k = sky.sunSky;
+        k.type = kind == L"preetham" ? 0 : kind == L"hosekwilkil" ? 1 : kind == L"single_scattering" ? 2 : 3;
+        float d[3] = {number(L"SunDirectionX", 0.0f), number(L"SunDirectionY", 0.0f), number(L"SunDirectionZ", 1.0f)};
+        const float square = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if (square > 0.01f) { const float l = std::sqrt(square); for (float& v : d) v /= l; }
+        k.sunDirection[0] = d[0]; k.sunDirection[1] = -d[2]; k.sunDirection[2] = d[1];   // Sycles' change of axes
+        k.turbidity = number(L"Turbidity", 2.2f); k.groundAlbedo = number(L"GroundAlbedo", 0.3f);
+        k.sunDisc = !disc.IsValid() || bool(disc.GetValue());
+        k.sunSize = number(L"SunSize", 0.545f) * rad; k.sunIntensity = number(L"SunIntensity", 1.0f);
+        k.sunElevation = number(L"SunElevation", 15.0f) * rad; k.sunRotation = number(L"SunRotation", 0.0f) * rad;
+        k.altitude = number(L"Altitude", 0.0f); k.air = number(L"Air", 1.0f); k.dust = number(L"Dust", 1.0f); k.ozone = number(L"Ozone", 1.0f);
+        if (SourceShader(Parameter(s.GetItem(L"Vector"))).IsValid()) sky.note = name + ": a Mapping on the Sky Texture's Vector is not read";
+        sky.rotation = 0.0f;   // the panorama is made in the world's own directions
+        sky.procedural = true;
+        sky.found = true;
+        return sky;
+    }
+    if (!IsProgram(texture, "CyclesEnvironmentTexture")) { sky.note = name + ": only a cycEnvironmentTexture or cycSkyTexture can be read on Color"; return sky; }
     const CParameterRefArray& settings = texture.GetParameters();
     const CRef clipRef = SourceOf(Parameter(settings.GetItem(L"image")));
     ImageClip2 clip(clipRef);
@@ -6282,6 +6313,13 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
         frame.environmentRotation = sky.rotation;
         file = sky.path;
         key = L"cycles|" + file;
+        if (sky.procedural) {
+            const skytex::Params& k = sky.sunSky;
+            const float v[] = {float(k.type), k.sunDirection[0], k.sunDirection[1], k.sunDirection[2], k.turbidity, k.groundAlbedo, k.sunDisc ? 1.0f : 0.0f, k.sunSize,
+                               k.sunIntensity, k.sunElevation, k.sunRotation, k.altitude, k.air, k.dust, k.ozone};
+            key = L"cycles|sky";
+            for (float x : v) key += L"|" + std::to_wstring(x);
+        } else
         if (!sky.clip.IsValid()) for (float c : sky.colour) key += L"|" + std::to_wstring(c);
         else key += sky.srgb ? L"|sRGB" : L"|as stored";
     }
@@ -6294,7 +6332,28 @@ bool MirrorEnvironment(ViewFrame& frame, std::string& err) {
     EnvironmentLevel panorama;
     EnvironmentData data;
     std::string why, shown = CString(file.c_str()).GetAsciiString();
-    if (sky.found && !sky.clip.IsValid()) {
+    if (sky.procedural) {   // a Sky Texture: worked out for every direction of a panorama
+        const skytex::Sky model(sky.sunSky);
+        const int w = 2048, h = 1024;
+        panorama = EnvironmentLevel{w, h, std::vector<float>(size_t(w) * h * 3)};
+        const unsigned workers = (std::max)(1u, std::thread::hardware_concurrency());
+        std::vector<std::thread> pool;
+        for (unsigned t = 0; t < workers; ++t)
+            pool.emplace_back([&, t] {
+                for (int y = int(t); y < h; y += int(workers)) {
+                    const float theta = (float(y) + 0.5f) / float(h) * 3.14159265f, st = std::sin(theta), ct = std::cos(theta);
+                    for (int x = 0; x < w; ++x) {
+                        const float phi = ((float(x) + 0.5f) / float(w) - 0.5f) * 6.28318531f;
+                        const float world[3] = {st * std::sin(phi), ct, -st * std::cos(phi)};   // what panoramaAt in the shader undoes
+                        const float dir[3] = {world[0], -world[2], world[1]};                     // the sky's own frame: Z up
+                        model.Eval(dir, &panorama.rgb[(size_t(y) * w + x) * 3]);
+                    }
+                }
+            });
+        for (std::thread& t : pool) t.join();
+        PrepareEnvironment(panorama, data, lamps);
+        shown = std::string("a Sky Texture (") + (sky.sunSky.type == 0 ? "Preetham" : sky.sunSky.type == 1 ? "Hosek-Wilkie" : sky.sunSky.type == 2 ? "single scattering" : "multiple scattering") + ")";
+    } else if (sky.found && !sky.clip.IsValid()) {
         ConstantEnvironment(sky.colour, data);
         panorama = data.background;
         shown = "of one colour";

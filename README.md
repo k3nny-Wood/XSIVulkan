@@ -107,7 +107,13 @@ XsiVulkan mode.
   lights far brighter than the file holds (bright parts most of all); choose `none` for the file's own light. The page
   without a Cycles background always uses the file's own light, and when it puts an `.hdr` or `.exr` file on a texture
   it chooses `none` (`color` for other pictures). Not read:
-  other rotations, scale, mirror ball projection, mixes, sky textures, ray visibility and transparent film.
+  other rotations, scale, mirror ball projection, mixes, ray visibility and transparent film.
+- **Sky Texture:** a **cycSkyTexture** on the Background's Color gives a procedural sky, all four types (Preetham,
+  Hosek-Wilkie, single and multiple scattering) as Cycles works them out, with the sun disc, Sun Size, Intensity,
+  Elevation, Rotation, Altitude, Air, Dust and Ozone. The view bakes it to a 2048x1024 panorama (about a second the
+  first time, then it is kept until a setting changes), so it lights the scene, shows behind it and gives the sun's
+  shadow like an HDR picture does. Not read: a Mapping on the Sky's Vector, a sun object linked to the node (the
+  "subsun" of Sycles; the node's own settings are used), and a Sky Texture used somewhere else than the Background.
 - Viewport only: other renderers do not know this node yet. PBR output is tone mapped; Phong materials are not.
 
 ## Cycles materials (Sycles add-on), subsurface scattering and refraction
@@ -170,6 +176,8 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   - A normal wired to the node is not read, and the back of a surface counts as its front.
   - Elsewhere (volumes, bump heights, sheen, translucent) they are still taken at the face-on value.
   - Pictures that depend on the angle are at most 512 pixels a side.
+- **Gabor Texture** in 2D and 3D, with Value, Phase and Intensity, as Cycles works it out (eight impulses in each cell
+  of the neighbourhood; Sycles' 2D Orientation is in degrees). It is painted onto the UVs like the other textures.
 - **Object Info**, **Geometry** and **White Noise**:
   - Object Info gives Location, Color (the object's wire colour), Object Index, Material Index, Alpha and Random.
     Random is the number Sycles gives the object. It depends on the order Softimage lists the scene's objects in, so it
@@ -686,6 +694,7 @@ After editing a shader: `python tools/mkshaders.py`.
 | `src/scene_timing.*` | Spike 5: timing of geometry reads and counting of scene events |
 | `src/interop_test.cpp` | Standalone pixel-checked test, no Softimage needed |
 | `shaders/`, `tools/mkshaders.py` | GLSL and the SPIR-V generator (`src/spirv.h`) |
+| `third_party/sky` | Blender's sky model for the Sky Texture (Hosek-Wilkie, BSD-3-Clause; Nishita single and multiple scattering, MIT), unchanged |
 | `third_party/vulkan` | Khronos headers (Apache-2.0); `vulkan-1.dll` is loaded at run time |
 | `workgroup/` | Build output, laid out as a Softimage workgroup |
 

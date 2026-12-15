@@ -365,6 +365,64 @@ Vec WhiteNoiseColour(int dimensions, Vec p, float w) {
     }
 }
 
+
+// Cycles' Gabor Texture (kernel/svm/gabor.h): eight impulses in each cell of the 3x3 (or 3x3x3) neighbourhood, summed as a phasor
+inline uint32_t BitsOf(float x) { uint32_t u; std::memcpy(&u, &x, 4); return u; }
+float HashF(float a, float b, float c) { const uint32_t k[3] = {BitsOf(a), BitsOf(b), BitsOf(c)}; return Jenkins(3, k); }
+float HashF(float a, float b, float c, float d) { const uint32_t k[4] = {BitsOf(a), BitsOf(b), BitsOf(c), BitsOf(d)}; return Jenkins(4, k); }
+void GaborKernel(float distanceSquared, float angle, float out[2]) {
+    const float pi = 3.14159265358979f;
+    const float envelope = std::exp(-pi * distanceSquared) * (0.5f + 0.5f * std::cos(pi * distanceSquared));
+    out[0] = envelope * std::cos(angle); out[1] = envelope * std::sin(angle);
+}
+void Gabor2D(float px, float py, float frequency, float isotropy, float base, float sum[2]) {
+    const float pi = 3.14159265358979f;
+    const float cx = std::floor(px), cy = std::floor(py), lx = px - cx, ly = py - cy;
+    sum[0] = sum[1] = 0.0f;
+    for (int j = -1; j <= 1; ++j) for (int i = -1; i <= 1; ++i) {
+        const float cellx = cx + float(i), celly = cy + float(j), x = lx - float(i), y = ly - float(j);
+        for (int k = 0; k < 8; ++k) {
+            const float orientation = base + (HashF(cellx, celly, float(k * 3)) - 0.5f) * pi * isotropy;
+            const float centreX = HashF(cellx, celly, float(k * 3 + 1)), centreY = HashF(float(k * 3 + 1), cellx, celly);
+            const float dx = x - centreX, dy = y - centreY, d2 = dx * dx + dy * dy;
+            if (d2 >= 1.0f) continue;
+            const float weight = HashF(cellx, celly, float(k * 3 + 2)) < 0.5f ? -1.0f : 1.0f;
+            const float angle = 2.0f * pi * (dx * frequency * std::cos(orientation) + dy * frequency * std::sin(orientation));
+            float v[2]; GaborKernel(d2, angle, v);
+            sum[0] += weight * v[0]; sum[1] += weight * v[1];
+        }
+    }
+}
+void Gabor3D(Vec p, float frequency, float isotropy, Vec base, float sum[2]) {
+    const float pi = 3.14159265358979f;
+    const float cx = std::floor(p.x), cy = std::floor(p.y), cz = std::floor(p.z);
+    const float lx = p.x - cx, ly = p.y - cy, lz = p.z - cz;
+    sum[0] = sum[1] = 0.0f;
+    for (int a = -1; a <= 1; ++a) for (int b = -1; b <= 1; ++b) for (int i = -1; i <= 1; ++i) {
+        const float cellx = cx + float(i), celly = cy + float(b), cellz = cz + float(a);
+        const float x = lx - float(i), y = ly - float(b), z = lz - float(a);
+        for (int k = 0; k < 8; ++k) {
+            // the kernel's centre: hash_float4_to_float3 of (cell, k * 3 + 1)
+            const float s = float(k * 3 + 1);
+            const float ox = HashF(cellx, celly, cellz, s), oy = HashF(cellz, cellx, s, celly), oz = HashF(s, cellz, celly, cellx);
+            const float dx = x - ox, dy = y - oy, dz = z - oz, d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 >= 1.0f) continue;
+            Vec o = base;
+            if (isotropy != 0.0f) {   // random angles in spherical coordinates
+                const float t = float(k * 3);
+                const float ra = HashF(cellx, celly, cellz, t) * pi, rb = HashF(cellz, cellx, t, celly) * pi;
+                const float inclination = std::acos(base.z) + ra * isotropy;
+                const float azimuth = (base.y < 0.0f ? -1.0f : 1.0f) * std::acos(base.x / std::sqrt(base.x * base.x + base.y * base.y)) + rb * isotropy;
+                o = {std::sin(inclination) * std::cos(azimuth), std::sin(inclination) * std::sin(azimuth), std::cos(inclination)};
+            }
+            const float weight = HashF(cellx, celly, cellz, float(k * 3 + 2)) < 0.5f ? -1.0f : 1.0f;
+            const float angle = 2.0f * pi * frequency * (dx * o.x + dy * o.y + dz * o.z);
+            float v[2]; GaborKernel(d2, angle, v);
+            sum[0] += weight * v[0]; sum[1] += weight * v[1];
+        }
+    }
+}
+
 // a colour wired to a number becomes its luminance, as in Cycles
 float F(const Ctx& c, const Input& in, int depth) {
     const Vec v = Eval(c, in, depth);
@@ -559,6 +617,29 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     const int d = depth + 1;
     switch (n.kind) {
     case Constant: return n.in[0].value;
+    case Gabor: {   // in: vector, scale, frequency, anisotropy, 2D angle, 3D direction
+        const float pi = 3.14159265358979f;
+        const Vec v = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
+        const float scale = F(c, n.in[1], d), frequency = (std::max)(0.001f, F(c, n.in[2], d));
+        const float isotropy = 1.0f - (std::min)((std::max)(F(c, n.in[3], d), 0.0f), 1.0f);
+        float sum[2], deviation;
+        if (n.mode == "3d") {
+            Vec o = Eval(c, n.in[5], d);
+            const float l = std::sqrt(o.x * o.x + o.y * o.y + o.z * o.z);
+            if (l > 0.0f) o = {o.x / l, o.y / l, o.z / l};
+            Gabor3D({v.x * scale, v.y * scale, v.z * scale}, frequency, isotropy, o, sum);
+            deviation = std::sqrt(8.0f * 0.5f * (1.0f / (4.0f * 1.41421356f)));
+        } else {
+            Gabor2D(v.x * scale, v.y * scale, frequency, isotropy, F(c, n.in[4], d) * (pi / 180.0f), sum);   // Sycles' angle is in degrees
+            deviation = std::sqrt(8.0f * 0.5f * 0.25f);
+        }
+        const float normal = 6.0f * deviation;
+        float r;
+        if (in.output == "phase") r = (std::atan2(sum[1], sum[0]) + pi) / (2.0f * pi);
+        else if (in.output == "intensity") r = std::sqrt(sum[0] * sum[0] + sum[1] * sum[1]) / normal;
+        else r = sum[1] / normal * 0.5f + 0.5f;
+        return {r, r, r};
+    }
     case WhiteNoise: {   // the value is the colour's first number
         const int dimensions = n.mode == "1d" ? 1 : n.mode == "2d" ? 2 : n.mode == "4d" ? 4 : 3;
         const Vec colour = WhiteNoiseColour(dimensions, Eval(c, n.in[0], d), F(c, n.in[1], d));
@@ -1085,7 +1166,7 @@ bool UsesView(const Graph& graph, const Input& root) { return AnyNode(graph, roo
 bool OnlyView(const Graph& graph, const Input& root) {
     return UsesView(graph, root) && !AnyNode(graph, root, [](const Node& n) {
         return n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic
-            || n.kind == Coordinates || n.kind == Mapping || n.kind == Image || n.kind == Attribute || n.kind == WhiteNoise;
+            || n.kind == Coordinates || n.kind == Mapping || n.kind == Image || n.kind == Attribute || n.kind == WhiteNoise || n.kind == Gabor;
     });
 }
 
@@ -1099,7 +1180,7 @@ bool Uses3D(const Graph& graph, const Input& root) {
         if (at < 0 || at >= int(graph.nodes.size()) || seen[size_t(at)]) continue;
         seen[size_t(at)] = true;
         const Node& n = graph.nodes[size_t(at)];
-        const bool textured = n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic;
+        const bool textured = n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic || n.kind == Gabor;
         if (textured && n.in[0].node < 0) return true;
         if (n.kind == Attribute) return true;   // a mesh's own values
         for (const Input& in : n.in) {

@@ -56,6 +56,29 @@ static void Angles() {
 }
 
 // Wavelength, Vector Transform and Normal
+static void GaborNoise() {
+    using namespace volgraph;
+    for (const char* mode : {"2d", "3d"}) {
+        Graph g;
+        g.nodes.resize(2);
+        g.nodes[0].kind = Coordinates;
+        Node& n = g.nodes[1];
+        n.kind = Gabor; n.mode = mode;
+        n.in[1].value = {5, 0, 0}; n.in[2].value = {2, 0, 0}; n.in[3].value = {1, 0, 0};
+        n.in[4].value = {45.0f, 0, 0}; n.in[5].value = {1, 1, 0};
+        g.Prepare();
+        double sum = 0, square = 0; int count = 0;
+        for (int i = 0; i < 40; ++i) for (int j = 0; j < 40; ++j) {
+            const float p[3] = {float(i) / 8.0f + 0.01f, float(j) / 8.0f + 0.02f, 0.3f}, zero[3] = {0, 0, 0}, uv[2] = {0, 0};
+            float out[3];
+            Surface(g, {1, "value", {}}, p, p, uv, true, out, nullptr, 1.0f);
+            sum += out[0]; square += double(out[0]) * out[0]; ++count;
+        }
+        const double mean = sum / count, spread = std::sqrt(square / count - mean * mean);
+        Check(mean > 0.35 && mean < 0.65 && spread > 0.03 && spread < 0.3, (std::string("Gabor ") + mode + ": centred on 0.5 with some variation").c_str());
+    }
+}
+
 static void VectorNodes() {
     using namespace volgraph;
     Graph g;
@@ -101,6 +124,7 @@ int main() {
     Closures();
     Angles();
     VectorNodes();
+    GaborNoise();
     Hashes();
     // noise is zero on the lattice and stays within about +-1
     Check(std::fabs(PerlinNoise(0, 0, 0)) < 1e-6f && std::fabs(PerlinNoise(3, -2, 7)) < 1e-6f, "noise is zero at lattice points");

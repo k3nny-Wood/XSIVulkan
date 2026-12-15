@@ -25,6 +25,7 @@ enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordina
             Attribute,   // a mesh's colour set by name (p[0]: its place in Graph::attributes)
             SeparateColor, CombineColor, VectorMapRange, MixVector, VectorRotate, Blackbody,
             WhiteNoise,     // mode: "1d" .. "4d"; in: vector, w
+            Gabor,          // mode: "2d" or "3d"; in: vector, scale, frequency, anisotropy, 2D angle, 3D direction; outputs value, phase, intensity
     ViewAngle,      // mode: "fresnel" (in: IOR), "layer" (in: Blend; output "fresnel" or "facing")
     // The next three read the object's matrix: in[2..5] are the rows of object to world, in[6..9] of its inverse (rows 0-2 the turning
     // and scaling, row 3 the place), each an Attribute node the mesh fills in.
