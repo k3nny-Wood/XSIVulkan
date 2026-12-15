@@ -181,6 +181,9 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   the scene's lights (matches a Cycles render with one point light); the surroundings' light is the plain diffuse or mirror
   one, a Glossy toon's mirror image is blurred by the cone's width, and in a Mix the toon shape is used for the whole surface
   with the toon's share as the weight.
+- **Hair Info**, **Particle Info**, **Point Info** and **Volume Info**: a mesh has no hair, particles, points or volume grid, so their outputs
+  are 0 as in Cycles (Particle Info's Random is the constant Cycles hashes from particle 0, 0.86), which lets a material that
+  uses them draw the way its Cycles render does.
 - **Light Path**, **Scene Time** and **Light Falloff**: the view is a camera ray, so Light Path gives Is Camera Ray 1 and every
   other output 0 (a mix by Is Shadow Ray, Is Diffuse Ray... shows its camera side). Scene Time gives the current frame and
   frame / the Play Control's rate as seconds, and the materials are read again when the frame changes. Light Falloff works

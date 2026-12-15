@@ -643,6 +643,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     case LightPath: { const float v = in.output == "iscameraray" ? 1.0f : 0.0f; return {v, v, v}; }
     case SceneTime: { const float v = in.output == "frame" ? n.p[1] : n.p[0]; return {v, v, v}; }
     case PassFirst: return Eval(c, n.in[0], d);
+    case NoData: { const float v = in.output == "random" ? n.p[0] : 0.0f; return {v, v, v}; }
     case WhiteNoise: {   // the value is the colour's first number
         const int dimensions = n.mode == "1d" ? 1 : n.mode == "2d" ? 2 : n.mode == "4d" ? 4 : 3;
         const Vec colour = WhiteNoiseColour(dimensions, Eval(c, n.in[0], d), F(c, n.in[1], d));

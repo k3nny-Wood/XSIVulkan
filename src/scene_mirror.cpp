@@ -2662,6 +2662,12 @@ struct VolumeReader {
             n.p[0] = float(frame / rate); n.p[1] = float(frame);
             g_usesSceneTime = true; g_sceneTimeFrame = frame;
             key += std::to_string(frame) + "@" + std::to_string(rate);
+        } else if (has("CyclesHairInfo") || has("CyclesParticleInfo") || has("CyclesPointInfo") || has("CyclesVolumeInfo")) {
+            // what these read (hair curves, particles, point clouds, volume grids) a mesh does not have: Cycles gives 0 for them,
+            // except Particle Info's Random, which hashes the particle index 0 of an object without particles
+            n.kind = volgraph::NoData;
+            if (has("CyclesParticleInfo")) n.p[0] = 0.8603128f;
+            Once("Hair, Particle, Point and Volume Info: the meshes carry no such data, so the outputs are 0 as in Cycles");
         } else if (has("CyclesLightFalloff")) {
             n.kind = volgraph::PassFirst;   // it needs the distance to a light; the view's lights carry no shaders
             in(0, L"Strength", 100.0f);
@@ -2848,7 +2854,7 @@ bool NeedsPaint(const CRef& source, int depth) {
     const std::string program = shader.GetProgID().GetAsciiString();
     for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute",
                              "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody",
-                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion", "CyclesLightPath", "CyclesSceneTime", "CyclesLightFalloff"})
+                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion", "CyclesLightPath", "CyclesSceneTime", "CyclesLightFalloff", "CyclesHairInfo", "CyclesParticleInfo", "CyclesPointInfo", "CyclesVolumeInfo"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;

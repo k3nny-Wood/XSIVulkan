@@ -59,7 +59,8 @@ static void Angles() {
 static void PathAndTime() {
     using namespace volgraph;
     Graph g;
-    g.nodes.resize(3);
+    g.nodes.resize(4);
+    g.nodes[3].kind = NoData; g.nodes[3].p[0] = 0.5f;
     g.nodes[0].kind = LightPath;
     g.nodes[1].kind = SceneTime; g.nodes[1].p[0] = 2.0f; g.nodes[1].p[1] = 50.0f;
     g.nodes[2].kind = PassFirst; g.nodes[2].in[0].value = {7, 7, 7};
@@ -76,6 +77,10 @@ static void PathAndTime() {
     Check(out[0] == 2.0f, "Scene Time: seconds");
     Surface(g, {2, "linear", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
     Check(out[0] == 7.0f, "Light Falloff: strength passes");
+    Surface(g, {3, "random", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 0.5f, "Particle Info: random");
+    Surface(g, {3, "index", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 0.0f, "Particle Info: the rest 0");
 }
 
 static void GaborNoise() {

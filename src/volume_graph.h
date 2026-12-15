@@ -27,6 +27,7 @@ enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordina
             LightPath,      // the view's own camera ray: Is Camera Ray 1, every other output 0
             SceneTime,      // p[0]: seconds, p[1]: frame (outputs "seconds", "frame")
             PassFirst,      // its first input, whatever the output (Light Falloff outside a light)
+            NoData,         // Hair, Particle, Point and Volume Info on a plain mesh: every output 0, but "random" is p[0]
             WhiteNoise,     // mode: "1d" .. "4d"; in: vector, w
             Gabor,          // mode: "2d" or "3d"; in: vector, scale, frequency, anisotropy, 2D angle, 3D direction; outputs value, phase, intensity
     ViewAngle,      // mode: "fresnel" (in: IOR), "layer" (in: Blend; output "fresnel" or "facing")
