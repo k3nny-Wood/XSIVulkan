@@ -176,6 +176,14 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   - A normal wired to the node is not read, and the back of a surface counts as its front.
   - Elsewhere (volumes, bump heights, sheen, translucent) they are still taken at the face-on value.
   - Pictures that depend on the angle are at most 512 pixels a side.
+- **Bevel** and **Set Normal**, wired to a shader's Normal input: painted per object into a picture of world directions (like the
+  other nodes that depend on where on the object a texel is) that the shader takes as its normal. Bevel follows Cycles' sampling
+  (kernel/svm/bevel.h, `src/bevel.h`): rays across a disk of the Radius against the object's own mesh, their normals averaged by the
+  cubic falloff, with a fixed set of samples (8 times the node's Samples) instead of the render's random ones, so edges come out
+  smooth where the render is noisy. It needs UVs, the object's own mesh only, and a non-uniform scale is averaged. A radius or
+  normal wired into Bevel is not read. Set Normal with a Direction wired to it is painted as that node gives it (a Geometry normal
+  passes straight through, matching a render); a typed Direction is turned from Cycles' axes (z up) to the world's, which could
+  not be checked: Cycles' own render of a typed Direction is garbage here.
 - **Toon BSDF**: Diffuse and Glossy components with Size and Smooth, as Cycles' bsdf_toon.h: full strength within Size of the
   axis (the normal, or the mirror direction for Glossy), fading out over Smooth, spread over the cone with no cosine. Drawn for
   the scene's lights (matches a Cycles render with one point light); the surroundings' light is the plain diffuse or mirror

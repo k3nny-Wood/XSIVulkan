@@ -477,7 +477,7 @@ void shadeSurface() {
         if (hasNormal) {
             vec3 m = textureGrad(normalMap, uvA, dxA, dyA).xyz * 2.0 - 1.0;
             m.xy *= sign(extra.tile.xy);   // a mirrored tiling leans the other way
-            if (extra.layers.z > 0.5 && !(extra.coat.w > 0.0)) {   // (else normalMapB holds a Bump node's slopes)
+            if (extra.layers.z > 0.5 && !(extra.coat.w > 0.0) && extra.coat.w > -4.5) {   // (else normalMapB holds a Bump node's slopes)
                 vec3 above = textureGrad(normalMapB, uvB, dxB, dyB).xyz * 2.0 - 1.0;
                 above.xy *= sign(extra.tileB.xy);
                 m = mix(m, above, where);
@@ -491,6 +491,10 @@ void shadeSurface() {
                 const vec2 slope = (textureGrad(normalMapB, uv, dx, dy).xy * 2.0 - 1.0) * extra.coat.w * vec2(length(t), length(b)) / area;
                 n = normalize(n - normalize(t) * slope.x - normalize(b) * slope.y);
             }
+        }
+        if (extra.coat.w < -4.5) {   // a Bevel or Set Normal node: a world direction a pixel in normalMapB
+            const vec3 w = transpose(mat3(scene.inverseView)) * (textureGrad(normalMapB, uv, dx, dy).xyz * 2.0 - 1.0);
+            if (dot(w, w) > 1e-6) n = normalize(gFront ? w : -w);   // (the picture holds the outside's direction)
         }
         vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
         const float seen = abs(dot(n, toEye)), columns = extra.angleMore.y;

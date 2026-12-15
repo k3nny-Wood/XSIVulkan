@@ -40,6 +40,10 @@ cl /nologo /MP /W4 /EHsc /std:c++17 /O2 /MD /I src /Fo:build\test\ src\volume_gr
 if errorlevel 1 goto fail
 cl /nologo /MP /W3 /EHsc /std:c++17 /O2 /MD /I src /I third_party\sky\include /Fo:build\test\ src\sky_test.cpp src\sky_texture.cpp third_party\sky\source\sky_hosek.cpp third_party\sky\source\sky_multiple_scattering.cpp third_party\sky\source\sky_single_scattering.cpp /Fe:build\sky_test.exe
 if errorlevel 1 goto fail
+cl /nologo /MP /W3 /EHsc /std:c++17 /O2 /MD /I src /Fo:build\test\ src\bevel_test.cpp /Fe:build\bevel_test.exe
+if errorlevel 1 goto fail
+build\bevel_test.exe
+if errorlevel 1 goto fail
 build\sky_test.exe
 if errorlevel 1 goto fail
 build\volume_graph_test.exe

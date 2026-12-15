@@ -14,7 +14,7 @@ public:
         for (size_t i = 0; i + 2 < indices.size(); i += 3) {
             if (size_t(indices[i]) * 8 + 8 > data.size() || size_t(indices[i + 1]) * 8 + 8 > data.size() || size_t(indices[i + 2]) * 8 + 8 > data.size()) continue;
             Tri t;
-            for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k) t.v[c][k] = data[size_t(indices[i + c]) * 8 + k];
+            for (int c = 0; c < 3; ++c) for (int k = 0; k < 3; ++k) { t.v[c][k] = data[size_t(indices[i + c]) * 8 + k]; t.n[c][k] = data[size_t(indices[i + c]) * 8 + 3 + k]; }
             tris_.push_back(t);
         }
         if (tris_.empty()) return;
@@ -42,17 +42,57 @@ public:
             }
             if (t0 > t1) continue;
             if (n.count) {
-                for (int i = n.first; i < n.first + n.count; ++i) if (Cross(tris_[size_t(i)], o, d, reach)) return true;
+                for (int i = n.first; i < n.first + n.count; ++i) { float at, u, v; if (Cross(tris_[size_t(i)], o, d, reach, at, u, v)) return true; }
             } else if (top < 62) { stack[top++] = n.left; stack[top++] = n.right; }
         }
         return false;
     }
+    // A hit on the mesh: where, the triangle's own normal and the smooth normal there (unit, from the corners')
+    struct Strike { float p[3], ng[3], n[3]; };
+    // every hit along the ray within `reach`, handed to `f(const Strike&)`
+    template <class F> void Each(const float o[3], const float d[3], float reach, F&& f) const {
+        if (nodes_.empty()) return;
+        const float inv[3] = {1.0f / (d[0] != 0.0f ? d[0] : 1e-20f), 1.0f / (d[1] != 0.0f ? d[1] : 1e-20f), 1.0f / (d[2] != 0.0f ? d[2] : 1e-20f)};
+        int stack[64], top = 0;
+        stack[top++] = 0;
+        while (top) {
+            const Node& n = nodes_[size_t(stack[--top])];
+            float t0 = 0.0f, t1 = reach;
+            for (int k = 0; k < 3; ++k) {
+                float a = (n.low[k] - o[k]) * inv[k], b = (n.high[k] - o[k]) * inv[k];
+                if (a > b) std::swap(a, b);
+                t0 = (std::max)(t0, a); t1 = (std::min)(t1, b);
+            }
+            if (t0 > t1) continue;
+            if (n.count) {
+                for (int i = n.first; i < n.first + n.count; ++i) {
+                    const Tri& t = tris_[size_t(i)];
+                    float at, u, v;
+                    if (!Cross(t, o, d, reach, at, u, v)) continue;
+                    Strike s;
+                    float e1[3], e2[3];
+                    for (int k = 0; k < 3; ++k) {
+                        s.p[k] = o[k] + d[k] * at;
+                        e1[k] = t.v[1][k] - t.v[0][k]; e2[k] = t.v[2][k] - t.v[0][k];
+                        s.n[k] = t.n[0][k] * (1.0f - u - v) + t.n[1][k] * u + t.n[2][k] * v;
+                    }
+                    s.ng[0] = e1[1] * e2[2] - e1[2] * e2[1]; s.ng[1] = e1[2] * e2[0] - e1[0] * e2[2]; s.ng[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                    for (float* w : {s.ng, s.n}) {
+                        const float l = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+                        if (l > 1e-20f) for (int k = 0; k < 3; ++k) w[k] /= l;
+                    }
+                    if (s.n[0] * s.ng[0] + s.n[1] * s.ng[1] + s.n[2] * s.ng[2] < 0.0f) for (int k = 0; k < 3; ++k) s.ng[k] = -s.ng[k];   // (the winding says nothing of the side)
+                    f(s);
+                }
+            } else if (top < 62) { stack[top++] = n.left; stack[top++] = n.right; }
+        }
+    }
 private:
-    struct Tri { float v[3][3]; };
+    struct Tri { float v[3][3]; float n[3][3]; };   // corners and their normals
     struct Node { float low[3], high[3]; int first = 0, count = 0, left = -1, right = -1; };   // count 0: an inner node
     std::vector<Tri> tris_;
     std::vector<Node> nodes_;
-    static bool Cross(const Tri& t, const float o[3], const float d[3], float reach) {   // Moeller-Trumbore, both sides
+    static bool Cross(const Tri& t, const float o[3], const float d[3], float reach, float& hitAt, float& hitU, float& hitV) {   // Moeller-Trumbore, both sides
         float e1[3], e2[3], p[3], s[3], q[3];
         for (int k = 0; k < 3; ++k) { e1[k] = t.v[1][k] - t.v[0][k]; e2[k] = t.v[2][k] - t.v[0][k]; }
         p[0] = d[1] * e2[2] - d[2] * e2[1]; p[1] = d[2] * e2[0] - d[0] * e2[2]; p[2] = d[0] * e2[1] - d[1] * e2[0];
@@ -66,6 +106,7 @@ private:
         const float v = f * (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]);
         if (v < 0.0f || u + v > 1.0f) return false;
         const float at = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+        hitAt = at; hitU = u; hitV = v;
         return at > 1e-6f && at < reach;
     }
     int Split(std::vector<int>& order, int from, int to) {

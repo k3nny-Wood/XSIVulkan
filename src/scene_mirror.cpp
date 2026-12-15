@@ -80,6 +80,7 @@
 #include "volume_graph.h"
 #include "sky_texture.h"
 #include "mesh_rays.h"
+#include "bevel.h"
 #include <deque>
 #include <future>
 #include <array>
@@ -109,7 +110,7 @@ struct ParticleMaster { X3DObject root; std::vector<uint32_t> members; };
 // the particle's place in the cloud, and where it will be a little later (motion blur; `moves`: not where it is now)
 struct ParticleCopy { uint32_t master = 0; MATH::CMatrix4 local, later; bool moves = false; };
 
-struct PartPaint { std::string made; uint32_t texture[6] = {}, angleMap = 0; float strength = 0, steepest = 0; };   // PaintSlot's order
+struct PartPaint { std::string made; uint32_t texture[7] = {}, angleMap = 0; float strength = 0, steepest = 0; };   // PaintSlot's order
 
 struct Entry {
     std::vector<PartPaint> painted;   // by part: the pictures of materials that are painted per object
@@ -233,8 +234,8 @@ struct VolumeSpec {
 // Inputs of a Cycles material that come from nodes worked out here (procedural textures, math, a turned Mapping, mixed
 // shaders): painted over the UVs, from the material alone when they depend on the UVs only, else for each object that
 // wears it, from where on the object each place of the UVs is.
-enum PaintSlot { PaintColour, PaintRoughness, PaintMetallic, PaintAlpha, PaintEmission, PaintBump, kPaintSlots };
-static_assert(kPaintSlots == 6, "PartPaint::texture holds one picture a slot");
+enum PaintSlot { PaintColour, PaintRoughness, PaintMetallic, PaintAlpha, PaintEmission, PaintBump, PaintNormal, kPaintSlots };   // PaintNormal: a world direction, from a Bevel or Set Normal node
+static_assert(kPaintSlots == 7, "PartPaint::texture holds one picture a slot");
 struct SurfacePaint {
     volgraph::Graph graph;
     volgraph::Input input[kPaintSlots];
@@ -2060,12 +2061,15 @@ CyclesKind CyclesKindOf(const std::string& program) {
 
 bool NeedsPaint(const CRef& source, int depth);
 void PaintInputs(const Shader& shader, const std::vector<std::pair<int, Parameter>>& inputs, MaterialInfo& info, std::string& text);
+struct VolumeReader;
+bool NormalReader(VolumeReader& reader, const Parameter& normal, volgraph::Input& out);
 bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text);
 
 bool BumpHeights(const Parameter& normal, std::vector<std::pair<int, Parameter>>& painted);
 struct VolumeReader;
 volgraph::Input BumpReader(VolumeReader& reader, const Parameter& normal, int depth);
 Shader BumpNodeOn(const Parameter& normal);
+Shader NormalNodeOn(const Parameter& normal);
 
 void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::string& text) {
     const bool principled = kind == CyclesPrincipled, glass = kind == CyclesGlass || kind == CyclesRefraction;
@@ -2092,6 +2096,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             if (slot == PaintColour) base[0] = base[1] = base[2] = 1.0f;
             continue;
         }
+        if (wired && normal && NormalNodeOn(p).IsValid()) { painted.push_back({PaintNormal, p}); continue; }   // Bevel, Set Normal: painted as a direction
         const bool bumped = wired && normal && BumpHeights(p, painted);   // (a normal map under the Bump node is still read below)
         uint32_t map = 0;
         float mixed[3] = {0, 0, 0};
@@ -2879,7 +2884,7 @@ template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, c
             for (int x = 0; x < side; ++x) {
                 const float uv[2] = {(float(x) + 0.5f) / float(side), (float(y) + 0.5f) / float(side)};
                 const Place at = place(x, y, uv);
-                volgraph::Surface(paint.graph, paint.input[slot], at.g, at.o, uv, !colour, &values[(size_t(y) * side + x) * 3], at.attributes);
+                volgraph::Surface(paint.graph, paint.input[slot], at.g, at.o, uv, !colour && slot != PaintNormal, &values[(size_t(y) * side + x) * 3], at.attributes);
             }
     };
     const int threads = (std::min)((std::max)(int(std::thread::hardware_concurrency()), 1), 16);
@@ -2907,6 +2912,23 @@ template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, c
         if (!baked) ++g_nextTexture;
         baked = id;
         return steepest;
+    }
+    if (slot == PaintNormal) {   // a direction in the world: three numbers from -1 to 1, as colours
+        std::vector<uint8_t> packed(size_t(side) * size_t(side) * 4, 255);
+        for (size_t i = 0; i < size_t(side) * size_t(side); ++i) {
+            float* v = &values[i * 3];
+            const float length = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            for (int k = 0; k < 3; ++k) {
+                const float c = length > 1e-9f && length < 1e9f ? v[k] / length : k == 1 ? 1.0f : 0.0f;
+                packed[i * 4 + k] = uint8_t((c * 0.5f + 0.5f) * 255.0f + 0.5f);
+            }
+        }
+        const uint32_t id = baked ? baked : g_nextTexture;
+        std::string err;
+        if (!InteropSetTexture(id, packed.data(), side, side, err)) { Warn(text, "a normal picture could not be made: " + err); return 1.0f; }
+        if (!baked) ++g_nextTexture;
+        baked = id;
+        return 1.0f;
     }
     float strength = slot == PaintEmission ? least : 1.0f;
     if (slot == PaintEmission) for (float v : values) strength = (std::max)(strength, v);   // brighter than 1: kept in the strength
@@ -3028,7 +3050,7 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
         info.paint = paint;
         return;
     }
-    const char* names[] = {"colour", "roughness", "metallic", "alpha", "emission", "bump"};
+    const char* names[] = {"colour", "roughness", "metallic", "alpha", "emission", "bump", "normal"};
     auto flat = [](int, int, const float uv[2]) { return Place{{uv[0], uv[1], 0.5f}, {uv[0] * 2.0f - 1.0f, uv[1] * 2.0f - 1.0f, 0.0f}, nullptr}; };
     float peak = 1.0f;
     info.angleMap = 0;
@@ -3059,6 +3081,7 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
         else if (slot == PaintMetallic) { info.metallicMap = baked.id; info.metallic = 1.0f; info.packedMaps &= ~4; }
         else if (slot == PaintAlpha) { info.alphaMap = baked.id; info.alphaGrey = true; info.alpha = 1.0f; info.alphaMode = 2; }
         else if (slot == PaintBump) { if (g_paintStrength[key] > 0.0f) { info.normalB = baked.id; info.bumpSlope = g_paintStrength[key]; } }
+        else if (slot == PaintNormal) { info.normalB = baked.id; info.bumpSlope = -5.0f; }   // a world direction a pixel (mesh.frag)
         else { info.emissiveMap = baked.id; info.paintStrength = g_paintStrength[key]; for (int k = 0; k < 3; ++k) info.emission[k] *= info.paintStrength; }
         text += std::string("; ") + names[slot] + " painted from its nodes" + (paint->deep ? " on each object's UVs" : "");
     }
@@ -3069,6 +3092,7 @@ void PaintInputs(const Shader& shader, const std::vector<std::pair<int, Paramete
     auto paint = std::make_shared<SurfacePaint>();
     VolumeReader reader{paint->graph, {}, {}, 0};
     for (const auto& one : inputs) {
+        if (one.first == PaintNormal) { paint->use[one.first] = NormalReader(reader, one.second, paint->input[one.first]); continue; }
         paint->input[one.first] = one.first == PaintBump ? BumpReader(reader, one.second, 0) : reader.Read(one.second, 0.0f);
         paint->use[one.first] = paint->input[one.first].node >= 0;
     }
@@ -3126,6 +3150,38 @@ volgraph::Input BumpReader(VolumeReader& reader, const Parameter& normal, int de
         if (more.node >= 0) { sum = any ? math("add", sum, more) : more; any = true; }
     }
     return any ? sum : none;
+}
+
+// A Bevel or Set Normal node on a Normal input (past Softimage's converters), if there is one.
+Shader NormalNodeOn(const Parameter& normal) {
+    const Shader node = ShaderBehind(CRef(Through(normal).GetSource()));
+    if (!node.IsValid()) return Shader();
+    const std::string program = node.GetProgID().GetAsciiString();
+    return program.find("CyclesBevel") != std::string::npos || program.find("CyclesSetNormal") != std::string::npos ? node : Shader();
+}
+
+// The direction in the world such a node gives the surface's normal, as something to paint (PaintNormal). Set Normal takes its
+// direction in the renderer's axes (Cycles' z is up; Softimage's world: x, z, -y of it) unless a node is wired to it.
+bool NormalReader(VolumeReader& reader, const Parameter& normal, volgraph::Input& out) {
+    const Shader node = NormalNodeOn(normal);
+    if (!node.IsValid()) return false;
+    const std::string program = node.GetProgID().GetAsciiString();
+    if (program.find("CyclesSetNormal") != std::string::npos) {
+        const Parameter direction = node.GetParameter(L"Direction");
+        if (direction.IsValid() && direction.GetSource().IsValid()) { out = reader.Read(direction, 0.0f); reader.key += "setnormal;"; return true; }
+        const float c[3] = {NumberOf(node.GetParameter(L"direction_x"), 0.0f), NumberOf(node.GetParameter(L"direction_y"), 1.0f), NumberOf(node.GetParameter(L"direction_z"), 0.0f)};
+        out = volgraph::Input();
+        out.value = {c[0], c[2], -c[1]};
+        reader.key += "setnormal" + std::to_string(c[0]) + "," + std::to_string(c[1]) + "," + std::to_string(c[2]) + ";";
+        return true;
+    }
+    const Parameter radius = node.GetParameter(L"Radius"), below = node.GetParameter(L"Normal");
+    if (radius.IsValid() && radius.GetSource().IsValid()) reader.Once("Bevel: a radius wired to it is not read; its own value is used");
+    if (below.IsValid() && below.GetSource().IsValid()) reader.Once("Bevel: a normal wired to it is not combined with the bevel");
+    char name[64];
+    snprintf(name, sizeof name, "bevel:%g:%d", double((std::max)(NumberOf(radius, 0.05f), 0.0f)), int((std::max)(NumberOf(node.GetParameter(L"Samples"), 4.0f), 1.0f)));
+    out = reader.OwnValue(name, "vector");
+    return true;
 }
 
 // What a shader that is mixed with others says of a surface.
@@ -3362,6 +3418,7 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
         if (FindNormalClip(leaf.normal.GetSource(), false, 0, clip)) { ImageClip2 picture(clip); info.normalMap = LoadClip(picture, true, loaded); }
         if (info.normalMap) { float amount = 1.0f; if (NormalStrength(leaf.normal.GetSource(), 0, amount)) info.normalScale = amount; }
     }
+    if (leaf.normal.IsValid() && NormalNodeOn(leaf.normal).IsValid()) paint->use[PaintNormal] = NormalReader(reader, leaf.normal, paint->input[PaintNormal]);
     if (leaf.normal.IsValid() && BumpNodeOn(leaf.normal).IsValid()) {
         paint->input[PaintBump] = BumpReader(reader, leaf.normal, 0);
         paint->use[PaintBump] = paint->input[PaintBump].node >= 0;
@@ -3674,6 +3731,7 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
         std::vector<std::vector<float>> sets(named);
         unsigned long long values = 1469598103934665603ull;
         int normals = -1, tangents = -1, trueNormals = -1;   // the names whose values are finished texel by texel
+        std::vector<int> bevels;   // (Bevel nodes: worked out against the mesh at each texel)
         bool byPlace = false;   // whether any value differs from texel to texel
         std::vector<char> whole(named, 0), island(named, 0);   // the same all over the object, or over each piece: not blended (to the last bit)
         for (size_t a = 0; a < named; ++a) {
@@ -3682,6 +3740,7 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                 const std::string what = name.substr(1);
                 OwnValues(e, what, data, indices, acc, sets[a]);
                 if (what == "normal") normals = int(a);
+                if (what.compare(0, 6, "bevel:") == 0) bevels.push_back(int(a));
                 if (what == "tangent") tangents = int(a);
                 if (what == "truenormal") trueNormals = int(a);
                 whole[a] = what == "random" || what == "color" || what == "passid" || what == "location" || (what.size() == 2 && (what[0] == 'm' || what[0] == 'i'));
@@ -3695,12 +3754,14 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
             for (float v : sets[a]) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; }
         }
         if (PlaceUse(paint.graph) & 1) values ^= PlaceKey(e.object, 1);
+        if (!bevels.empty()) { for (float v : data) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; } for (uint32_t i : indices) values = (values ^ i) * 1099511628211ull; }
         const std::string key = paint.key + " " + std::to_string(uvs) + " " + std::to_string(values) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
         if (made.made == key) continue;
         const int side = paint.size;
         std::vector<float> at(size_t(side) * side * 3, 0.0f);
         std::vector<float> with(size_t(side) * side * named * 4, 0.0f);   // the colour sets' values at each texel
         std::vector<uint8_t> covered(size_t(side) * side, 0);
+        std::vector<float> faceAt(bevels.empty() ? 0 : size_t(side) * side * 3, 0.0f), normalAt(faceAt.size(), 0.0f);   // the triangle's and the interpolated normal, object space
         bool any = false;
         for (uint32_t i = part.first; i + 2 < part.first + part.count && i + 2 < indices.size(); i += 3) {
             const float* v[3];
@@ -3727,6 +3788,15 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                     for (float& c : face) c /= length > 0.0f ? std::sqrt(length) : 1.0f;
                 }
             }
+            float flat[3] = {0, 0, 0};
+            if (!bevels.empty()) {
+                float a[3], b[3], side3 = 0.0f;
+                for (int k = 0; k < 3; ++k) { a[k] = v[1][k] - v[0][k]; b[k] = v[2][k] - v[0][k]; }
+                flat[0] = a[1] * b[2] - a[2] * b[1]; flat[1] = a[2] * b[0] - a[0] * b[2]; flat[2] = a[0] * b[1] - a[1] * b[0];
+                for (int k = 0; k < 3; ++k) side3 += flat[k] * (v[0][3 + k] + v[1][3 + k] + v[2][3 + k]);
+                const float length = std::sqrt(flat[0] * flat[0] + flat[1] * flat[1] + flat[2] * flat[2]);
+                for (float& c : flat) c = length > 0.0f ? c / length * (side3 < 0.0f ? -1.0f : 1.0f) : c;
+            }
             const int left = int(std::floor((std::min)({x[0], x[1], x[2]}))), right = (std::min)(int(std::ceil((std::max)({x[0], x[1], x[2]}))), left + side);
             const int bottom = int(std::floor((std::min)({y[0], y[1], y[2]}))), top = (std::min)(int(std::ceil((std::max)({y[0], y[1], y[2]}))), bottom + side);
             for (int py = bottom; py <= top; ++py)
@@ -3741,6 +3811,7 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                         for (int k = 0; k < 4; ++k)
                             with[(texel * named + a) * 4 + k] = w0 * sets[a][size_t(indices[i]) * 4 + k] + w1 * sets[a][size_t(indices[i + 1]) * 4 + k] + w2 * sets[a][size_t(indices[i + 2]) * 4 + k];
                     if (trueNormals >= 0) for (int k = 0; k < 3; ++k) with[(texel * named + size_t(trueNormals)) * 4 + k] = face[k];
+                    if (!bevels.empty()) for (int k = 0; k < 3; ++k) { faceAt[texel * 3 + k] = flat[k]; normalAt[texel * 3 + k] = w0 * v[0][3 + k] + w1 * v[1][3 + k] + w2 * v[2][3 + k]; }
                     for (size_t a = 0; a < named; ++a)
                         if (whole[a] || island[a]) for (int k = 0; k < 4; ++k) with[(texel * named + a) * 4 + k] = sets[a][size_t(indices[i]) * 4 + k];
                     covered[texel] = 1;
@@ -3766,12 +3837,50 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                     for (size_t from : around)
                         if (covered[from]) {
                             for (int k = 0; k < 3; ++k) at[here * 3 + k] = at[from * 3 + k];
+                            for (size_t k = 0; k < faceAt.size() / size_t(side * side) && !faceAt.empty(); ++k) { faceAt[here * 3 + k] = faceAt[from * 3 + k]; normalAt[here * 3 + k] = normalAt[from * 3 + k]; }
                             for (size_t k = 0; k < named * 4; ++k) with[here * named * 4 + k] = with[from * named * 4 + k];
                             next[here] = 1;
                             break;
                         }
                 }
             covered.swap(next);
+        }
+        if (!bevels.empty()) {   // each Bevel node's normal, from rays against the whole mesh around the texel (object space), then into the world
+            MeshRays rays;
+            rays.Build(data, indices);
+            MATH::CMatrix4 placed = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
+            double size = 1.0;
+            for (short r = 0; r < 3; ++r) size *= std::sqrt(placed.GetValue(r, 0) * placed.GetValue(r, 0) + placed.GetValue(r, 1) * placed.GetValue(r, 1) + placed.GetValue(r, 2) * placed.GetValue(r, 2));
+            const float scale = std::cbrt(size) > 1e-9 ? float(std::cbrt(size)) : 1.0f;
+            const bool back = placed.InvertInPlace();
+            auto unitOf = [](float x[3]) { const float l = std::sqrt(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]); if (l > 0.0f) for (int k = 0; k < 3; ++k) x[k] /= l; };
+            for (int a : bevels) {
+                const std::string& name = paint.graph.attributes[size_t(a)];
+                const char* args = name.c_str() + 7;   // "\x01bevel:<radius>:<samples>"
+                const float radius = float(atof(args)) / scale;
+                const char* colon = std::strchr(args, ':');
+                const int samples = colon ? (std::max)(atoi(colon + 1), 1) * 8 : 32;   // (the render adds up many; a few more rays each here)
+                auto rows = [&](size_t from, size_t to) {
+                    for (size_t t = from; t < to; ++t) {
+                        if (!covered[t]) continue;
+                        float N[3] = {normalAt[t * 3], normalAt[t * 3 + 1], normalAt[t * 3 + 2]}, Ng[3] = {faceAt[t * 3], faceAt[t * 3 + 1], faceAt[t * 3 + 2]}, got[3];
+                        unitOf(N); unitOf(Ng);
+                        if (Ng[0] == 0.0f && Ng[1] == 0.0f && Ng[2] == 0.0f) continue;
+                        bevel::Normal(rays, &at[t * 3], Ng, N, radius, samples, got);
+                        float* to = &with[(t * named + size_t(a)) * 4];
+                        if (back) {
+                            float w[3];
+                            for (short k = 0; k < 3; ++k) w[k] = float(got[0] * placed.GetValue(k, 0) + got[1] * placed.GetValue(k, 1) + got[2] * placed.GetValue(k, 2));
+                            unitOf(w);
+                            for (int k = 0; k < 3; ++k) to[k] = w[k];
+                        }
+                    }
+                };
+                const size_t threads = (std::min)((std::max)(size_t(std::thread::hardware_concurrency()), size_t(1)), size_t(16)), all = size_t(side) * side;
+                std::vector<std::thread> pool;
+                for (size_t t = 0; t < threads; ++t) pool.emplace_back(rows, all * t / threads, all * (t + 1) / threads);
+                for (std::thread& t : pool) t.join();
+            }
         }
         if (normals >= 0 || tangents >= 0) {
             MATH::CMatrix4 m = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
@@ -5691,6 +5800,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             const float slope = info.paint && info.paint->deep && p < e.painted.size() && info.paint->use[PaintBump] ? e.painted[p].steepest : 0.0f;
             d.mask = info.mask; d.textureB = info.textureB; d.normalB = info.normalB; d.roughnessB = info.roughnessB;
             if (slope > 0.0f) { d.normalB = e.painted[p].texture[PaintBump]; d.bumpSlope = slope; }   // this object's own heights
+            if (info.paint && info.paint->deep && p < e.painted.size() && info.paint->use[PaintNormal] && e.painted[p].texture[PaintNormal]) { d.normalB = e.painted[p].texture[PaintNormal]; d.bumpSlope = -5.0f; }
             std::memcpy(d.subsurfaceColor, info.subsurfaceColor, sizeof d.subsurfaceColor);
             std::memcpy(d.subsurfaceRadius, info.subsurfaceRadius, sizeof d.subsurfaceRadius);
             std::memcpy(d.emission, info.emission, sizeof d.emission);
