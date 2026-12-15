@@ -127,7 +127,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float tiling[4];  // x: 1 when the lights are in the storage buffer, y: 1 when they are culled by tiles, z: tile size in pixels, w: cut-off (CullLights)
 };
 constexpr uint32_t kRayTextures = 256;
-struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4], edge[4], behind[4], angle[4], angleMore[4], toon[4]; };   // as in mesh.frag
+struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4], edge[4], behind[4], angle[4], angleMore[4], toon[4], hair[4], hairB[4], hairC[4]; };   // as in mesh.frag
 struct GpuPlace { float rows[3][4], later[3][4]; uint32_t item[4]; };   // as in place.glsl
 constexpr int kMaps = 14;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha; mask, and the upper layer's base, normal, roughness; the angle pictures
 constexpr uint32_t kMaterialSets = 1000;
@@ -3557,6 +3557,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         e.edge[3] = d.diffuseShare;
         e.sheenTint[3] = float(d.sheenKind);
         std::memcpy(e.toon, d.toon, sizeof e.toon);
+        std::memcpy(e.hair, d.hair, sizeof e.hair); std::memcpy(e.hairB, d.hairB, sizeof e.hairB); std::memcpy(e.hairC, d.hairC, sizeof e.hairC);
         std::memcpy(e.behind, d.translucent, sizeof e.behind);
         const bool angled = d.angleMap && S.textures.count(d.angleMap);
         for (int k = 0; k < 4; ++k) { e.angle[k] = angled ? d.angle[k] : 0.0f; e.angleMore[k] = angled ? d.angle[4 + k] : 0.0f; }

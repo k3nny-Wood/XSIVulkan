@@ -171,6 +171,7 @@ struct DrawItem {
     float sheen = 0.0f, sheenRoughness = 0.5f, sheenTint[3] = {1.0f, 1.0f, 1.0f};
     float edgeTint[3] = {1.0f, 1.0f, 1.0f}, diffuseShare = 1.0f;   // a metal's F82 colour; the diffuse light kept on this side
     int sheenKind = 0;   // 0: the PBR node's sheen; 1: Cycles Principled's; 2: a Cycles Sheen shader's
+    float hair[4] = {0, 0, 0, 0}, hairB[4] = {0, 0, 0, 0}, hairC[4] = {0, 0, 0, 0};   // a Cycles Hair shader (as in mesh.frag)
     float toon[4] = {0, 0, 0, 0};   // a Cycles Toon shader: kind (1 diffuse, 2 glossy; 0 none), size and smoothness (radians), its share
     float translucent[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // light from behind: its colour, or ([3]) that share of the surface's own
     float anisotropy = 0.0f, anisotropyRotation = 0.0f;   // 0..1, turns

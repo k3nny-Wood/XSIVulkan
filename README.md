@@ -193,6 +193,14 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   the scene's lights (matches a Cycles render with one point light); the surroundings' light is the plain diffuse or mirror
   one, a Glossy toon's mirror image is blurred by the cone's width, and in a Mix the toon shape is used for the whole surface
   with the toon's share as the weight.
+- **Hair BSDF** (Reflection or Transmission) and **Principled Hair BSDF**: Cycles' own formulas (bsdf_hair.h and the
+  Chiang model of bsdf_principled_hair_chiang.h, checked number for number against the Cycles code), lit by the scene's
+  lights; the surroundings light the strand as a diffuse surface of its colour. Meant for **hair and ICE strands**, which
+  are drawn as tubes; their Cycles material is now used too (it was not read before). Direction along the strand as in
+  Cycles. Not done: the Huang model (drawn as Chiang), Random Color / Random Roughness, a wired Tangent, pictures on
+  the colours. On a plain mesh Cycles uses the triangles' own edge directions, which cannot be matched; the surface's
+  UV directions stand in. The transmission lobe only lights from behind the strand's normal (Cycles' sampling adds noise
+  to this that is not drawn).
 - **Hair Info**, **Particle Info**, **Point Info** and **Volume Info**: a mesh has no hair, particles, points or volume grid, so their outputs
   are 0 as in Cycles (Particle Info's Random is the constant Cycles hashes from particle 0, 0.86), which lets a material that
   uses them draw the way its Cycles render does.

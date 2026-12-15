@@ -24,13 +24,16 @@ layout(set = 0, binding = 13) uniform sampler2D angleMap;     // what changes wi
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; vec4 angle; vec4 angleMore; vec4 toon; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; vec4 angle; vec4 angleMore; vec4 toon; vec4 hair; vec4 hairB; vec4 hairC; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
 // maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
 // glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
 // coat: weight, roughness, index of refraction; coatTint: colour the light takes through it
 // sheen: weight, roughness, anisotropy, anisotropy rotation (turns); sheenTint: colour
 // toon: kind (1 a diffuse toon, 2 a glossy one), size and smoothness in radians, share of the surface
+// hair: kind (1 Hair reflection, 2 Hair transmission, 3 Principled Hair), share, offset (radians; the tilt, negated), index of refraction;
+// hairB: the two roughnesses (Hair) or variance, azimuthal scale and coat's variance (Principled); hairC: absorption (Principled), and
+// in w whether the surface is a tube along a strand (1) or a mesh (0)
 // glass: transmission (0 in every pass but the one for see-through surfaces), index of refraction; shade: off the specular tint
 layout(set = 1, binding = 6, std430) readonly buffer Extras { Extra extras[]; };
 layout(location = 2) flat in uint vItem;
@@ -92,6 +95,8 @@ vec3 gEdge = vec3(1.0), gBehind = vec3(0.0);   // a metal's colour towards grazi
 float gDiffuseShare = 1.0;
 vec4 gToon = vec4(0.0);   // a Toon shader: kind (1 diffuse, 2 glossy), size, smoothness (radians), share
 vec3 gToonColour = vec3(1.0);
+vec4 gHair = vec4(0.0), gHairB = vec4(0.0), gHairC = vec4(0.0);   // a Hair shader (the Extra's hair, hairB, hairC)
+vec3 gHairColour = vec3(1.0), gStrand = vec3(0.0);   // its colour; the direction of the strand (the surface's v direction)
 int gSheenKind = 0;   // 0: the PBR node's (Charlie); 1: Cycles Principled's, which dims what is under it; 2: a Sheen shader's
 
 // Schlick's reflectance; none at all for a surface that reflects nothing head on (a diffuse or translucent shader)
@@ -163,6 +168,110 @@ float toonLobe(float c) {
     return strength / (2.0 * kPi * max(1.0 - cos(cone), 1e-5));
 }
 
+// Cycles' hair shaders, as light from one direction `l` gives them (no cosine: bsdf_hair.h, bsdf_principled_hair_chiang.h).
+// `x` is the strand's direction, `w` that to the eye, `n` the surface's normal (a tube's: where across it the eye looks).
+float hairCosFromSin(float s) { return sqrt(max(1.0 - s * s, 0.0)); }
+vec3 simpleHair(vec3 x, vec3 w, vec3 l, vec3 n) {
+    const bool transmission = gHair.x > 1.5;
+    if ((dot(n, l) < 0.0) != transmission) return vec3(0.0);
+    const float offset = gHairC.w > 0.5 ? gHair.z : 0.0, r1 = gHairB.x, r2 = gHairB.y;   // (a mesh has no offset)
+    const float iz = dot(x, w);
+    const vec3 locy = normalize(w - x * iz);
+    const float thetaR = 0.5 * kPi - acos(clamp(iz, -1.0, 1.0));
+    const float woZ = dot(x, l);
+    const vec3 woY = normalize(l - x * woZ);
+    const float thetaI = 0.5 * kPi - acos(clamp(woZ, -1.0, 1.0));
+    if (0.5 * kPi - abs(thetaI) < 0.001) return vec3(0.0);
+    const float costhetaI = cos(thetaI), i1 = 1.0 / r1, i2 = 1.0 / r2;
+    const float aR = atan(((0.5 * kPi + thetaR) * 0.5 - offset) * i1), bR = atan(((-0.5 * kPi + thetaR) * 0.5 - offset) * i1);
+    const float thetaH = (thetaI + thetaR) * 0.5, t = thetaH - offset;
+    const float thetaPdf = r1 / (2.0 * (t * t + r1 * r1) * (aR - bR) * costhetaI);
+    float value;
+    if (!transmission) {
+        const float cosphi = dot(woY, locy);
+        if (cosphi < 0.0) return vec3(0.0);
+        float phi = acos(clamp(cosphi, -1.0, 1.0)) * i2;
+        phi = abs(phi) < kPi ? phi : kPi;
+        value = cos(phi * 0.5) * 0.25 * i2 * thetaPdf;
+    } else {
+        const float phi = acos(clamp(dot(woY, locy), -1.0, 1.0));
+        const float cTT = 2.0 * atan(0.5 * kPi / r2), p = kPi - abs(phi);
+        // (the transmission's own angle range, bsdf_hair_transmission_eval)
+        const float aTT = atan(((0.5 * kPi + thetaR) * 0.5 - offset) * i1), bTT = atan(((-0.5 * kPi + thetaR) * 0.5 - offset) * i1);
+        value = r2 / (cTT * (p * p + r2 * r2)) * r1 / (2.0 * (t * t + r1 * r1) * (aTT - bTT) * costhetaI);
+    }
+    return vec3(max(value, 0.0));
+}
+
+float hairBessel(float x) {
+    x *= x;
+    float val = 1.0 + 0.25 * x, power = x * x, factorial = 1.0, quad = 16.0;
+    for (int i = 2; i < 10; ++i) {
+        factorial *= float(i * i);
+        val += power / (quad * factorial);
+        power *= x; quad *= 4.0;
+    }
+    return val;
+}
+float hairLogBessel(float x) { return x > 12.0 ? x + 0.5 * (1.0 / (8.0 * x) - 1.8378771 - log(x)) : log(hairBessel(x)); }
+float hairLogistic(float x, float s) { const float e = exp(-abs(x) / s); return e / (s * (1.0 + e) * (1.0 + e)); }
+float hairLongitudinal(float sinI, float cosI, float sinO, float cosO, float v) {
+    const float inv = 1.0 / v, cosArg = cosI * cosO * inv, sinArg = sinI * sinO * inv;
+    if (v <= 0.1) return exp(hairLogBessel(cosArg) - sinArg - inv + 0.6931 + log(0.5 * inv));
+    return exp(-sinArg) * hairBessel(cosArg) / (sinh(inv) * 2.0 * v);
+}
+float hairAzimuthal(float phi, int p, float s, float gammaO, float gammaT) {
+    const float d = 2.0 * float(p) * gammaT - 2.0 * gammaO + float(p) * kPi;
+    const float a = phi - d + kPi, wrapped = a - 2.0 * kPi * floor(a / (2.0 * kPi)) - kPi;
+    const float cdf = -kPi / s > 88.0 ? 0.0 : 1.0 / (1.0 + exp(kPi / s));
+    return hairLogistic(wrapped, s) / max(1.0 - 2.0 * cdf, 1e-6);
+}
+float hairFresnel(float cosi, float eta) {
+    const float c = abs(cosi);
+    float g = eta * eta - 1.0 + c * c;
+    if (g <= 0.0) return 1.0;
+    g = sqrt(g);
+    const float a = (g - c) / (g + c), b = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
+    return 0.5 * a * a * (1.0 + b * b);
+}
+vec3 chiangHair(vec3 x, vec3 w, vec3 l, vec3 ng) {
+    const float v = gHairB.x, s = gHairB.y, m0 = gHairB.z, alpha = gHair.z, eta = gHair.w;
+    const vec3 y = normalize(cross(x, w)), z = normalize(cross(x, y));
+    const vec3 localO = vec3(dot(w, x), dot(w, y), dot(w, z)), localI = vec3(dot(l, x), dot(l, y), dot(l, z));
+    const float sinO = localO.x, cosO = hairCosFromSin(sinO), phiO = atan(localO.z, localO.y);
+    const float sinTo = sinO / eta, cosTo = hairCosFromSin(sinTo);
+    const float sinGo = dot(cross(ng, x), z), cosGo = hairCosFromSin(sinGo), gammaO = asin(clamp(sinGo, -1.0, 1.0));
+    const float sinGt = sinGo * cosO / sqrt(max(eta * eta - sinO * sinO, 1e-6)), cosGt = hairCosFromSin(sinGt), gammaT = asin(clamp(sinGt, -1.0, 1.0));
+    const vec3 T = exp(-gHairC.rgb * (2.0 * cosGt / max(cosTo, 1e-4)));
+    const float f = hairFresnel(cosO * cosGo, eta);
+    vec3 ap[4];
+    ap[0] = vec3(f);
+    vec3 col = (1.0 - f) * (1.0 - f) * T;
+    ap[1] = col;
+    col *= T * f; ap[2] = col;
+    col *= T * f / max(vec3(1.0) - T * f, vec3(1e-6)); ap[3] = col;
+    const float sinI = localI.x, cosI = hairCosFromSin(sinI), phi = atan(localI.z, localI.y) - phiO;
+    // tilted angles of each bounce (hair_alpha_angles)
+    const float s1 = sin(alpha), c1 = hairCosFromSin(s1), s2 = 2.0 * s1 * c1, c2 = c1 * c1 - s1 * s1, s4 = 2.0 * s2 * c2, c4 = c2 * c2 - s2 * s2;
+    float angles[6];
+    angles[0] = sinO * c2 - cosO * s2; angles[1] = abs(cosO * c2 + sinO * s2);
+    angles[2] = sinO * c1 + cosO * s1; angles[3] = abs(cosO * c1 - sinO * s1);
+    angles[4] = sinO * c4 + cosO * s4; angles[5] = abs(cosO * c4 - sinO * s4);
+    vec3 result = vec3(0.0);
+    for (int i = 0; i < 3; ++i) {
+        const float mp = hairLongitudinal(sinI, cosI, angles[2 * i], angles[2 * i + 1], i == 0 ? m0 : i == 1 ? 0.25 * v : 4.0 * v);
+        result += ap[i] * mp * hairAzimuthal(phi, i, s, gammaO, gammaT);
+    }
+    result += ap[3] * hairLongitudinal(sinI, cosI, sinO, cosO, 4.0 * v) * (0.5 / kPi);
+    return result;
+}
+// the hair shader's reflectance for light from `l`, times the colour that goes with it
+vec3 hairLight(vec3 n, vec3 v, vec3 l) {
+    if (dot(gStrand, gStrand) < 1e-12) return vec3(0.0);
+    const vec3 x = normalize(gStrand);
+    return gHair.x > 2.5 ? chiangHair(x, v, l, n) : gHairColour * simpleHair(x, v, l, n);
+}
+
 // metallic-roughness: the GGX highlight, returned, and Lambert's diffuse light without the surface colour in `diffuse`
 // The highlight is that of light from `s`, with the surface's roughness widened by `wider` (both for area lights).
 vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec3 f0, float roughness, float metallic, inout vec3 diffuse) {
@@ -226,6 +335,13 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         float reach;
         const vec3 l = towardsLight(i, p, reach);
         if (reach <= 0.0) continue;
+        const float hairShare = gHair.x > 0.5 ? gHair.y : 0.0;
+        if (hairShare > 0.0) {   // a hair shader: light from every side (the far one through the strand), not shadowed by its own tube
+            const float open = shadowAt(i, p, dot(n, l) > 0.0 ? n : -n) * direct;
+            colour += hairShare * lightAt(i).color.rgb * (kPi * reach * open) * hairLight(n, v, l);
+            if (hairShare > 0.999) continue;
+        }
+        const float keep = 1.0 - hairShare;
         if (dot(n, l) <= 0.0) {   // the far side's light, through a translucent surface (which must not shadow itself)
             if (gBehind != vec3(0.0)) behind += lightAt(i).color.rgb * (-dot(n, l) * reach * shadowOf(i, p, lightAt(i).color.w < -1.5 ? -gFace : -n) * direct);
             continue;
@@ -243,7 +359,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
             wider = sqrt(light.axisV.w / kPi) / (2.0 * length(to));
             if (light.shape.x > 0.5) shown = 1.0 - lampShare(roughness);   // the rest is what the surface mirrors
         }
-        const vec3 radiance = light.color.rgb * (kPi * reach * open);
+        const vec3 radiance = light.color.rgb * (kPi * reach * open * keep);
         vec3 lambert = vec3(0.0);
         const vec3 ggx = shown * reflectance(n, v, l, s, wider, radiance, f0, roughness, metallic, lambert);
         colour += gToon.x > 1.5 ? ggx * (1.0 - gToon.w) : ggx;
@@ -531,6 +647,7 @@ void shadeSurface() {
         gSheenKind = int(extra.sheenTint.w + 0.5);
         gEdge = extra.edge.rgb; gDiffuseShare = extra.edge.w;
         gToon = extra.toon; gToonColour = albedo;
+        gHair = extra.hair; gHairB = extra.hairB; gHairC = extra.hairC; gHairColour = albedo; gStrand = gHairC.w > 0.5 || gHair.x < 2.5 ? b : t;   // (a mesh with a Principled Hair shader: Cycles takes its u direction)
         gBehind = extra.behind.rgb + albedo * extra.behind.w;
         vec3 diffuse, weight;
         vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(glows);

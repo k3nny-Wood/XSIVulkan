@@ -143,6 +143,7 @@ struct Entry {
     std::string splitKey;       // what the processor's split was made for
     uint32_t splitCamera = 0;   // ... and with which of the cameras
     float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};   // the points' bounds (a volume's box)
+    bool strands = false;       // drawn as tubes along strands (hair, ICE strands): a Hair shader's strand direction is their v
     std::string cloudNote;      // what the last read of a point cloud found (XsiVkStale tells)
     bool deforming = false;     // its points moved at the last frame change (skin, envelope, shapes...): motion blur reads them a little later too
     bool hasLater = false;      // the renderer has those later points
@@ -274,6 +275,7 @@ struct MaterialInfo {
     float edgeTint[3] = {1, 1, 1}, diffuseShare = 1.0f, translucent[4] = {0, 0, 0, 0};
     int sheenKind = 0;   // as in mesh.frag
     float toon[4] = {0, 0, 0, 0};   // a Toon shader: kind (1 diffuse, 2 glossy; 0 none), size and smoothness (radians), its share of the surface
+    float hair[12] = {0};           // a Hair shader: [0] kind (1 reflection, 2 transmission, 3 principled), [1] share, then its numbers (mesh.frag)
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     // the mesh's vertex colours: 0 its first set (multiplies the colour), 1 the set colourSet names (the Cycles node on
     // the base colour), 2 none (the nodes that read them paint them)
@@ -3264,6 +3266,7 @@ struct Leaf {
     bool microfiber = true;   // (a Sheen shader's other model, Ashikhmin's, is drawn as the PBR node's sheen)
     float edge[3] = {1, 1, 1}, anisotropy = 0.0f, rotation = 0.0f;   // a Metallic shader's
     float toon[4] = {0, 0, 0, 0};   // a Toon shader's (MaterialInfo::toon)
+    float hair[12] = {0};           // a Hair shader's (MaterialInfo::hair)
 };
 
 // the parts of a mix which are not painted: their shares are worked out from a plain factor (a painted one counts as half)
@@ -3289,6 +3292,11 @@ void MixLayers(Leaf& leaf, const Leaf& a, const Leaf& b, float t, bool add) {
     for (int k = 0; k < 3; ++k) leaf.toon[k] = toon.toon[k];
     leaf.toon[3] = (std::min)(shareA + shareB, 1.0f);
     if (shareA + shareB <= 0) leaf.toon[0] = 0.0f;
+    const float hairA = a.hair[0] > 0 ? a.hair[1] * wa : 0.0f, hairB = b.hair[0] > 0 ? b.hair[1] * wb : 0.0f;
+    const Leaf& hair = hairA > 0 || hairB <= 0 ? a : b;   // one hair shader's shape for the whole surface
+    for (int k = 0; k < 12; ++k) leaf.hair[k] = hair.hair[k];
+    leaf.hair[1] = (std::min)(hairA + hairB, 1.0f);
+    if (hairA + hairB <= 0) leaf.hair[0] = 0.0f;
 }
 
 // A conductor's reflectance from its index of refraction and extinction, at the given cosine
@@ -3434,6 +3442,63 @@ bool ReadLeaf(const Shader& shader, VolumeReader& reader, Leaf& leaf, int depth)
         leaf.toon[0] = glossy ? 2.0f : 1.0f; leaf.toon[1] = size * 1.5707964f; leaf.toon[2] = smooth * 1.5707964f; leaf.toon[3] = 1.0f;
         if (glossy) leaf.roughness = Fixed((std::min)((std::max)(size + smooth, 0.1f), 1.0f));   // the cone's width, for the surroundings' mirror image
         reader.key += std::to_string(size) + "," + std::to_string(smooth) + (glossy ? "g," : "d,");
+    } else if (has("CyclesHairBSDF")) {
+        // along a hair's strand (the tube's v direction); lit by the lights only, its surroundings light it as a diffuse surface
+        const bool transmission = TextOf(shader.GetParameter(L"Component"), "Reflection") == "Transmission";
+        leaf.colour = colour(L"Color"); leaf.roughness = Fixed(1.0f);
+        const auto unit = [](float v) { return (std::min)((std::max)(v, 0.001f), 1.0f); };
+        const float offset = NumberOf(shader.GetParameter(L"Offset"), 0.0f), u = unit(NumberOf(shader.GetParameter(L"RoughnessU"), 0.1f)), v = unit(NumberOf(shader.GetParameter(L"RoughnessV"), 1.0f));
+        leaf.hair[0] = transmission ? 2.0f : 1.0f; leaf.hair[1] = 1.0f; leaf.hair[2] = -offset; leaf.hair[4] = u; leaf.hair[5] = v;
+        reader.key += "hair" + std::to_string(leaf.hair[0]) + "," + std::to_string(offset) + "," + std::to_string(u) + "," + std::to_string(v) + ",";
+    } else if (has("CyclesPrincipledHairBSDF")) {
+        // Chiang's model (bsdf_principled_hair_chiang.h); the Huang model is drawn as that one
+        const auto number = [&](const wchar_t* name, float fallback) { return NumberOf(shader.GetParameter(name), fallback); };
+        const auto rgb = [&](const wchar_t* name, float out[3], float fallback) {
+            volgraph::Input in = Fixed(fallback);
+            reader.Colour(shader, name, in);
+            if (in.node >= 0) { reader.Once("Principled Hair BSDF: a picture on a colour is not shown; its value is used"); out[0] = out[1] = out[2] = fallback; }
+            else { out[0] = in.value.x; out[1] = in.value.y; out[2] = in.value.z; }
+        };
+        const std::string how = TextOf(shader.GetParameter(L"Parametrization"), "direct_coloring");
+        const float roughness = (std::min)((std::max)(number(L"Roughness", 0.3f), 0.0f), 1.0f), radial = (std::min)((std::max)(number(L"RadialRoughness", 0.3f), 0.0f), 1.0f);
+        const auto scale = [](float x) { return (((((0.245f * x) + 5.574f) * x - 10.73f) * x + 2.532f) * x - 0.215f) * x + 5.969f; };
+        const auto fromReflectance = [&](const float c[3], float sigma[3]) {
+            for (int k = 0; k < 3; ++k) { const float s = std::log((std::max)(c[k], 0.0f)) / scale(radial); sigma[k] = s * s; }
+        };
+        float sigma[3] = {0, 0, 0};
+        if (how == "absorption_coefficient") {
+            sigma[0] = number(L"AbsorptionCoefficientX", 0.245531f); sigma[1] = number(L"AbsorptionCoefficientY", 0.52f); sigma[2] = number(L"AbsorptionCoefficientZ", 1.365f);
+        } else if (how == "melanin_concentration") {
+            float melanin = (std::min)((std::max)(number(L"Melanin", 0.8f), 0.0f), 1.0f);
+            const float redness = number(L"MelaninRedness", 1.0f);
+            melanin = -std::log((std::max)(1.0f - melanin, 0.0001f));
+            const float eu = melanin * (1.0f - redness), pheo = melanin * redness;
+            const float euColour[3] = {0.506f, 0.841f, 1.653f}, pheoColour[3] = {0.343f, 0.733f, 1.924f};
+            float tint[3], tinted[3];
+            rgb(L"Tint", tint, 1.0f);
+            fromReflectance(tint, tinted);
+            for (int k = 0; k < 3; ++k) sigma[k] = eu * euColour[k] + pheo * pheoColour[k] + tinted[k];
+        } else {
+            float c[3];
+            rgb(L"Color", c, 0.0f);
+            fromReflectance(c, sigma);
+        }
+        const float coat = (std::min)((std::max)(number(L"Coat", 0.0f), 0.0f), 1.0f);
+        const float eta = (std::max)(number(L"IOR", 1.55f), 1.0001f), alpha = number(L"Offset", 2.0f) * 0.017453292f;
+        // the setup of ChiangHairBSDF
+        float v = (std::min)((std::max)(roughness, 0.001f), 1.0f), s = (std::min)((std::max)(radial, 0.001f), 1.0f);
+        float m0 = (std::min)((std::max)((1.0f - coat) * v, 0.001f), 1.0f);
+        v = std::pow(0.726f * v + 0.812f * v * v + 3.700f * std::pow(v, 20.0f), 2.0f);
+        s = (0.265f * s + 1.194f * s * s + 5.372f * std::pow(s, 22.0f)) * 0.62665707f;
+        m0 = std::pow(0.726f * m0 + 0.812f * m0 * m0 + 3.700f * std::pow(m0, 20.0f), 2.0f);
+        leaf.hair[0] = 3.0f; leaf.hair[1] = 1.0f; leaf.hair[2] = -alpha; leaf.hair[3] = eta;
+        leaf.hair[4] = v; leaf.hair[5] = s; leaf.hair[6] = m0;
+        for (int k = 0; k < 3; ++k) leaf.hair[8 + k] = sigma[k];
+        // what the surroundings see: Cycles' own albedo estimate
+        const float lit = scale(v);
+        leaf.colour = Fixed(std::exp(-std::sqrt(sigma[0]) * lit), std::exp(-std::sqrt(sigma[1]) * lit), std::exp(-std::sqrt(sigma[2]) * lit));
+        leaf.roughness = Fixed(1.0f);
+        reader.key += "phair" + std::to_string(v) + "," + std::to_string(s) + "," + std::to_string(m0) + "," + std::to_string(alpha) + "," + std::to_string(eta) + "," + std::to_string(sigma[0]) + "," + std::to_string(sigma[1]) + "," + std::to_string(sigma[2]) + ",";
     } else if (has("CyclesHoldout")) { leaf.front = 0.0f; leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.roughness = Fixed(1.0f); }
     else return false;
     return true;
@@ -3444,7 +3509,7 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     const std::string program = surface.GetProgID().GetAsciiString();
     bool ours = false;
     for (const char* part : {"CyclesMixClosure", "CyclesAddClosure", "CyclesDiffuseBSDF", "CyclesGlossyBSDF", "CyclesEmission", "CyclesTransparentBSDF",
-                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesToonBSDF", "CyclesHoldout"})
+                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesToonBSDF", "CyclesHairBSDF", "CyclesPrincipledHairBSDF", "CyclesHoldout"})
         ours = ours || program.find(part) != std::string::npos;
     if (!ours) return false;
     auto paint = std::make_shared<SurfacePaint>();
@@ -3467,6 +3532,7 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     info.sheen = leaf.sheen; info.sheenRoughness = leaf.sheenRoughness;
     info.sheenKind = leaf.microfiber ? 2 : 0;
     std::memcpy(info.toon, leaf.toon, sizeof info.toon);
+    std::memcpy(info.hair, leaf.hair, sizeof info.hair);
     info.anisotropy = leaf.anisotropy; info.anisotropyRotation = leaf.rotation;
     const auto plain = [](const volgraph::Input& in) { return in.node < 0; };
     for (int k = 0; k < 3; ++k) info.color[k] = 1.0f;
@@ -4568,6 +4634,7 @@ bool SendLater(uint32_t id, Entry& e, const particles::Built& built, double ahea
 
 // The particles of a point cloud: each one's place, size, turn, colour and shape from the ICE attributes, made into one mesh.
 bool UploadCloud(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfMoved) {
+    e.strands = false;
     const Geometry geom(e.object.GetActivePrimitive().GetGeometry());
     if (!geom.IsValid()) { e.cloudNote = "no geometry"; return true; }
     const ICEAttribute positions = geom.GetICEAttributeFromName(L"PointPosition");
@@ -4807,6 +4874,7 @@ double Number(const Primitive& primitive, const wchar_t* name, double fallback);
 // carried by its particle's velocity: ICE strands).
 bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long hash, bool topology, bool onlyIfMoved, bool colours, const std::string& what, std::string& err,
                    const std::vector<float>* flowing) {
+    e.strands = true;
     const uint32_t count = uint32_t(in.starts.size() - 1);
     if (onlyIfMoved && !topology && e.uploaded && hash == e.positionsHash && long(count) == e.vertexCount) {
         bool keeps = true;
@@ -4835,7 +4903,7 @@ bool UploadStrands(uint32_t id, Entry& e, strands::Input& in, unsigned long long
     Part part;
     part.count = uint32_t(built.indices.size());
     const Material material(e.object.GetMaterial());
-    if (material.IsValid()) { part.material = uint32_t(material.GetObjectID()); part.source = material.GetRef(); }
+    if (material.IsValid()) { part.material = uint32_t(material.GetObjectID()); part.source = material.GetRef(); part.uvName = MaterialOf(material).uvName; }
     e.parts.push_back(part);
     e.split.reset(); e.input.reset();
     const uint32_t nodes = uint32_t(built.vertices.size() / 8);
@@ -5908,7 +5976,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.coat = info.coat; d.coatRoughness = info.coatRoughness; d.coatIor = info.coatIor; d.sheen = info.sheen; d.sheenRoughness = info.sheenRoughness;
             d.anisotropy = info.anisotropy; d.anisotropyRotation = info.anisotropyRotation;
             std::memcpy(d.coatTint, info.coatTint, sizeof d.coatTint); std::memcpy(d.sheenTint, info.sheenTint, sizeof d.sheenTint);
-            std::memcpy(d.edgeTint, info.edgeTint, sizeof d.edgeTint); d.diffuseShare = info.diffuseShare; d.sheenKind = info.sheenKind; std::memcpy(d.toon, info.toon, sizeof d.toon); std::memcpy(d.translucent, info.translucent, sizeof d.translucent);
+            std::memcpy(d.edgeTint, info.edgeTint, sizeof d.edgeTint); d.diffuseShare = info.diffuseShare; d.sheenKind = info.sheenKind; std::memcpy(d.toon, info.toon, sizeof d.toon); std::memcpy(d.hair, info.hair, 4 * sizeof(float)); std::memcpy(d.hairB, info.hair + 4, 4 * sizeof(float)); std::memcpy(d.hairC, info.hair + 8, 4 * sizeof(float)); d.hairC[3] = e.strands ? 1.0f : 0.0f; std::memcpy(d.translucent, info.translucent, sizeof d.translucent);
             std::memcpy(d.tile, info.tile, sizeof d.tile); std::memcpy(d.tileB, info.tileB, sizeof d.tileB); std::memcpy(d.tileMask, info.tileMask, sizeof d.tileMask);
             d.angleMap = info.angleMap; std::memcpy(d.angle, info.angle, sizeof d.angle);
             if (info.paint && info.paint->deep && p < e.painted.size()) {   // painted on this object
