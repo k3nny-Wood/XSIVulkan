@@ -56,6 +56,28 @@ static void Angles() {
 }
 
 // Wavelength, Vector Transform and Normal
+static void PathAndTime() {
+    using namespace volgraph;
+    Graph g;
+    g.nodes.resize(3);
+    g.nodes[0].kind = LightPath;
+    g.nodes[1].kind = SceneTime; g.nodes[1].p[0] = 2.0f; g.nodes[1].p[1] = 50.0f;
+    g.nodes[2].kind = PassFirst; g.nodes[2].in[0].value = {7, 7, 7};
+    g.Prepare();
+    const float zero[3] = {0, 0, 0};
+    float out[3];
+    Surface(g, {0, "iscameraray", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 1.0f, "Light Path: Is Camera Ray");
+    Surface(g, {0, "isshadowray", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 0.0f, "Light Path: Is Shadow Ray");
+    Surface(g, {1, "frame", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 50.0f, "Scene Time: frame");
+    Surface(g, {1, "seconds", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 2.0f, "Scene Time: seconds");
+    Surface(g, {2, "linear", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(out[0] == 7.0f, "Light Falloff: strength passes");
+}
+
 static void GaborNoise() {
     using namespace volgraph;
     for (const char* mode : {"2d", "3d"}) {
@@ -125,6 +147,7 @@ int main() {
     Angles();
     VectorNodes();
     GaborNoise();
+    PathAndTime();
     Hashes();
     // noise is zero on the lattice and stays within about +-1
     Check(std::fabs(PerlinNoise(0, 0, 0)) < 1e-6f && std::fabs(PerlinNoise(3, -2, 7)) < 1e-6f, "noise is zero at lattice points");

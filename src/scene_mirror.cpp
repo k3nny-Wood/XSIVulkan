@@ -299,6 +299,8 @@ std::vector<std::string> g_warnings;   // what the material being read has that 
 std::set<std::string> g_warned;        // ... and what has been said already
 
 void Warn(std::string& text, const std::string& what) { text += "; " + what; g_warnings.push_back(what); }
+bool g_usesSceneTime = false;   // a Scene Time node was read, at frame g_sceneTimeFrame: materials are read again when the frame changes
+double g_sceneTimeFrame = 0.0;
 void ReportOnce(const std::string& line) { if (g_warned.size() < 200 && g_warned.insert(line).second) Report(line + "\n", true); }
 std::map<std::wstring, std::shared_ptr<const HeightMap>> g_heights;   // by clip and file: read once (empty = could not be)
 std::set<uint32_t> g_leftOut;   // what the view of the latest redraw has not isolated
@@ -2644,6 +2646,25 @@ struct VolumeReader {
             if (normal.IsValid() && normal.GetSource().IsValid()) Once("Ambient Occlusion: a normal wired to it is not read");
             Once("Ambient Occlusion is worked out at the mesh's points against this object alone, as it is seen from them");
             key += std::to_string(distance) + (inside ? "i" : "o");
+        } else if (has("CyclesLightPath")) {
+            n.kind = volgraph::LightPath;   // the view is a camera ray; Backfacing, Ray Length and the depths are 0 as in Geometry
+            Once("Light Path: the viewport follows the camera ray (Is Camera Ray 1, the rest 0)");
+        } else if (has("CyclesSceneTime")) {
+            n.kind = volgraph::SceneTime;
+            const Property pc(Application().GetActiveProject().GetProperties().GetItem(L"Play Control"));
+            double frame = 1.0, rate = 25.0;
+            if (pc.IsValid()) {
+                const CValue now = pc.GetParameterValue(L"current"), r = pc.GetParameterValue(L"Rate");
+                if (!now.IsEmpty()) frame = double(now);
+                if (!r.IsEmpty() && double(r) > 0.0) rate = double(r);
+            }
+            n.p[0] = float(frame / rate); n.p[1] = float(frame);
+            g_usesSceneTime = true; g_sceneTimeFrame = frame;
+            key += std::to_string(frame) + "@" + std::to_string(rate);
+        } else if (has("CyclesLightFalloff")) {
+            n.kind = volgraph::PassFirst;   // it needs the distance to a light; the view's lights carry no shaders
+            in(0, L"Strength", 100.0f);
+            Once("Light Falloff: it works on a light's shader, which the viewport does not read; the strength passes through");
         } else if (has("CyclesWavelength")) {
             n.kind = volgraph::Wavelength;
             in(0, L"Wavelength", 500.0f);
@@ -2826,7 +2847,7 @@ bool NeedsPaint(const CRef& source, int depth) {
     const std::string program = shader.GetProgID().GetAsciiString();
     for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute",
                              "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody",
-                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion"})
+                             "WhiteNoise", "CyclesGaborTexture", "CyclesObjectInfo", "CyclesGeometry", "CyclesFresnel", "CyclesLayerWeight", "VectorTransform", "VectorCurves", "CyclesTangent", "CyclesNormal.", "CyclesWavelength", "CyclesAmbientOcclusion", "CyclesLightPath", "CyclesSceneTime", "CyclesLightFalloff"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;
@@ -5530,6 +5551,11 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             for (auto& m : g_meshes) m.second.changed = true;
             g_pending |= kTimeChanged;
         }
+    }
+    if (g_usesSceneTime) {   // a Scene Time node: a new frame counts as a value change
+        const Property pc(Application().GetActiveProject().GetProperties().GetItem(L"Play Control"));
+        const CValue at = pc.IsValid() ? pc.GetParameterValue(L"current") : CValue();
+        if (!at.IsEmpty() && double(at) != g_sceneTimeFrame) { g_pending |= kValueChanged; g_usesSceneTime = false; }
     }
     const int what = g_pending;
     g_pending = 0;

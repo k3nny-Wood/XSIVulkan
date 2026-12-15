@@ -176,6 +176,10 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   - A normal wired to the node is not read, and the back of a surface counts as its front.
   - Elsewhere (volumes, bump heights, sheen, translucent) they are still taken at the face-on value.
   - Pictures that depend on the angle are at most 512 pixels a side.
+- **Light Path**, **Scene Time** and **Light Falloff**: the view is a camera ray, so Light Path gives Is Camera Ray 1 and every
+  other output 0 (a mix by Is Shadow Ray, Is Diffuse Ray... shows its camera side). Scene Time gives the current frame and
+  frame / the Play Control's rate as seconds, and the materials are read again when the frame changes. Light Falloff works
+  on a light's shader, which the viewport does not read, so its Strength passes through.
 - **Gabor Texture** in 2D and 3D, with Value, Phase and Intensity, as Cycles works it out (eight impulses in each cell
   of the neighbourhood; Sycles' 2D Orientation is in degrees). It is painted onto the UVs like the other textures.
 - **Object Info**, **Geometry** and **White Noise**:
