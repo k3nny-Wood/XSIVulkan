@@ -169,6 +169,9 @@ struct DrawItem {
     // layers on the PBR base (Principled BSDF's Coat, Sheen and Anisotropic; glTF's clearcoat, sheen and anisotropy)
     float coat = 0.0f, coatRoughness = 0.03f, coatIor = 1.5f, coatTint[3] = {1.0f, 1.0f, 1.0f};   // coat: weight 0 = none
     float sheen = 0.0f, sheenRoughness = 0.5f, sheenTint[3] = {1.0f, 1.0f, 1.0f};
+    float edgeTint[3] = {1.0f, 1.0f, 1.0f}, diffuseShare = 1.0f;   // a metal's F82 colour; the diffuse light kept on this side
+    int sheenKind = 0;   // 0: the PBR node's sheen; 1: Cycles Principled's; 2: a Cycles Sheen shader's
+    float translucent[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // light from behind: its colour, or ([3]) that share of the surface's own
     float anisotropy = 0.0f, anisotropyRotation = 0.0f;   // 0..1, turns
     // PBR: how the pictures lie on the UVs (u * tile[0] + tile[2], v * tile[1] + tile[3]), and a second layer of them,
     // blended in by the red of `mask` (none: one layer). A missing upper map leaves that input to the lower layer.

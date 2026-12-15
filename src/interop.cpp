@@ -127,7 +127,7 @@ struct LightBlock {   // std140, as in scene.glsl
     float tiling[4];  // x: 1 when the lights are in the storage buffer, y: 1 when they are culled by tiles, z: tile size in pixels, w: cut-off (CullLights)
 };
 constexpr uint32_t kRayTextures = 256;
-struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4]; };   // as in mesh.frag
+struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4], edge[4], behind[4]; };   // as in mesh.frag
 struct GpuPlace { float rows[3][4], later[3][4]; uint32_t item[4]; };   // as in place.glsl
 constexpr int kMaps = 13;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha; mask, and the upper layer's base, normal, roughness
 constexpr uint32_t kMaterialSets = 1000;
@@ -3549,6 +3549,10 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         e.sheen[0] = d.sheen; e.sheen[1] = d.sheenRoughness; e.sheen[2] = d.anisotropy; e.sheen[3] = d.anisotropyRotation;
         for (int k = 0; k < 3; ++k) { e.coatTint[k] = d.coatTint[k]; e.sheenTint[k] = d.sheenTint[k]; }
         e.coatTint[3] = e.sheenTint[3] = 0.0f;
+        for (int k = 0; k < 3; ++k) e.edge[k] = d.edgeTint[k];
+        e.edge[3] = d.diffuseShare;
+        e.sheenTint[3] = float(d.sheenKind);
+        std::memcpy(e.behind, d.translucent, sizeof e.behind);
         if (!d.pbr) std::memcpy(e.coatTint, d.mirror, sizeof d.mirror);
         if (!d.pbr && d.snow[8] > 0.0f) {   // (the plain materials' use of these: mesh.frag)
             std::memcpy(e.scatter, d.snow, 4 * sizeof(float));

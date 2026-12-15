@@ -23,7 +23,7 @@ layout(set = 0, binding = 12) uniform sampler2D roughnessMapB;
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
 // maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
 // glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
@@ -86,6 +86,19 @@ float highlight(vec3 n, vec3 l, vec3 v, float exponent) {
 // the layers on top of the base, set for each surface before pbr() (weights 0: none)
 float gCoat = 0.0, gCoatRough = 0.03, gCoatF0 = 0.04, gSheen = 0.0, gSheenRough = 0.5, gAniso = 0.0, gAnisoTurn = 0.0, gMirrorRough = 0.0;
 vec3 gCoatTint = vec3(1.0), gSheenTint = vec3(1.0), gT = vec3(0.0);
+vec3 gEdge = vec3(1.0), gBehind = vec3(0.0);   // a metal's colour towards grazing (F82); what a translucent surface lets through
+float gDiffuseShare = 1.0;
+int gSheenKind = 0;   // 0: the PBR node's (Charlie); 1: Cycles Principled's, which dims what is under it; 2: a Sheen shader's
+
+// Schlick's reflectance; none at all for a surface that reflects nothing head on (a diffuse or translucent shader)
+vec3 fresnelOf(vec3 f0, float c) {
+    vec3 f = f0 + (clamp(50.0 * max(f0.r, max(f0.g, f0.b)), 0.0, 1.0) - f0) * pow(1.0 - c, 5.0);
+    if (gEdge != vec3(1.0)) {   // Lazanyi's term: at 82 degrees the reflectance times the edge tint, as Cycles' F82 does
+        const vec3 at82 = f0 + (1.0 - f0) * pow(6.0 / 7.0, 5.0);
+        f = max(f - at82 * (1.0 - gEdge) / (pow(6.0 / 7.0, 6.0) / 7.0) * (c * pow(1.0 - c, 6.0)), vec3(0.0));
+    }
+    return f;
+}
 
 // the coat's GGX highlight (a dielectric of its own roughness over everything else)
 vec3 coatLobe(vec3 n, vec3 v, vec3 l, vec3 radiance) {
@@ -109,6 +122,33 @@ vec3 sheenLobe(vec3 n, vec3 v, vec3 l, vec3 radiance) {
     return gSheen * gSheenTint * (d * visible * nl) * radiance;
 }
 
+// Cycles' microfiber sheen (Zeltner, Burley and Chiang's fitted transform of a cosine lobe): its table sampled at 8 x 8,
+// cosine to the eye across, roughness down; per entry the transform's two numbers and how much the lobe reflects in all
+const vec3 kSheenTable[64] = vec3[64](
+    vec3(0.0141, 0.0006, 0.0000), vec3(0.0000, 0.0000, 0.0000), vec3(0.0000, 0.0000, 0.0000), vec3(0.0000, 0.0000, 0.0000), vec3(0.0000, 0.0000, 0.0000), vec3(0.0000, 0.0000, 0.0000), vec3(0.0000, 0.0000, 0.0000), vec3(0.0000, 0.0000, 0.0000),
+    vec3(0.0453, -0.1296, 0.6488), vec3(0.0721, -0.0045, 0.0714), vec3(0.0949, -0.0101, 0.0034), vec3(0.1316, -0.0204, 0.0004), vec3(0.1724, -0.0316, 0.0001), vec3(0.2404, -0.0356, 0.0000), vec3(0.3566, -0.0324, 0.0000), vec3(0.4318, -0.0017, 0.0000),
+    vec3(0.0940, -0.1742, 0.6985), vec3(0.1985, -0.0310, 0.3251), vec3(0.2426, -0.0177, 0.1091), vec3(0.2650, -0.0213, 0.0307), vec3(0.2863, -0.0299, 0.0089), vec3(0.3138, -0.0401, 0.0030), vec3(0.3541, -0.0460, 0.0012), vec3(0.4143, 0.0004, 0.0006),
+    vec3(0.1743, -0.1774, 0.6954), vec3(0.2966, -0.1117, 0.4553), vec3(0.3626, -0.0508, 0.2661), vec3(0.3955, -0.0382, 0.1392), vec3(0.4199, -0.0367, 0.0685), vec3(0.4436, -0.0383, 0.0326), vec3(0.4728, -0.0380, 0.0155), vec3(0.5145, -0.0001, 0.0074),
+    vec3(0.2876, -0.1643, 0.6945), vec3(0.4150, -0.1405, 0.5295), vec3(0.4852, -0.1030, 0.3825), vec3(0.5259, -0.0751, 0.2600), vec3(0.5531, -0.0577, 0.1706), vec3(0.5759, -0.0463, 0.1079), vec3(0.5981, -0.0373, 0.0666), vec3(0.6239, 0.0001, 0.0390),
+    vec3(0.4280, -0.1363, 0.7030), vec3(0.5569, -0.1267, 0.5836), vec3(0.6188, -0.1047, 0.4714), vec3(0.6550, -0.0873, 0.3667), vec3(0.6806, -0.0725, 0.2796), vec3(0.7010, -0.0582, 0.2102), vec3(0.7180, -0.0417, 0.1562), vec3(0.7325, 0.0000, 0.1133),
+    vec3(0.5894, -0.0816, 0.7229), vec3(0.6986, -0.0772, 0.6314), vec3(0.7466, -0.0684, 0.5424), vec3(0.7718, -0.0603, 0.4567), vec3(0.7878, -0.0521, 0.3815), vec3(0.7992, -0.0427, 0.3184), vec3(0.8084, -0.0304, 0.2661), vec3(0.8167, 0.0000, 0.2222),
+    vec3(0.7236, 0.0000, 0.7497), vec3(0.8046, -0.0000, 0.6758), vec3(0.8398, -0.0000, 0.6009), vec3(0.8568, -0.0000, 0.5304), vec3(0.8662, -0.0000, 0.4699), vec3(0.8730, 0.0000, 0.4186), vec3(0.8765, 0.0000, 0.3770), vec3(0.8796, 0.0000, 0.3419));
+vec3 sheenFit(float nv) {
+    const float x = clamp(nv, 0.0, 1.0) * 7.0, y = clamp(gSheenRough, 0.0, 1.0) * 7.0;
+    const int i = min(int(x), 6), j = min(int(y), 6);
+    const int at = j * 8 + i;
+    return mix(mix(kSheenTable[at], kSheenTable[at + 1], x - float(i)), mix(kSheenTable[at + 8], kSheenTable[at + 9], x - float(i)), y - float(j));
+}
+vec3 microfiberLobe(vec3 n, vec3 v, vec3 l, vec3 radiance) {
+    const float nl = dot(n, l), nv = dot(n, v);
+    if (nl <= 0.0) return vec3(0.0);
+    const vec3 flat_ = v - n * nv;   // the lobe leans along the view's direction on the surface
+    const vec3 t = dot(flat_, flat_) > 1e-10 ? normalize(flat_) : normalize(cross(n, abs(n.x) < 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0)));
+    const vec3 fit = sheenFit(nv), o = vec3(dot(l, t), dot(l, cross(n, t)), nl);
+    const float u = fit.x * o.x + fit.y * o.z, w = fit.x * o.y, long2 = max(u * u + w * w + o.z * o.z, 1e-8), scale = fit.x / long2;
+    return gSheen * gSheenTint * (fit.z * scale * scale * nl / kPi) * radiance;
+}
+
 // metallic-roughness: the GGX highlight, returned, and Lambert's diffuse light without the surface colour in `diffuse`
 // The highlight is that of light from `s`, with the surface's roughness widened by `wider` (both for area lights).
 vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec3 f0, float roughness, float metallic, inout vec3 diffuse) {
@@ -117,7 +157,7 @@ vec3 reflectance(vec3 n, vec3 v, vec3 l, vec3 s, float wider, vec3 radiance, vec
     const vec3 h = normalize(s + v);
     const float nv = max(dot(n, v), 1e-4), nh = max(dot(n, h), 0.0), vh = max(dot(v, h), 0.0);
     const float a = clamp(roughness * roughness + wider, 0.0, 1.0), a2 = a * a, d = nh * nh * (a2 - 1.0) + 1.0, k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
-    const vec3 f = f0 + (1.0 - f0) * pow(1.0 - vh, 5.0);
+    const vec3 f = fresnelOf(f0, vh);
     float distribution = a2 / (kPi * d * d);
     const vec3 along = gT - n * dot(n, gT);
     if (gAniso > 0.0 && dot(along, along) > 1e-12) {   // stretched along the surface's u direction (turned by the rotation), as Cycles does
@@ -161,7 +201,7 @@ float mirrorSees(float roughness) { return scene.trace.y > 0.5 ? 1.0 - smoothste
 // Direct and surrounding light: the highlights are returned, the diffuse light (still without the surface colour) goes
 // to `diffuse`, and what the surroundings mirror is left to the last pass as `weight`.
 vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float ao, float occlusion, out vec3 diffuse, out vec3 weight) {
-    vec3 colour = vec3(0.0), coatColour = vec3(0.0);
+    vec3 colour = vec3(0.0), coatColour = vec3(0.0), behind = vec3(0.0), sheen = vec3(0.0);
     diffuse = vec3(0.0);
     gMirrorRough = roughness;
     const int count = int(scene.info.z), near = lightsNear(gl_FragCoord.xy / scene.info.xy);
@@ -171,7 +211,11 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const int i = lightNear(k);
         float reach;
         const vec3 l = towardsLight(i, p, reach);
-        if (dot(n, l) <= 0.0 || reach <= 0.0) continue;
+        if (reach <= 0.0) continue;
+        if (dot(n, l) <= 0.0) {   // the far side's light, through a translucent surface (which must not shadow itself)
+            if (gBehind != vec3(0.0)) behind += lightAt(i).color.rgb * (-dot(n, l) * reach * shadowOf(i, p, lightAt(i).color.w < -1.5 ? -gFace : -n) * direct);
+            continue;
+        }
         const float open = shadowAt(i, p, n) * direct;
         vec3 s = l;
         float wider = 0.0, shown = 1.0;   // how much of the highlight is worked out here
@@ -187,7 +231,10 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         }
         const vec3 radiance = light.color.rgb * (kPi * reach * open);
         colour += shown * reflectance(n, v, l, s, wider, radiance, f0, roughness, metallic, diffuse);
-        if (gSheen > 0.0) colour += sheenLobe(n, v, l, radiance);
+        if (gSheen > 0.0) {
+            if (gSheenKind == 0) colour += sheenLobe(n, v, l, radiance);
+            else sheen += microfiberLobe(n, v, l, radiance);
+        }
         if (gCoat > 0.0) coatColour += coatLobe(n, v, l, radiance);   // the area light's own shape is not followed here
     }
     if (scene.environment.x > 0.5) {
@@ -196,7 +243,8 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const vec4 r = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
         const float a004 = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
         const vec2 ab = vec2(-1.04, 1.04) * a004 + r.zw;
-        const vec3 f = f0 * ab.x + ab.y;
+        vec3 f = f0 * ab.x + ab.y * clamp(50.0 * max(f0.r, max(f0.g, f0.b)), 0.0, 1.0);
+        if (gEdge != vec3(1.0)) f *= fresnelOf(f0, nv) / max(f0 + (1.0 - f0) * pow(1.0 - nv, 5.0), vec3(1e-4));
         const vec3 around = fromAround(n, occlusion, seeThrough);
         diffuse += around * (1.0 - metallic) * (1.0 - f) * ao;
         weight = f * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
@@ -206,11 +254,25 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         diffuse += around * (1.0 - metallic) * ao;
         weight = f0 * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
     }
+    diffuse *= gDiffuseShare;
+    if (gBehind != vec3(0.0)) {
+        if (scene.environment.x > 0.5) behind += fromAround(-n, occlusion, true);
+        else behind += vec3(kAmbient * occlusion);
+    }
     const float nvs = max(dot(n, v), 0.0);
     if (gSheen > 0.0) {   // fabric: a glow at grazing angles from the light all around
         const vec3 around = scene.environment.x > 0.5 ? fromAround(n, occlusion, seeThrough) : vec3(kAmbient * occlusion);
-        colour += gSheen * gSheenTint * around * (0.5 * pow(1.0 - nvs, 3.0)) * ao;
+        if (gSheenKind == 0) colour += gSheen * gSheenTint * around * (0.5 * pow(1.0 - nvs, 3.0)) * ao;
+        else {
+            const float albedo = sheenFit(nvs).z;
+            sheen += gSheen * gSheenTint * around * albedo * ao;
+            if (gSheenKind == 1) {   // Principled: the sheen takes its light from the layers under it
+                const float under = 1.0 - clamp(gSheen * max(gSheenTint.r, max(gSheenTint.g, gSheenTint.b)) * albedo, 0.0, 1.0);
+                colour *= under; diffuse *= under; weight *= under;
+            }
+        }
     }
+    colour += sheen;
     if (gCoat > 0.0) {   // a clear dielectric layer on top: its own highlight and mirror, the rest seen through it
         const float fresnel = gCoatF0 + (1.0 - gCoatF0) * pow(1.0 - nvs, 5.0), covered = gCoat * fresnel;
         const vec3 through = (1.0 - covered) * mix(vec3(1.0), gCoatTint, gCoat);
@@ -225,7 +287,7 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         weight = base + mirror;
         gMirrorRough = mix(roughness, gCoatRough, share);   // one mirror image for both layers: as sharp as the coat where that dominates
     }
-    return colour;
+    return colour + gBehind * behind * ao;
 }
 
 // Thin parts of a scattering surface, fitted to Cycles' random walk on slabs of 0.4 to 16 radii, lit from either side.
@@ -422,6 +484,9 @@ void shadeSurface() {
         { const float c = (max(extra.coat.z, 1.0) - 1.0) / (max(extra.coat.z, 1.0) + 1.0); gCoatF0 = c * c; }
         gSheen = extra.sheen.x; gSheenRough = extra.sheen.y; gSheenTint = extra.sheenTint.rgb;
         gAniso = extra.sheen.z; gAnisoTurn = extra.sheen.w; gT = t;
+        gSheenKind = int(extra.sheenTint.w + 0.5);
+        gEdge = extra.edge.rgb; gDiffuseShare = extra.edge.w;
+        gBehind = extra.behind.rgb + albedo * extra.behind.w;
         vec3 diffuse, weight;
         vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uvA, dxA, dyA).rgb);
         const float through = blend ? 1.0 - alpha : seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;

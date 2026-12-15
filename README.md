@@ -147,6 +147,18 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 - **Bump** on a material's Normal input: its height is painted as slopes over the UVs, with Strength, Distance and
   Invert, and chained Bump nodes are added up. A normal map on the Bump's own Normal input is kept. Very fine relief is
   limited by the picture's size.
+- **Metallic**, **Translucent**, **Sheen** and **Holdout** shaders, on their own or in a Mix or Add Closure:
+  - Metallic with either Fresnel model (edge tint, or index of refraction and extinction). No thin film.
+  - Translucent shows light from the far side, so flat cards, leaves and paper lit from behind look as rendered. A
+    closed object stays dim where Cycles brightens it with light bouncing around inside. A picture on its colour is
+    mixed with the other shader's colour when both are in one material.
+  - Sheen (microfiber) and the Principled BSDF's sheen are computed from Cycles' own table. Ashikhmin is approximated,
+    and a picture on the sheen colour is not shown.
+  - Holdout is black.
+  - Anisotropy follows the UVs. With no Tangent connected Cycles goes around the object's Z axis instead, so the
+    streaks can point another way.
+  - A Mix Closure averages the colours of its two shaders, so a mix of a coloured Diffuse and a metal or Glossy looks
+    paler than the render.
 - **Vertex Color** and **Attribute** read the mesh's vertex colour sets by name, taken as sRGB like Sycles does. Fed
   straight into the base colour they need no UVs; in a chain (Color Ramp, Mix, roughness, alpha) they are painted onto
   the UVs. A missing or empty name is black, as in the render. Weight maps are black too: Sycles does not hand them to

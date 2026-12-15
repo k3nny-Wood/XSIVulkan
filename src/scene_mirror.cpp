@@ -257,6 +257,10 @@ struct MaterialInfo {
     bool alphaGrey = false;                        // ... through its Color output: the grey of it counts
     float coat = 0.0f, coatRoughness = 0.03f, coatIor = 1.5f, coatTint[3] = {1, 1, 1};   // layers on the base (linear colours)
     float sheen = 0.0f, sheenRoughness = 0.5f, sheenTint[3] = {1, 1, 1}, anisotropy = 0.0f, anisotropyRotation = 0.0f;
+    // a metal's colour towards grazing angles (F82), the share of the diffuse light kept on this side, and what comes through
+    // from the other side (translucent): a colour, or in [3] that share of the surface's own picture
+    float edgeTint[3] = {1, 1, 1}, diffuseShare = 1.0f, translucent[4] = {0, 0, 0, 0};
+    int sheenKind = 0;   // as in mesh.frag
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
     // the mesh's vertex colours: 0 its first set (multiplies the colour), 1 the set colourSet names (the Cycles node on
     // the base colour), 2 none (the nodes that read them paint them)
@@ -2152,7 +2156,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         else if (name == "CoatRoughness") info.coatRoughness = value();
         else if (name == "CoatIOR") info.coatIor = (std::max)(value(), 1.0f);
         else if (name == "CoatTint") { if (!wired) colour(info.coatTint); }
-        else if (name == "SheenWeight") info.sheen = (std::min)((std::max)(value(), 0.0f), 1.0f);
+        else if (name == "SheenWeight") { info.sheen = (std::min)((std::max)(value(), 0.0f), 1.0f); info.sheenKind = 1; }
         else if (name == "SheenRoughness") info.sheenRoughness = value();
         else if (name == "SheenTint") { if (!wired) colour(info.sheenTint); }
         else if (name == "Anisotropic") info.anisotropy = (std::min)((std::max)(value(), 0.0f), 1.0f);
@@ -2803,7 +2807,41 @@ struct Leaf {
     float specular = 0.0f, ior = 1.5f, transmission = 0.0f;   // specular: 1 when the roughness is this side's to say
     bool solid = true;   // it has a colour of its own (an emitter or a see-through shader has none)
     Parameter normal;
+    float front = 1.0f;   // of its diffuse light: 0 for a Translucent shader, which has none on this side
+    float through = 0.0f, throughColour[3] = {0, 0, 0};   // light from the other side: how much, and its colour
+    bool throughPicture = false;   // that colour is the surface's own (a picture is wired to it)
+    float sheen = 0.0f, sheenRoughness = 0.5f, sheenColour[3] = {0, 0, 0};
+    bool microfiber = true;   // (a Sheen shader's other model, Ashikhmin's, is drawn as the PBR node's sheen)
+    float edge[3] = {1, 1, 1}, anisotropy = 0.0f, rotation = 0.0f;   // a Metallic shader's
 };
+
+// the parts of a mix which are not painted: their shares are worked out from a plain factor (a painted one counts as half)
+void MixLayers(Leaf& leaf, const Leaf& a, const Leaf& b, float t, bool add) {
+    const float wa = add ? 1.0f : 1.0f - t, wb = add ? 1.0f : t;
+    leaf.front = add ? (std::max)(a.front, b.front) : a.front * wa + b.front * wb;
+    const float ta = a.through * wa, tb = b.through * wb, sa = a.sheen * wa, sb = b.sheen * wb;
+    leaf.through = (std::min)(ta + tb, 1.0f);
+    leaf.sheen = (std::min)(sa + sb, 1.0f);
+    leaf.microfiber = (sa <= 0 || a.microfiber) && (sb <= 0 || b.microfiber);
+    for (int k = 0; k < 3; ++k) {
+        if (ta + tb > 0) leaf.throughColour[k] = (a.throughColour[k] * ta + b.throughColour[k] * tb) / (ta + tb);
+        if (sa + sb > 0) leaf.sheenColour[k] = (a.sheenColour[k] * sa + b.sheenColour[k] * sb) / (sa + sb);
+    }
+    leaf.throughPicture = (ta > 0 && a.throughPicture) || (tb > 0 && b.throughPicture);
+    if (sa + sb > 0) leaf.sheenRoughness = (a.sheenRoughness * sa + b.sheenRoughness * sb) / (sa + sb);
+    const float ma = a.solid ? a.metallic.value.x * wa : 0.0f, mb = b.solid ? b.metallic.value.x * wb : 0.0f;
+    const Leaf& metal = ma >= mb ? a : b;
+    for (int k = 0; k < 3; ++k) leaf.edge[k] = metal.edge[k];
+    leaf.anisotropy = metal.anisotropy; leaf.rotation = metal.rotation;
+}
+
+// A conductor's reflectance from its index of refraction and extinction, at the given cosine
+float Conductor(float n, float k, float c) {
+    const float s = 1.0f - c * c, t = n * n - k * k - s, ab = std::sqrt(t * t + 4.0f * n * n * k * k), a = std::sqrt((std::max)((ab + t) * 0.5f, 0.0f));
+    const float senkrecht = (ab + c * c - 2.0f * a * c) / (ab + c * c + 2.0f * a * c);
+    const float parallel = senkrecht * (c * c * ab + s * s - 2.0f * a * c * s) / (c * c * ab + s * s + 2.0f * a * c * s);
+    return (senkrecht + parallel) * 0.5f;
+}
 
 volgraph::Input Fixed(float x, float y, float z) { volgraph::Input in; in.value = {x, y, z}; return in; }
 volgraph::Input Fixed(float v) { return Fixed(v, v, v); }
@@ -2864,6 +2902,7 @@ bool ReadLeaf(const Shader& shader, VolumeReader& reader, Leaf& leaf, int depth)
         leaf.alpha = add ? (a.solid ? a.alpha : b.alpha) : Blend(g, f, a.alpha, b.alpha, false, reader.key);
         leaf.emission = add ? Blend(g, Fixed(1.0f), a.emission, b.emission, true, reader.key) : Blend(g, f, a.emission, b.emission, false, reader.key);
         leaf.normal = a.normal.IsValid() ? a.normal : b.normal;
+        MixLayers(leaf, a, b, f.node < 0 ? f.value.x : 0.5f, add);
         return true;
     }
     leaf.colour = Fixed(0.8f); leaf.roughness = Fixed(0.5f); leaf.metallic = Fixed(0.0f); leaf.alpha = Fixed(1.0f); leaf.emission = Fixed(0.0f);
@@ -2891,6 +2930,44 @@ bool ReadLeaf(const Shader& shader, VolumeReader& reader, Leaf& leaf, int depth)
         leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.roughness = Fixed(1.0f);
         leaf.emission = times(colour(L"Color"), NumberOf(shader.GetParameter(L"Strength"), 1.0f));
     } else if (has("CyclesTransparentBSDF")) { leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.alpha = Fixed(0.0f); leaf.roughness = Fixed(1.0f); }
+    else if (has("CyclesMetallicBSDF")) {
+        leaf.roughness = number(L"Roughness", 0.5f); leaf.metallic = Fixed(1.0f); leaf.specular = 1.0f;
+        leaf.anisotropy = (std::min)((std::max)(NumberOf(shader.GetParameter(L"Anisotropy"), 0.0f), 0.0f), 1.0f);
+        leaf.rotation = NumberOf(shader.GetParameter(L"Rotation"), 0.0f);
+        if (TextOf(shader.GetParameter(L"fresnel_type"), "f82_tint") == "physical_conductor") {
+            const wchar_t* index[3] = {L"ior_x", L"ior_y", L"ior_z"};
+            const wchar_t* extinction[3] = {L"extinction_x", L"extinction_y", L"extinction_z"};
+            float f0[3];
+            for (int k = 0; k < 3; ++k) {
+                const float n = NumberOf(shader.GetParameter(index[k]), 1.5f), x = NumberOf(shader.GetParameter(extinction[k]), 3.0f);
+                f0[k] = Conductor(n, x, 1.0f);
+                const float at = 1.0f / 7.0f, schlick = f0[k] + (1.0f - f0[k]) * std::pow(1.0f - at, 5.0f);
+                leaf.edge[k] = Conductor(n, x, at) / schlick;
+                reader.key += std::to_string(n) + "," + std::to_string(x) + ",";
+            }
+            leaf.colour = Fixed(f0[0], f0[1], f0[2]);
+        } else {
+            leaf.colour = colour(L"BaseColor");
+            volgraph::Input tint = Fixed(1.0f); reader.Colour(shader, L"EdgeTint", tint);
+            if (tint.node < 0) { leaf.edge[0] = tint.value.x; leaf.edge[1] = tint.value.y; leaf.edge[2] = tint.value.z; }
+        }
+    } else if (has("CyclesTranslucentBSDF")) {
+        const volgraph::Input c = colour(L"Color");
+        leaf.front = 0.0f; leaf.through = 1.0f; leaf.roughness = Fixed(1.0f);
+        leaf.throughPicture = c.node >= 0;
+        leaf.solid = leaf.throughPicture;   // a plain colour stays out of a mix's front colour
+        leaf.colour = leaf.throughPicture ? c : Fixed(0.0f);
+        if (!leaf.throughPicture) { leaf.throughColour[0] = c.value.x; leaf.throughColour[1] = c.value.y; leaf.throughColour[2] = c.value.z; }
+    } else if (has("CyclesSheenBSDF")) {
+        const Parameter c = shader.GetParameter(L"Color");
+        volgraph::Input in = colour(L"Color");
+        if (in.node >= 0) { in = Fixed(0.8f); reader.key += "(a picture as sheen colour is not shown)"; }
+        leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.roughness = Fixed(1.0f);
+        leaf.front = 0.0f; leaf.microfiber = TextOf(shader.GetParameter(L"distribution"), "microfiber") != "ashikhmin";
+        leaf.sheen = 1.0f; leaf.sheenColour[0] = in.value.x; leaf.sheenColour[1] = in.value.y; leaf.sheenColour[2] = in.value.z;
+        leaf.sheenRoughness = NumberOf(shader.GetParameter(L"Roughness"), 0.5f);
+        reader.key += std::to_string(leaf.sheenRoughness) + ",";
+    } else if (has("CyclesHoldout")) { leaf.front = 0.0f; leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.roughness = Fixed(1.0f); }
     else return false;
     return true;
 }
@@ -2899,7 +2976,8 @@ bool ReadLeaf(const Shader& shader, VolumeReader& reader, Leaf& leaf, int depth)
 bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     const std::string program = surface.GetProgID().GetAsciiString();
     bool ours = false;
-    for (const char* part : {"CyclesMixClosure", "CyclesAddClosure", "CyclesDiffuseBSDF", "CyclesGlossyBSDF", "CyclesEmission", "CyclesTransparentBSDF"})
+    for (const char* part : {"CyclesMixClosure", "CyclesAddClosure", "CyclesDiffuseBSDF", "CyclesGlossyBSDF", "CyclesEmission", "CyclesTransparentBSDF",
+                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesHoldout"})
         ours = ours || program.find(part) != std::string::npos;
     if (!ours) return false;
     auto paint = std::make_shared<SurfacePaint>();
@@ -2911,6 +2989,17 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     info.transmission = leaf.transmission;
     const float at = ((std::max)(info.ior, 1.0f) - 1.0f) / ((std::max)(info.ior, 1.0f) + 1.0f);
     info.specularBias = leaf.specular > 0.0f ? at * at / 0.04f - 1.0f : -1.0f;
+    const auto unit = [](float v) { return (std::min)((std::max)(v, 0.0f), 1.0f); };
+    info.diffuseShare = unit(leaf.front);
+    for (int k = 0; k < 3; ++k) {
+        info.edgeTint[k] = unit(leaf.edge[k]);
+        info.translucent[k] = leaf.throughPicture ? 0.0f : unit(leaf.throughColour[k]) * leaf.through;
+        info.sheenTint[k] = unit(leaf.sheenColour[k]);
+    }
+    info.translucent[3] = leaf.throughPicture ? leaf.through : 0.0f;
+    info.sheen = leaf.sheen; info.sheenRoughness = leaf.sheenRoughness;
+    info.sheenKind = leaf.microfiber ? 2 : 0;
+    info.anisotropy = leaf.anisotropy; info.anisotropyRotation = leaf.rotation;
     const auto plain = [](const volgraph::Input& in) { return in.node < 0; };
     for (int k = 0; k < 3; ++k) info.color[k] = 1.0f;
     if (plain(leaf.colour)) { const float c[3] = {leaf.colour.value.x, leaf.colour.value.y, leaf.colour.value.z}; for (int k = 0; k < 3; ++k) info.color[k] = Screen((std::max)(c[k], 0.0f)); }
@@ -4860,6 +4949,7 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             d.coat = info.coat; d.coatRoughness = info.coatRoughness; d.coatIor = info.coatIor; d.sheen = info.sheen; d.sheenRoughness = info.sheenRoughness;
             d.anisotropy = info.anisotropy; d.anisotropyRotation = info.anisotropyRotation;
             std::memcpy(d.coatTint, info.coatTint, sizeof d.coatTint); std::memcpy(d.sheenTint, info.sheenTint, sizeof d.sheenTint);
+            std::memcpy(d.edgeTint, info.edgeTint, sizeof d.edgeTint); d.diffuseShare = info.diffuseShare; d.sheenKind = info.sheenKind; std::memcpy(d.translucent, info.translucent, sizeof d.translucent);
             std::memcpy(d.tile, info.tile, sizeof d.tile); std::memcpy(d.tileB, info.tileB, sizeof d.tileB); std::memcpy(d.tileMask, info.tileMask, sizeof d.tileMask);
             if (info.paint && info.paint->deep && p < e.painted.size()) {   // painted on this object
                 const PartPaint& own = e.painted[p];
