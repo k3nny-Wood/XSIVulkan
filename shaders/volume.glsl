@@ -1,11 +1,11 @@
 // Volumes (fog, clouds, beams): boxes ray-marched through, lit by the scene's lights and the sky. Included by final.glsl, so the
-// result is laid over the finished pixel. Matches WriteVolumes in interop.cpp: binding 10 holds the count (vec4 0), then ten vec4s
+// result is laid over the finished pixel. Matches WriteVolumes in interop.cpp: binding 10 holds the count (vec4 0), then twelve vec4s
 // for each box: the view -> unit box matrix (4), colour + density, emission, (anisotropy, grid offset, nx, ny), (nz, size xyz) ...;
 // binding 11 holds the density grids.
 layout(std430, set = 1, binding = 10) readonly buffer VolumeBoxes { vec4 v[]; } volumeBoxes;
 layout(std430, set = 1, binding = 11) readonly buffer VolumeGrids { float g[]; } volumeGrids;
 
-const int kVolumeVec4 = 11;
+const int kVolumeVec4 = 12;
 
 float gridValue(int offset, ivec3 dim, ivec3 c) {
     c = clamp(c, ivec3(0), dim - 1);
@@ -114,7 +114,7 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest, out vec3 throughRGB) {
         const int offset = int(shape.y + 0.5);
         const ivec3 dim = ivec3(int(shape.z + 0.5), int(shape.w + 0.5), int(more.x + 0.5));
         const vec4 extra = volumeBoxes.v[b + 8];   // x: where the colour grid starts (0: none), y: the emission grid
-        const int colourAt = int(extra.x + 0.5), emissionAt = int(extra.y + 0.5);
+        const int colourAt = int(extra.x + 0.5), emissionAt = int(extra.y + 0.5), addedAt = int(extra.z + 0.5);
         const vec3 absorbs = volumeBoxes.v[b + 9].xyz, glows = volumeBoxes.v[b + 10].xyz;   // extra extinction share, blackbody light
         const float t0 = enter[k], t1 = leave[k], dt = (t1 - t0) / float(steps);
         // Light scattered again and again fills a medium that mostly scatters: what goes in comes out of its surface as a diffuse glow,
@@ -143,7 +143,8 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest, out vec3 throughRGB) {
             vec3 source = vec3(0.0);
             const vec3 scatter = colourAt > 0 && dim.x > 0 ? volumeColour(colourAt, dim, unit) : colourDensity.rgb;
             vec3 lit = ambient;
-            const vec3 extinction = scatter + max(vec3(1.0) - scatter, vec3(0.0)) * absorbs;   // per colour: scattering plus absorption, in units of the density
+            const vec3 added = addedAt > 0 && dim.x > 0 ? volumeColour(addedAt, dim, unit) : volumeBoxes.v[b + 11].xyz;   // Volume Absorption and Scatter
+            const vec3 extinction = scatter + max(vec3(1.0) - scatter, vec3(0.0)) * absorbs + added;   // per colour: scattering plus absorption, in units of the density
             const vec3 albedo = scatter / max(extinction, vec3(1e-4));   // the share of what is lost that is scattered, not absorbed
             for (int j = 0; j < lights; ++j) {
                 const int i = lightNear(j);
@@ -154,7 +155,7 @@ vec4 volumesAlong(vec3 origin, vec3 ray, float farthest, out vec3 throughRGB) {
             }
             // light scattered more than once, which a bright medium holds a lot of (fitted to Cycles renders)
             source += albedo * lit * 0.25 + glow * kMultiShare * pow(albedo, vec3(kMultiPower));
-            const vec3 step3 = exp(-sigma * (scatter + max(vec3(1.0) - scatter, vec3(0.0)) * absorbs) * dt);
+            const vec3 step3 = exp(-sigma * extinction * dt);
             light += through3 * (1.0 - step3) * source;
             // Emitted light scatters on its way like any other, so that a medium that mostly scatters lets it through much better than it
             // lets a view through: it is held back less (fitted to Cycles)

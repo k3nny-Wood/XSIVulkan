@@ -220,6 +220,7 @@ std::map<uint32_t, unsigned long long> g_traceHashes;
 struct VolumeSpec {
     float colour[3] = {0.5f, 0.5f, 0.5f}, density = 1.0f, anisotropy = 0.0f, emission[3] = {1, 1, 1}, emissionStrength = 0.0f;
     float absorption[3] = {0, 0, 0}, blackbody[3] = {0, 0, 0};   // Absorption Color; the light of Temperature (times its intensity and tint)
+    float absorbed[3] = {0, 0, 0};   // Volume Scatter and Absorption: the absorbed share of the density
     std::shared_ptr<volgraph::Graph> graph;   // what is wired to Density (null: the number is the density)
     bool surfaceToo = false;                  // the material has a surface shader as well: the mesh is drawn
     std::string key;                          // changes with anything that changes the density grid
@@ -2613,9 +2614,108 @@ struct VolumeReader {
     }
 };
 
+// the light of a Principled Volume's temperature, times its intensity and tint (Stefan-Boltzmann, as Cycles does it)
+void VolumeBlackbody(const Shader& volume, float out[3]) {
+    const float blackbody = NumberOf(volume.GetParameter(L"BlackbodyIntensity"), 0.0f);
+    float tint[3] = {1, 1, 1}, hue[3];
+    ColourOf(volume.GetParameter(L"BlackbodyTint"), tint);
+    const float t = (std::max)(NumberOf(volume.GetParameter(L"Temperature"), 1000.0f), 0.0f);
+    const float t4 = t * t * t * t, sigma = 5.670373e-8f * 1e-6f / 3.14159265f;
+    const float intensity = sigma * (1.0f + (t4 - 1.0f) * blackbody);   // mix(1, T^4, blackbody)
+    out[0] = out[1] = out[2] = 0.0f;
+    if (blackbody > 0.0f && intensity > 0.0f) {
+        BlackbodyColour(t, hue);
+        for (int k = 0; k < 3; ++k) out[k] = tint[k] * intensity * hue[k];
+    }
+}
+
+// The volume shaders under a Volume port that is not a Principled Volume alone, with the Mix factors above each.
+struct VolumeWalk {
+    VolumeReader& reader;
+    std::vector<std::pair<volgraph::Input, bool>> mix;
+    float turned = 0.0f, scattered = 0.0f;   // for the one anisotropy a box has: weighted by how much each scatters
+    void Walk(const Shader& shader, int depth) {
+        if (!shader.IsValid() || depth > 8) return;
+        const bool add = IsProgram(shader, "CyclesAddClosure"), mixed = IsProgram(shader, "CyclesMixClosure");
+        if (add || mixed) {
+            const volgraph::Input f = mixed ? reader.Read(shader.GetParameter(L"Fac"), 0.5f) : volgraph::Input();
+            const wchar_t* ports[2] = {L"Closure1", L"Closure2"};
+            for (int side = 0; side < 2; ++side) {
+                const Parameter p = shader.GetParameter(ports[side]);
+                if (!p.IsValid() || !p.GetSource().IsValid()) continue;
+                reader.key += side ? "+2:" : "+1:";
+                if (mixed) mix.push_back({f, side == 0});
+                Walk(ShaderBehind(p.GetSource()), depth + 1);
+                if (mixed) mix.pop_back();
+            }
+            return;
+        }
+        volgraph::Closure c;
+        const bool principled = IsProgram(shader, "CyclesPrincipledVolume");
+        if (IsProgram(shader, "CyclesScatterVolume")) c.what = volgraph::Closure::Scatter;
+        else if (IsProgram(shader, "CyclesAbsorptionVolume")) c.what = volgraph::Closure::Absorption;
+        else if (principled) c.what = volgraph::Closure::Principled;
+        else { reader.Once("a shader on the Volume port that is not a volume is left out"); return; }
+        c.mix = mix;
+        c.density = reader.Read(shader.GetParameter(L"Density"), 1.0f);
+        reader.Colour(shader, L"Color", c.colour);
+        float g = 0.0f;
+        if (c.what == volgraph::Closure::Scatter) {
+            const std::string phase = TextOf(shader.GetParameter(L"phase"), "henyey_greenstein");
+            if (phase == "henyey_greenstein" || phase == "draine") g = NumberOf(shader.GetParameter(L"Anisotropy"), 0.0f);
+            else if (phase != "rayleigh") { g = 0.8f; reader.Once("the Fournier-Forand and Mie phases are drawn as strong forward scattering"); }
+        } else if (principled) {
+            g = NumberOf(shader.GetParameter(L"Anisotropy"), 0.0f);
+            float absorption[3] = {0, 0, 0};
+            ColourOf(shader.GetParameter(L"AbsorptionColor"), absorption);
+            for (int k = 0; k < 3; ++k) c.darkens[k] = (std::max)(1.0f - std::sqrt((std::max)(absorption[k], 0.0f)), 0.0f);
+            reader.Colour(shader, L"EmissionColor", c.emission);
+            c.strength = reader.Read(shader.GetParameter(L"EmissionStrength"), 0.0f);
+            VolumeBlackbody(shader, c.blackbody);
+            for (int k = 0; k < 3; ++k) reader.key += std::to_string(c.darkens[k]) + "," + std::to_string(c.blackbody[k]) + ",";
+        }
+        if (c.what != volgraph::Closure::Absorption) {
+            float amount = (std::max)(NumberOf(shader.GetParameter(L"Density"), 1.0f), 0.0f);
+            for (const auto& m : mix) amount *= (std::max)(m.second ? 1.0f - m.first.value.x : m.first.value.x, 0.0f);
+            turned += g * amount; scattered += amount;
+        }
+        reader.key += "#" + std::to_string(int(c.what)) + "g" + std::to_string(g);
+        reader.graph.closures.push_back(c);
+    }
+};
+
+std::shared_ptr<VolumeSpec> ReadVolumeSum(const Material& material, const Shader& volume) {
+    auto graph = std::make_shared<volgraph::Graph>();
+    VolumeReader reader{*graph, {}, {}, 0};
+    VolumeWalk walk{reader, {}};
+    walk.Walk(volume, 0);
+    if (graph->closures.empty()) return nullptr;
+    auto spec = std::make_shared<VolumeSpec>();
+    spec->surfaceToo = SurfaceShader(material).IsValid();
+    spec->anisotropy = walk.scattered > 0.0f ? walk.turned / walk.scattered : 0.0f;
+    spec->key = "sum|" + reader.key;
+    graph->Prepare();
+    for (const std::string& note : graph->notes) Report("volume " + std::string(material.GetName().GetAsciiString()) + ": " + note + "\n", true);
+    bool wired = false;
+    for (const volgraph::Closure& c : graph->closures) {
+        for (const volgraph::Input* in : {&c.density, &c.colour, &c.emission, &c.strength}) wired = wired || in->node >= 0;
+        for (const auto& m : c.mix) wired = wired || m.first.node >= 0;
+    }
+    if (wired) { spec->graph = graph; return spec; }
+    // numbers only: the same everywhere in the box, no grid needed
+    const float low[3] = {0, 0, 0}, size[3] = {1, 1, 1};
+    std::vector<float> density, colour, emission, absorbed;
+    volgraph::Bake(*graph, low, size, 1, 1, 1, density, &colour, &emission, &absorbed);
+    spec->density = density[0];
+    for (int k = 0; k < 3; ++k) { spec->colour[k] = colour[k]; spec->absorbed[k] = absorbed[k]; spec->emission[k] = emission[k]; spec->absorption[k] = 1.0f; }
+    spec->emissionStrength = 1.0f;
+    return spec;
+}
+
 std::shared_ptr<VolumeSpec> ReadVolume(const Material& material) {
     const Shader volume = VolumeShader(material);
-    if (!IsProgram(volume, "CyclesPrincipledVolume")) return nullptr;
+    if (!volume.IsValid()) return nullptr;
+    if (!IsProgram(volume, "CyclesPrincipledVolume")) return ReadVolumeSum(material, volume);
     auto spec = std::make_shared<VolumeSpec>();
     spec->surfaceToo = SurfaceShader(material).IsValid();
     ColourOf(volume.GetParameter(L"Color"), spec->colour);
@@ -2624,18 +2724,7 @@ std::shared_ptr<VolumeSpec> ReadVolume(const Material& material) {
     spec->emissionStrength = NumberOf(volume.GetParameter(L"EmissionStrength"), 0.0f);
     spec->density = NumberOf(volume.GetParameter(L"Density"), 1.0f);
     ColourOf(volume.GetParameter(L"AbsorptionColor"), spec->absorption);
-    {   // Stefan-Boltzmann, as Cycles does it
-        const float blackbody = NumberOf(volume.GetParameter(L"BlackbodyIntensity"), 0.0f);
-        float tint[3] = {1, 1, 1}, hue[3];
-        ColourOf(volume.GetParameter(L"BlackbodyTint"), tint);
-        const float t = (std::max)(NumberOf(volume.GetParameter(L"Temperature"), 1000.0f), 0.0f);
-        const float t4 = t * t * t * t, sigma = 5.670373e-8f * 1e-6f / 3.14159265f;
-        const float intensity = sigma * (1.0f + (t4 - 1.0f) * blackbody);   // mix(1, T^4, blackbody)
-        if (blackbody > 0.0f && intensity > 0.0f) {
-            BlackbodyColour(t, hue);
-            for (int k = 0; k < 3; ++k) spec->blackbody[k] = tint[k] * intensity * hue[k];
-        }
-    }
+    VolumeBlackbody(volume, spec->blackbody);
     spec->key = std::to_string(spec->density) + "|";
     const Parameter density = volume.GetParameter(L"Density");
     if (density.IsValid() && density.GetSource().IsValid()) {
@@ -5012,7 +5101,9 @@ void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const 
     v.density = spec.graph ? 1.0f : spec.density;
     v.anisotropy = spec.anisotropy;
     v.emissionStrength = spec.emissionStrength;
-    for (int k = 0; k < 3; ++k) { v.absorptionColour[k] = spec.absorption[k]; v.blackbody[k] = spec.blackbody[k]; }
+    for (int k = 0; k < 3; ++k) { v.absorptionColour[k] = spec.absorption[k]; v.blackbody[k] = spec.blackbody[k]; v.absorbed[k] = spec.absorbed[k]; }
+    const bool summed = spec.graph && !spec.graph->closures.empty();   // Volume Scatter / Absorption: the grids hold it all
+    if (summed) { v.absorptionColour[0] = v.absorptionColour[1] = v.absorptionColour[2] = 1.0f; v.anisotropy = spec.anisotropy; }
     if (spec.graph) {
         // the grid: 64 cells along the longest side, in proportion on the others; made again when the nodes, their values or the box change
         float size[3], longest = 0.0f;
@@ -5024,10 +5115,12 @@ void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const 
         const std::string made = spec.key + "|" + box;
         auto known = g_volumeGrids.find(id);
         if (known == g_volumeGrids.end() || known->second != made) {
-            std::vector<float> values, colours, emissions;
-            volgraph::Bake(*spec.graph, v.low, size, dim[0], dim[1], dim[2], values, spec.graph->useColour ? &colours : nullptr, spec.graph->useEmission ? &emissions : nullptr);
+            std::vector<float> values, colours, emissions, absorbed;
+            volgraph::Bake(*spec.graph, v.low, size, dim[0], dim[1], dim[2], values, summed || spec.graph->useColour ? &colours : nullptr,
+                           summed || spec.graph->useEmission ? &emissions : nullptr, summed ? &absorbed : nullptr);
             std::string err;
-            if (InteropSetVolumeGrid(id, dim[0], dim[1], dim[2], values.data(), err, colours.empty() ? nullptr : colours.data(), emissions.empty() ? nullptr : emissions.data())) g_volumeGrids[id] = made;
+            if (InteropSetVolumeGrid(id, dim[0], dim[1], dim[2], values.data(), err, colours.empty() ? nullptr : colours.data(), emissions.empty() ? nullptr : emissions.data(),
+                                     absorbed.empty() ? nullptr : absorbed.data())) g_volumeGrids[id] = made;
             else { Report("volume grid failed: " + err + "\n", true); return; }
         }
         v.grid = id;

@@ -159,6 +159,10 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
     streaks can point another way.
   - A Mix Closure averages the colours of its two shaders, so a mix of a coloured Diffuse and a metal or Glossy looks
     paler than the render.
+- **Volumes** on a material's Volume port are drawn as fog filling the object's bounding box: **Principled Volume**,
+  **Volume Scatter**, **Volume Absorption**, and any mix of them through Add and Mix Closure. Density, colour and the
+  Mix factor can have nodes on them. Up to 4 volumes are drawn at once. The Henyey-Greenstein and Draine phases follow
+  Anisotropy and Rayleigh scatters evenly; Fournier-Forand and Mie are only approximated, as strong forward scattering.
 - **Object Info**, **Geometry** and **White Noise**:
   - Object Info gives Location, Color (the object's wire colour), Object Index, Material Index, Alpha and Random.
     Random is the number Sycles gives the object. It depends on the order Softimage lists the scene's objects in, so it

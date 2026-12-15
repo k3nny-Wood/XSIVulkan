@@ -968,9 +968,39 @@ float Density(const Graph& graph, const float g[3], const float o[3]) {
     return F(c, graph.root, 0);
 }
 
+namespace {
+// what the volume shaders take from the light at the point, and what they give out
+void Sum(Ctx& c, const std::vector<Closure>& closures, float scatter[3], float absorb[3], float light[3]) {
+    for (int k = 0; k < 3; ++k) scatter[k] = absorb[k] = light[k] = 0.0f;
+    for (const Closure& v : closures) {
+        float share = 1.0f;
+        for (const auto& m : v.mix) {
+            const float f = (std::min)((std::max)(F(c, m.first, 0), 0.0f), 1.0f);
+            share *= m.second ? 1.0f - f : f;
+        }
+        if (!(share > 0.0f)) continue;
+        const float density = (std::max)(F(c, v.density, 0), 0.0f) * share;
+        const Vec colour = Eval(c, v.colour, 0);
+        const float rgb[3] = {(std::max)(colour.x, 0.0f), (std::max)(colour.y, 0.0f), (std::max)(colour.z, 0.0f)};
+        for (int k = 0; k < 3; ++k) {
+            const float rest = (std::max)(1.0f - rgb[k], 0.0f);
+            if (v.what != Closure::Absorption) scatter[k] += density * rgb[k];
+            if (v.what == Closure::Absorption) absorb[k] += density * rest;
+            if (v.what == Closure::Principled) absorb[k] += density * rest * v.darkens[k];
+        }
+        if (v.what == Closure::Principled) {
+            const Vec e = Eval(c, v.emission, 0);
+            const float s = F(c, v.strength, 0), rgbE[3] = {e.x, e.y, e.z};
+            for (int k = 0; k < 3; ++k) light[k] += share * (rgbE[k] * s + v.blackbody[k]);
+        }
+    }
+}
+}  // namespace
+
 void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out,
-          std::vector<float>* colour, std::vector<float>* emission) {
+          std::vector<float>* colour, std::vector<float>* emission, std::vector<float>* extra) {
     const size_t cells = size_t(nx) * size_t(ny) * size_t(nz);
+    if (extra) extra->assign(cells * 3, 0.0f);
     out.assign(cells, 0.0f);
     if (colour) colour->assign(cells * 3, 1.0f);
     if (emission) emission->assign(cells * 3, 0.0f);
@@ -982,6 +1012,18 @@ void Bake(const Graph& graph, const float low[3], const float size[3], int nx, i
                     c.g = {(float(x) + 0.5f) / float(nx), (float(y) + 0.5f) / float(ny), (float(z) + 0.5f) / float(nz)};
                     c.o = {low[0] + c.g.x * size[0], low[1] + c.g.y * size[1], low[2] + c.g.z * size[2]};
                     const size_t at = (size_t(z) * size_t(ny) + size_t(y)) * size_t(nx) + size_t(x);
+                    if (!graph.closures.empty()) {
+                        float scatter[3], absorb[3], light[3];
+                        Sum(c, graph.closures, scatter, absorb, light);
+                        const float d = (std::max)((std::max)(scatter[0] + absorb[0], scatter[1] + absorb[1]), scatter[2] + absorb[2]);
+                        out[at] = d;
+                        for (int k = 0; k < 3; ++k) {
+                            if (colour) (*colour)[at * 3 + k] = d > 0.0f ? scatter[k] / d : 0.0f;
+                            if (extra) (*extra)[at * 3 + k] = d > 0.0f ? absorb[k] / d : 0.0f;
+                            if (emission) (*emission)[at * 3 + k] = light[k];
+                        }
+                        continue;
+                    }
                     const float v = F(c, graph.root, 0);
                     out[at] = v > 0.0f ? v : 0.0f;
                     if (colour) { const Vec k = Eval(c, graph.colour, 0); (*colour)[at * 3] = k.x; (*colour)[at * 3 + 1] = k.y; (*colour)[at * 3 + 2] = k.z; }

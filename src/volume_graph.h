@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct MixNode;   // color_mix.h
@@ -38,8 +39,20 @@ struct Node {
     std::shared_ptr<const MixNode> curves;   // Curves: the sampled curves
 };
 
+// One volume shader of a Volume port that holds more than a Principled Volume alone: Volume Scatter, Volume Absorption, or
+// several of them joined by Add and Mix Closure. Cycles adds up what each takes from the light, so Bake does the same.
+struct Closure {
+    enum What { Scatter, Absorption, Principled } what = Scatter;
+    Input density, colour;
+    Input emission, strength;          // Principled: the light it gives out
+    float darkens[3] = {0, 0, 0};      // Principled: 1 - sqrt(Absorption Color)
+    float blackbody[3] = {0, 0, 0};    // Principled: the light of its temperature
+    std::vector<std::pair<Input, bool>> mix;   // the Mix Closure factors above it (true: 1 - factor)
+};
+
 struct Graph {
     std::vector<Node> nodes;
+    std::vector<Closure> closures;     // not empty: these are summed, and root, colour, emission and strength are not used
     Input root;             // the density
     Input colour, emission, strength;   // the scattering colour, the emission colour and its strength (when wired: useColour, useEmission)
     bool useColour = false, useEmission = false;
@@ -56,7 +69,9 @@ float Density(const Graph& graph, const float g[3], const float o[3]);
 // the object's own units.
 // `colour` and `emission` (3 values a cell, when not null) take the colour inputs' values; the emission already times its strength.
 void Bake(const Graph& graph, const float low[3], const float size[3], int nx, int ny, int nz, std::vector<float>& out,
-          std::vector<float>* colour = nullptr, std::vector<float>* emission = nullptr);
+          std::vector<float>* colour = nullptr, std::vector<float>* emission = nullptr, std::vector<float>* extra = nullptr);
+// With closures, a cell's density is the largest of its three extinctions, `colour` the scattered share of it and `extra` the
+// absorbed share (scattering and absorption are then density * colour and density * extra); `emission` is the light given out.
 
 // For surfaces (their pictures are painted over the UVs): the value of `root` at a point of a surface. g is the position in
 // the object's box (0..1, "Generated", what an unconnected procedural texture is evaluated at), o in the object's units,

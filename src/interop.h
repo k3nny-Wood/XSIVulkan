@@ -227,11 +227,14 @@ struct VolumeItem {
     float absorptionColour[3];   // Cycles' Absorption Color: the colour light has after passing (0: black, all absorbed; 1: none)
     float blackbody[3];      // extra emission, linear rgb (Cycles' blackbody from Temperature, already times its intensity and tint)
     float emissionStrength;
+    float absorbed[3];       // absorption on top of the above, for each unit of density (Volume Scatter / Absorption)
     uint32_t grid;           // id given to InteropSetVolumeGrid (0: an even density of 1)
 };
 // nx * ny * nz densities (x runs fastest), 0 or more; replaces the grid with this id.
-// `colour` and `emission` (3 values a cell, same order) are optional: where they are given they replace the volume's scattering colour and emission.
-bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour = nullptr, const float* emission = nullptr);
+// `colour`, `emission` and `absorbed` (3 values a cell, same order) are optional: where they are given they replace the volume's scattering colour,
+// emission and added absorption.
+bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour = nullptr, const float* emission = nullptr,
+                          const float* absorbed = nullptr);
 void InteropRemoveVolumeGrid(uint32_t id);
 // The volumes of the next frames (up to 4 are drawn). A change makes the picture be drawn again.
 void InteropSetVolumes(const std::vector<VolumeItem>& volumes);

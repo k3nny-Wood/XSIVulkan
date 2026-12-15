@@ -362,7 +362,7 @@ struct State {
     const DrawItem* placeItems = nullptr;
     std::vector<uint32_t> firstPlace;
     uint32_t traceLimit = 0;   // ray tracing: the most instances the scene's structure may hold
-    struct VolumeGrid { int nx = 0, ny = 0, nz = 0; std::vector<float> data, colour, emission; uint32_t offset = 0, colourOffset = 0, emissionOffset = 0; };
+    struct VolumeGrid { int nx = 0, ny = 0, nz = 0; std::vector<float> data, colour, emission, absorbed; uint32_t offset = 0, colourOffset = 0, emissionOffset = 0, absorbedOffset = 0; };
     std::map<uint32_t, VolumeGrid> volumeGrids;
     Buffer volumeData;           // every grid, one after the other (always something in it: the shader's binding 11)
     std::vector<VolumeItem> volumes;
@@ -2427,7 +2427,7 @@ void Perspective(float fov, float nearZ, float farZ, float m[16]) {
     std::memcpy(m, out, sizeof out);
 }
 
-constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 11;
+constexpr size_t kMaxVolumes = 4, kVolumeVec4 = 12;
 
 // The sphere around everything that is drawn; with `volumes`, around the volume boxes too (the shadow maps must reach through
 // them: a point of a volume beyond a map's far plane would count as lit, and its shadows would stop short).
@@ -3230,6 +3230,7 @@ bool PackVolumeGrids(std::string& err) {
         v.offset = uint32_t(total); total += v.data.size();
         v.colourOffset = v.colour.empty() ? 0 : uint32_t(total); total += v.colour.size();
         v.emissionOffset = v.emission.empty() ? 0 : uint32_t(total); total += v.emission.size();
+        v.absorbedOffset = v.absorbed.empty() ? 0 : uint32_t(total); total += v.absorbed.size();
     }
     std::vector<float> all(total, 1.0f);
     for (auto& g : S.volumeGrids) {
@@ -3237,6 +3238,7 @@ bool PackVolumeGrids(std::string& err) {
         std::memcpy(all.data() + v.offset, v.data.data(), v.data.size() * sizeof(float));
         if (!v.colour.empty()) std::memcpy(all.data() + v.colourOffset, v.colour.data(), v.colour.size() * sizeof(float));
         if (!v.emission.empty()) std::memcpy(all.data() + v.emissionOffset, v.emission.data(), v.emission.size() * sizeof(float));
+        if (!v.absorbed.empty()) std::memcpy(all.data() + v.absorbedOffset, v.absorbed.data(), v.absorbed.size() * sizeof(float));
     }
     return Fill(S.volumeData, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, all.data(), all.size() * sizeof(float), err);
 }
@@ -3268,6 +3270,8 @@ bool WriteVolumes(Target& t, const ViewFrame& f, std::string& err) {
         h[29] = size[0]; h[30] = size[1]; h[31] = size[2];
         h[32] = grid != S.volumeGrids.end() ? float(grid->second.colourOffset) : 0.0f;     // 0: the shader's own colour
         h[33] = grid != S.volumeGrids.end() ? float(grid->second.emissionOffset) : 0.0f;
+        h[34] = grid != S.volumeGrids.end() ? float(grid->second.absorbedOffset) : 0.0f;
+        for (int i = 0; i < 3; ++i) h[44 + i] = v.absorbed[i];
         // Cycles: extinction = density * (colour + max(1 - colour, 0) * max(1 - sqrt(absorption colour), 0)); the second is made here
         for (int i = 0; i < 3; ++i) { h[36 + i] = (std::max)(1.0f - std::sqrt((std::max)(v.absorptionColour[i], 0.0f)), 0.0f); h[40 + i] = v.blackbody[i]; }
     }
@@ -4117,7 +4121,7 @@ bool InteropSetMeshLater(uint32_t id, const float* positions, uint32_t vertexCou
     return true;
 }
 
-bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour, const float* emission) {
+bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* density, std::string& err, const float* colour, const float* emission, const float* absorbed) {
     if (nx < 1 || ny < 1 || nz < 1 || !density) { err = "a volume grid needs values"; return false; }
     if (!InitVulkan(err)) return false;
     ++S.content;
@@ -4127,6 +4131,7 @@ bool InteropSetVolumeGrid(uint32_t id, int nx, int ny, int nz, const float* dens
     g.data.assign(density, density + cells);
     if (colour) g.colour.assign(colour, colour + cells * 3); else g.colour.clear();
     if (emission) g.emission.assign(emission, emission + cells * 3); else g.emission.clear();
+    if (absorbed) g.absorbed.assign(absorbed, absorbed + cells * 3); else g.absorbed.clear();
     return PackVolumeGrids(err);
 }
 

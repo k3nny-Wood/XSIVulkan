@@ -10,6 +10,29 @@ static int failures = 0;
 static void Check(bool ok, const char* what) { printf(ok ? "ok   %s\n" : "FAIL %s\n", what); if (!ok) ++failures; }
 
 // Cycles' hashes, against values its own renders showed (hash of "name_count" for an object's random number)
+// Volume Scatter plus Volume Absorption, and a Mix of the two, as Cycles adds them up
+static void Closures() {
+    using namespace volgraph;
+    Graph g;
+    Closure scatter, absorb;
+    scatter.density.value = {2, 2, 2}; scatter.colour.value = {0.5f, 0.25f, 0.0f};
+    absorb.what = Closure::Absorption; absorb.density.value = {4, 4, 4}; absorb.colour.value = {1.0f, 0.5f, 0.0f};
+    g.closures = {scatter, absorb};
+    g.Prepare();
+    const float low[3] = {0, 0, 0}, size[3] = {1, 1, 1};
+    std::vector<float> d, c, e, a;
+    Bake(g, low, size, 1, 1, 1, d, &c, &e, &a);
+    // scattering (1, 0.5, 0), absorption (0, 2, 4)
+    Check(std::fabs(d[0] - 4.0f) < 1e-5f, "summed volume: density is the largest extinction");
+    Check(std::fabs(c[0] * d[0] - 1.0f) < 1e-5f && std::fabs(c[1] * d[0] - 0.5f) < 1e-5f, "summed volume: scattering");
+    Check(std::fabs(a[1] * d[0] - 2.0f) < 1e-5f && std::fabs(a[2] * d[0] - 4.0f) < 1e-5f && a[0] == 0.0f, "summed volume: absorption");
+    Input fac; fac.value = {0.25f, 0.25f, 0.25f};
+    g.closures[0].mix = {{fac, true}};
+    g.closures[1].mix = {{fac, false}};
+    Bake(g, low, size, 1, 1, 1, d, &c, &e, &a);
+    Check(std::fabs(c[0] * d[0] - 0.75f) < 1e-5f && std::fabs(a[2] * d[0] - 1.0f) < 1e-5f, "mixed volume: shares by the factor");
+}
+
 static void Hashes() {
     auto name = [](const char* text) { uint32_t h = 0; for (; *text; ++text) h = h * 37u + uint32_t(*text); return volgraph::Hash2ToFloat(h, 0); };
     Check(std::fabs(name("alpha_6") - 0.737f) < 0.002f, "object random alpha_6");
@@ -18,6 +41,7 @@ static void Hashes() {
 }
 
 int main() {
+    Closures();
     Hashes();
     // noise is zero on the lattice and stays within about +-1
     Check(std::fabs(PerlinNoise(0, 0, 0)) < 1e-6f && std::fabs(PerlinNoise(3, -2, 7)) < 1e-6f, "noise is zero at lattice points");
