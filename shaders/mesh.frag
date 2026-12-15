@@ -15,6 +15,7 @@ layout(set = 0, binding = 9) uniform sampler2D maskMap;         // where the upp
 layout(set = 0, binding = 10) uniform sampler2D baseMapB;
 layout(set = 0, binding = 11) uniform sampler2D normalMapB;
 layout(set = 0, binding = 12) uniform sampler2D roughnessMapB;
+layout(set = 0, binding = 13) uniform sampler2D angleMap;     // what changes with the angle of view: a column each, a row an angle
 #include "scene.glsl"
 #include "shadow.glsl"
 #ifdef RAY_SHADOWS
@@ -23,7 +24,7 @@ layout(set = 0, binding = 12) uniform sampler2D roughnessMapB;
 layout(set = 1, binding = 3) uniform sampler2D occlusionMap;   // screen space: ambient occlusion, contact shadows
 layout(set = 1, binding = 5) uniform sampler2D bounceMap;      // traced bounce light (used when scene.trace.x)
 layout(set = 1, binding = 7) uniform sampler2D backMap;        // the farthest depth of the scattering surfaces (their thickness)
-struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; };   // interop.cpp: GpuExtra
+struct Extra { vec4 scatter; vec4 radius; vec4 emission; vec4 glass; vec4 shade; vec4 maps; vec4 coat; vec4 coatTint; vec4 sheen; vec4 sheenTint; vec4 tile; vec4 tileB; vec4 tileMask; vec4 layers; vec4 edge; vec4 behind; vec4 angle; vec4 angleMore; };   // interop.cpp: GpuExtra
 // scatter: subsurface colour (linear; negative: the surface colour), amount; radius: per channel in world units, specular bias
 // maps: occlusion strength, normal scale, packed map bits (2 roughness from green, 4 metallic from blue, 8 alpha from the grey of its picture), alpha factor
 // glass.z: alpha mode (1 mask, 2 blend), glass.w: mask cutoff
@@ -382,6 +383,17 @@ vec3 painted(vec2 uv, vec3 n) {
     return mix(extra.emission.rgb, extra.scatter.rgb, clamp(deep, 0.0, 1.0) * extra.scatter.a) * pc.color.rgb;
 }
 
+// A value painted for eight angles of view, at the one the surface is seen at (`seen`: the cosine). The rows lie at
+// cosines (row / 7)^2; `column` of `columns`, from 0.
+vec3 atAngle(float column, float columns, vec2 uv, vec2 dx, vec2 dy, float seen, bool colour) {
+    const float k = sqrt(clamp(seen, 0.0, 1.0)) * 7.0, row = min(floor(k), 6.0);
+    const float cell = float(textureSize(angleMap, 0).y) / 8.0;
+    const vec2 cells = vec2(columns, 8.0), inside = clamp(fract(uv), vec2(0.5 / cell), vec2(1.0 - 0.5 / cell));
+    const vec3 a = textureGrad(angleMap, (vec2(column, row) + inside) / cells, dx / cells, dy / cells).rgb;
+    const vec3 b = textureGrad(angleMap, (vec2(column, row + 1.0) + inside) / cells, dx / cells, dy / cells).rgb;
+    return colour ? toScreen(mix(toLinear(a), toLinear(b), k - row)) : mix(a, b, k - row);   // (colours mix as light)
+}
+
 void shadeSurface() {
     const vec2 uvSpan[2] = vec2[2](dFdx(vUV), dFdy(vUV));   // (taken here, where every pixel of the triangle runs)
     const float len = length(vNormal);
@@ -459,13 +471,16 @@ void shadeSurface() {
                 n = normalize(n - normalize(t) * slope.x - normalize(b) * slope.y);
             }
         }
-        const vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
+        vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
+        const float seen = abs(dot(n, toEye)), columns = extra.angleMore.y;
+        if (extra.angle.x > 0.5) baseTexel = vec4(atAngle(extra.angle.x - 1.0, columns, uv, dx, dy, seen, true), 1.0);
         // vertex colours a Cycles node names come linear (bit 16): they blend between points as the render's do
         const bool linearColours = (int(extra.maps.z + 0.5) & 16) != 0;
         vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb * (linearColours ? vec3(1.0) : vColour.rgb), 0.0, 1.0));
         if (linearColours) albedo *= vColour.rgb;
         if (extra.layers.y > 0.5) albedo = mix(albedo, toLinear(clamp(textureGrad(baseMapB, uvB, dxB, dyB).rgb * pc.color.rgb, 0.0, 1.0)), where);
-        const vec4 alphaTexel = textureGrad(alphaMap, uvA, dxA, dyA);
+        vec4 alphaTexel = textureGrad(alphaMap, uvA, dxA, dyA);
+        if (extra.angle.w > 0.5) alphaTexel = vec4(atAngle(extra.angle.w - 1.0, columns, uv, dx, dy, seen, false), 1.0);
         const bool greyAlpha = (int(extras[vItem].maps.z + 0.5) & 8) != 0;
         const float mode = extras[vItem].glass.z, alpha = clamp(extras[vItem].maps.w * (greyAlpha ? (alphaTexel.r + alphaTexel.g + alphaTexel.b) / 3.0 : alphaTexel.a), 0.0, 1.0);
         if (mode > 0.5 && mode < 1.5 && alpha < extras[vItem].glass.w) discard;   // alpha mask
@@ -473,7 +488,11 @@ void shadeSurface() {
         const int packedBits = int(extra.maps.z + 0.5) & 7;
         vec3 rough = textureGrad(roughnessMap, uvA, dxA, dyA).rgb;
         if (extra.layers.w > 0.5) rough = mix(rough, textureGrad(roughnessMapB, uvB, dxB, dyB).rgb, where);
-        const vec3 metal = textureGrad(metallicMap, uvA, dxA, dyA).rgb;
+        vec3 metal = textureGrad(metallicMap, uvA, dxA, dyA).rgb;
+        if (extra.angle.y > 0.5) rough = atAngle(extra.angle.y - 1.0, columns, uv, dx, dy, seen, false);
+        if (extra.angle.z > 0.5) metal = atAngle(extra.angle.z - 1.0, columns, uv, dx, dy, seen, false);
+        vec3 glows = textureGrad(emissiveMap, uvA, dxA, dyA).rgb;
+        if (extra.angleMore.x > 0.5) glows = atAngle(extra.angleMore.x - 1.0, columns, uv, dx, dy, seen, true);
         const float roughness = clamp(pc.n0.w * ((packedBits & 2) != 0 ? rough.g : rough.r), 0.045, 1.0);
         const float metallic = clamp(pc.n1.w * ((packedBits & 4) != 0 ? metal.b : metal.r), 0.0, 1.0);
         const float ao = mix(1.0, textureGrad(aoMap, uvA, dxA, dyA).r, extra.maps.x);
@@ -488,7 +507,7 @@ void shadeSurface() {
         gEdge = extra.edge.rgb; gDiffuseShare = extra.edge.w;
         gBehind = extra.behind.rgb + albedo * extra.behind.w;
         vec3 diffuse, weight;
-        vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(textureGrad(emissiveMap, uvA, dxA, dyA).rgb);
+        vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(glows);
         const float through = blend ? 1.0 - alpha : seeThrough ? clamp(extra.glass.x * (1.0 - metallic), 0.0, 1.0) : 0.0;
         if (blend) { colour *= alpha; weight *= alpha; }   // the light the surface gives off counts by its alpha, as does its diffuse light below
         const float amount = seeThrough ? 0.0 : clamp(extra.scatter.a, 0.0, 1.0);

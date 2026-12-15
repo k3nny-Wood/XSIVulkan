@@ -24,7 +24,15 @@ enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordina
             Checker, Brick, Wave, Magic, CombineXYZ, MixColor, VectorMath, HueSat, Gamma, BrightContrast, Curves,
             Attribute,   // a mesh's colour set by name (p[0]: its place in Graph::attributes)
             SeparateColor, CombineColor, VectorMapRange, MixVector, VectorRotate, Blackbody,
-            WhiteNoise };   // mode: "1d" .. "4d"; in: vector, w
+            WhiteNoise,     // mode: "1d" .. "4d"; in: vector, w
+    ViewAngle,      // mode: "fresnel" (in: IOR), "layer" (in: Blend; output "fresnel" or "facing")
+    // The next three read the object's matrix: in[2..5] are the rows of object to world, in[6..9] of its inverse (rows 0-2 the turning
+    // and scaling, row 3 the place), each an Attribute node the mesh fills in.
+    VectorTransform,   // p[0]: 0 vector, 1 point, 2 normal; p[1]: from, p[2]: to (0 world, 1 object; camera counts as world); in[0]: the vector
+    NormalNode,        // in[0]: direction, in[1]: normal; outputs "normal" and "dot"
+    TangentNode,       // p[0]: 1 the UV map's own tangent, else radial; p[1]: axis 0 x, 1 y, 2 z; in[0]: the surface normal, in[1]: the UV tangent
+    Wavelength,        // in[0]: nanometres
+    AoNode };          // in[0]: colour, in[1]: the occlusion at the surface (an Attribute the mesh fills in); outputs "ao" and "color"
 
 struct Node {
     Kind kind = Constant;
@@ -77,9 +85,13 @@ void Bake(const Graph& graph, const float low[3], const float size[3], int nx, i
 // the object's box (0..1, "Generated", what an unconnected procedural texture is evaluated at), o in the object's units,
 // uv the surface's UVs (what an unconnected image texture takes). `number`: a colour counts by its luminance. `attributes`:
 // linear rgb and alpha at the point for each of Graph::attributes (null: all black).
-void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes = nullptr);
+void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes = nullptr,
+             float cosine = 1.0f);   // cosine: of the angle the surface is seen at (1: face on), for Fresnel and Layer Weight
 // Whether `root` depends on where a point is on the object, not only on its UVs.
 bool Uses3D(const Graph& graph, const Input& root);
+// Whether `root` changes with the angle of view, and whether that and plain numbers are all it depends on.
+bool UsesView(const Graph& graph, const Input& root);
+bool OnlyView(const Graph& graph, const Input& root);
 
 // For the tests: the Cycles noise itself, -1..1 (about) and the fractal noise with the Noise node's settings.
 float PerlinNoise(float x, float y, float z);

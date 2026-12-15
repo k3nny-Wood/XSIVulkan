@@ -127,9 +127,9 @@ struct LightBlock {   // std140, as in scene.glsl
     float tiling[4];  // x: 1 when the lights are in the storage buffer, y: 1 when they are culled by tiles, z: tile size in pixels, w: cut-off (CullLights)
 };
 constexpr uint32_t kRayTextures = 256;
-struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4], edge[4], behind[4]; };   // as in mesh.frag
+struct GpuExtra { float scatter[4], radius[4], emission[4], glass[4], shade[4], maps[4], coat[4], coatTint[4], sheen[4], sheenTint[4], tile[4], tileB[4], tileMask[4], layers[4], edge[4], behind[4], angle[4], angleMore[4]; };   // as in mesh.frag
 struct GpuPlace { float rows[3][4], later[3][4]; uint32_t item[4]; };   // as in place.glsl
-constexpr int kMaps = 13;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha; mask, and the upper layer's base, normal, roughness
+constexpr int kMaps = 14;   // base, normal, specular, roughness, metallic, ambient occlusion, height, emission, alpha; mask, and the upper layer's base, normal, roughness; the angle pictures
 constexpr uint32_t kMaterialSets = 1000;
 constexpr uint32_t kPostSlots = 13;
 constexpr uint32_t kFxInputs = 6;
@@ -3557,6 +3557,8 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         e.edge[3] = d.diffuseShare;
         e.sheenTint[3] = float(d.sheenKind);
         std::memcpy(e.behind, d.translucent, sizeof e.behind);
+        const bool angled = d.angleMap && S.textures.count(d.angleMap);
+        for (int k = 0; k < 4; ++k) { e.angle[k] = angled ? d.angle[k] : 0.0f; e.angleMore[k] = angled ? d.angle[4 + k] : 0.0f; }
         if (!d.pbr) std::memcpy(e.coatTint, d.mirror, sizeof d.mirror);
         if (!d.pbr && d.snow[8] > 0.0f) {   // (the plain materials' use of these: mesh.frag)
             std::memcpy(e.scatter, d.snow, 4 * sizeof(float));
@@ -3838,7 +3840,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
             if (d.firstIndex > m.indexCount || count > m.indexCount - d.firstIndex) return;
             const bool bumped = d.normalMap && S.textures.count(d.normalMap) && (d.pbr || d.color[3] > 0.5f);
             const VkDescriptorSet maps = MaterialSet({d.texture, d.normalMap, d.specularMap, d.roughnessMap, d.metallicMap, d.aoMap, d.heightMap, d.emissiveMap, d.alphaMap ? d.alphaMap : d.texture,
-                                                       d.mask, d.textureB, d.normalB, d.roughnessB});
+                                                       d.mask, d.textureB, d.normalB, d.roughnessB, d.angleMap});
             if (!maps) return;
             vkCmdBindDescriptorSets(t.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, shading, 0, 1, &maps, 0, nullptr);
             if (d.pbr) {

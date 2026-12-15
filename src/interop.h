@@ -177,6 +177,10 @@ struct DrawItem {
     // blended in by the red of `mask` (none: one layer). A missing upper map leaves that input to the lower layer.
     float tile[4] = {1, 1, 0, 0}, tileB[4] = {1, 1, 0, 0}, tileMask[4] = {1, 1, 0, 0};
     uint32_t mask = 0, textureB = 0, normalB = 0, roughnessB = 0;
+    // values that change with the angle of view (Cycles Fresnel, Layer Weight): a picture of a column each and 8 rows of
+    // angles (cosine (row / 7)^2). angle: the column + 1 of colour, roughness, metallic, alpha, emission (0: none), columns
+    uint32_t angleMap = 0;
+    float angle[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     bool moving = false;        // modelLater differs from model (an animated object); else the object stands still for the velocity pass
     float modelLater[16];       // the object's place a little later (see ViewFrame::motionBlur)
     uint32_t firstIndex, indexCount;   // the part of the mesh's triangles to draw; indexCount 0 = all of them

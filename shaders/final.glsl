@@ -223,7 +223,8 @@ vec4 bentThrough(vec3 p, vec3 n, vec3 v, float eta, bool front, float roughness,
     vec4 behind = vec4(0.0);
     bool byRays = false;
 #ifdef RAY_TRACED
-    if (scene.trace2.z > 0.5) {
+    // (a view that is not bent looks straight on, as the picture has it: a ray would stop at the surface's own far side)
+    if (scene.trace2.z > 0.5 && abs(eta - 1.0) > 1e-4) {
         byRays = true;
         const int rays = roughness > 0.08 ? max(int(scene.trace2.w), 1) : 1;
         const vec3 wn = toWorld(n), wv = toWorld(v), from = (scene.inverseView * vec4(p, 1.0)).xyz;
@@ -275,7 +276,7 @@ void glass(vec2 uv, float depth) {
     }
     const vec3 passes = tint.a * (1.0 - fresnel) * tint.rgb;   // the share of what is behind that comes through
     const vec3 seen = mirrored(p, n, v, roughness);
-    vec4 behind = bentThrough(p, n, v, eta, front, roughness, seen);
+    vec4 behind = bentThrough(p, n, v, eta, front, ior > 1.0001 ? roughness : 0.0, seen);   // (straight through is not blurred)
     if (!(scene.trace2.z > 0.5 && ior > 1.0001)) {   // the other see-through surfaces in between
         const vec4 between = textureLod(layersMap, uv, 0.0);
         if (between.a > 0.0) {

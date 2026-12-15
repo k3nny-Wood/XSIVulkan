@@ -138,7 +138,7 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   Refraction, Emission and Transparent shaders are worked out into pictures on the UVs and shown as one surface. A
   texture with nothing on its Vector is read at the object's own coordinates, in object units, as Sycles renders it
   (its **Generated** output gives the same as **Object**); such a material gets a picture for each object. The mesh
-  needs UVs, and detail is limited by the picture's size. Fresnel and Layer Weight count as their face-on value.
+  needs UVs, or none at all: a mesh without UVs is laid out automatically (each polygon flat on one side of its bounding box), which is enough for what is worked out from the object's own coordinates; parts of a concave mesh that hide behind others can overlap there. Detail is limited by the picture's size.
 - **Vector Math** (all its operations), **Hue Saturation Value**, **Gamma** and **RGB** are worked out in the same way,
   as are Bright/Contrast and curve nodes inside such a chain.
 - **Separate Color / RGB / HSV**, **Combine Color / RGB / HSV**, **Vector Map Range**, **Mix Vector**, **Vector Rotate**,
@@ -163,6 +163,13 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   **Volume Scatter**, **Volume Absorption**, and any mix of them through Add and Mix Closure. Density, colour and the
   Mix factor can have nodes on them. Up to 4 volumes are drawn at once. The Henyey-Greenstein and Draine phases follow
   Anisotropy and Rayleigh scatters evenly; Fournier-Forand and Mie are only approximated, as strong forward scattering.
+- **Fresnel** and **Layer Weight** follow the angle of view, where they feed the colour, roughness, metallic, alpha or
+  emission (through Mix Closure, ramps and maths too). What they feed is painted for eight angles and read between
+  them, and needs no UVs when nothing else in it varies over the surface.
+  - Reflections, bounce light and shadows see the surface face on.
+  - A normal wired to the node is not read, and the back of a surface counts as its front.
+  - Elsewhere (volumes, bump heights, sheen, translucent) they are still taken at the face-on value.
+  - Pictures that depend on the angle are at most 512 pixels a side.
 - **Object Info**, **Geometry** and **White Noise**:
   - Object Info gives Location, Color (the object's wire colour), Object Index, Material Index, Alpha and Random.
     Random is the number Sycles gives the object. It depends on the order Softimage lists the scene's objects in, so it
@@ -175,6 +182,16 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
     values. Values that are one per object (Location, Color, Random) need none.
   - Instances show the values of their master. On subdivided meshes Pointiness and Random Per Island can differ from
     the render.
+- **Vector Curves**, **Wavelength**, **Normal** and **Tangent** are worked out in the same way. As Sycles renders them,
+  Normal's own normal input is the three numbers on its page (not the surface normal when nothing is wired), and
+  **Vector Transform** hands the vector on unchanged whatever its Type and spaces say (tried with normal, point, world,
+  object and camera in the renders), so it does here. Tangent follows the UV map's tangent or turns around an axis, as
+  Cycles does.
+- **Ambient Occlusion** is worked out at the mesh's own points (64 rays each, cosine weighted, as far as Distance, on the
+  side the normal points to, or the other with Inside) against the object alone, so it needs a mesh with enough
+  points where the occlusion changes. Other objects, a wired Normal and Samples are not read. It is the Cycles render's
+  occlusion, not the screen space occlusion of the view. **Bevel** is not read: a Normal that comes from it is left
+  as the surface's.
 - **Vertex Color** and **Attribute** read the mesh's vertex colour sets by name, taken as sRGB like Sycles does. Fed
   straight into the base colour they need no UVs; in a chain (Color Ramp, Mix, roughness, alpha) they are painted onto
   the UVs. A missing or empty name is black, as in the render. Weight maps are black too: Sycles does not hand them to

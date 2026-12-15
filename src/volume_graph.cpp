@@ -319,9 +319,18 @@ VoronoiOut VoronoiFractal(const VoronoiParams& p, Vec coord) {
 }
 
 // ---- evaluation ----
-struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; const float* attributes = nullptr; };
+struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; const float* attributes = nullptr; float cosine = 1.0f; };
 Vec Eval(const Ctx& c, const Input& in, int depth);
 
+// Cycles' reflectance of a dielectric, at this cosine to its normal
+float Dielectric(float cosine, float eta) {
+    const float c = std::fabs(cosine);
+    float g = eta * eta - 1.0f + c * c;
+    if (!(g > 0.0f)) return 1.0f;   // total internal reflection
+    g = std::sqrt(g);
+    const float a = (g - c) / (g + c), b = (c * (g + c) - 1.0f) / (c * (g - c) + 1.0f);
+    return 0.5f * a * a * (1.0f + b * b);
+}
 // Cycles' hashes (Bob Jenkins' lookup3, util/hash.h) as numbers in 0..1
 inline uint32_t Turn(uint32_t x, int k) { return (x << k) | (x >> (32 - k)); }
 float Jenkins(int count, const uint32_t* k) {
@@ -554,6 +563,145 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         const int dimensions = n.mode == "1d" ? 1 : n.mode == "2d" ? 2 : n.mode == "4d" ? 4 : 3;
         const Vec colour = WhiteNoiseColour(dimensions, Eval(c, n.in[0], d), F(c, n.in[1], d));
         return in.output == "color" ? colour : Vec{colour.x, colour.x, colour.x};
+    }
+    case Wavelength: {   // Cycles' CIE table (5 nm steps, 380 to 780), to the working colour space, scaled as the node does
+        float at = (F(c, n.in[0], d) - 380.0f) / 5.0f;
+        const int i = int(at);
+        if (at < 0.0f || i >= 80) return {0, 0, 0};
+        at -= float(i);
+        static const float table[81][3] = {
+{0.0014f, 0.0000f, 0.0065f},
+{0.0022f, 0.0001f, 0.0105f},
+{0.0042f, 0.0001f, 0.0201f},
+{0.0076f, 0.0002f, 0.0362f},
+{0.0143f, 0.0004f, 0.0679f},
+{0.0232f, 0.0006f, 0.1102f},
+{0.0435f, 0.0012f, 0.2074f},
+{0.0776f, 0.0022f, 0.3713f},
+{0.1344f, 0.0040f, 0.6456f},
+{0.2148f, 0.0073f, 1.0391f},
+{0.2839f, 0.0116f, 1.3856f},
+{0.3285f, 0.0168f, 1.6230f},
+{0.3483f, 0.0230f, 1.7471f},
+{0.3481f, 0.0298f, 1.7826f},
+{0.3362f, 0.0380f, 1.7721f},
+{0.3187f, 0.0480f, 1.7441f},
+{0.2908f, 0.0600f, 1.6692f},
+{0.2511f, 0.0739f, 1.5281f},
+{0.1954f, 0.0910f, 1.2876f},
+{0.1421f, 0.1126f, 1.0419f},
+{0.0956f, 0.1390f, 0.8130f},
+{0.0580f, 0.1693f, 0.6162f},
+{0.0320f, 0.2080f, 0.4652f},
+{0.0147f, 0.2586f, 0.3533f},
+{0.0049f, 0.3230f, 0.2720f},
+{0.0024f, 0.4073f, 0.2123f},
+{0.0093f, 0.5030f, 0.1582f},
+{0.0291f, 0.6082f, 0.1117f},
+{0.0633f, 0.7100f, 0.0782f},
+{0.1096f, 0.7932f, 0.0573f},
+{0.1655f, 0.8620f, 0.0422f},
+{0.2257f, 0.9149f, 0.0298f},
+{0.2904f, 0.9540f, 0.0203f},
+{0.3597f, 0.9803f, 0.0134f},
+{0.4334f, 0.9950f, 0.0087f},
+{0.5121f, 1.0000f, 0.0057f},
+{0.5945f, 0.9950f, 0.0039f},
+{0.6784f, 0.9786f, 0.0027f},
+{0.7621f, 0.9520f, 0.0021f},
+{0.8425f, 0.9154f, 0.0018f},
+{0.9163f, 0.8700f, 0.0017f},
+{0.9786f, 0.8163f, 0.0014f},
+{1.0263f, 0.7570f, 0.0011f},
+{1.0567f, 0.6949f, 0.0010f},
+{1.0622f, 0.6310f, 0.0008f},
+{1.0456f, 0.5668f, 0.0006f},
+{1.0026f, 0.5030f, 0.0003f},
+{0.9384f, 0.4412f, 0.0002f},
+{0.8544f, 0.3810f, 0.0002f},
+{0.7514f, 0.3210f, 0.0001f},
+{0.6424f, 0.2650f, 0.0000f},
+{0.5419f, 0.2170f, 0.0000f},
+{0.4479f, 0.1750f, 0.0000f},
+{0.3608f, 0.1382f, 0.0000f},
+{0.2835f, 0.1070f, 0.0000f},
+{0.2187f, 0.0816f, 0.0000f},
+{0.1649f, 0.0610f, 0.0000f},
+{0.1212f, 0.0446f, 0.0000f},
+{0.0874f, 0.0320f, 0.0000f},
+{0.0636f, 0.0232f, 0.0000f},
+{0.0468f, 0.0170f, 0.0000f},
+{0.0329f, 0.0119f, 0.0000f},
+{0.0227f, 0.0082f, 0.0000f},
+{0.0158f, 0.0057f, 0.0000f},
+{0.0114f, 0.0041f, 0.0000f},
+{0.0081f, 0.0029f, 0.0000f},
+{0.0058f, 0.0021f, 0.0000f},
+{0.0041f, 0.0015f, 0.0000f},
+{0.0029f, 0.0010f, 0.0000f},
+{0.0020f, 0.0007f, 0.0000f},
+{0.0014f, 0.0005f, 0.0000f},
+{0.0010f, 0.0004f, 0.0000f},
+{0.0007f, 0.0002f, 0.0000f},
+{0.0005f, 0.0002f, 0.0000f},
+{0.0003f, 0.0001f, 0.0000f},
+{0.0002f, 0.0001f, 0.0000f},
+{0.0002f, 0.0001f, 0.0000f},
+{0.0001f, 0.0000f, 0.0000f},
+{0.0001f, 0.0000f, 0.0000f},
+{0.0001f, 0.0000f, 0.0000f},
+{0.0000f, 0.0000f, 0.0000f}
+        };
+        const float x = table[i][0] + (table[i + 1][0] - table[i][0]) * at, y = table[i][1] + (table[i + 1][1] - table[i][1]) * at, z = table[i][2] + (table[i + 1][2] - table[i][2]) * at;
+        const float k = 1.0f / 2.52f;
+        return {(std::max)(3.2404542f * x - 1.5371385f * y - 0.4985314f * z, 0.0f) * k, (std::max)(-0.9692660f * x + 1.8760108f * y + 0.0415560f * z, 0.0f) * k, (std::max)(0.0556434f * x - 0.2040259f * y + 1.0572252f * z, 0.0f) * k};
+    }
+    case AoNode: {
+        const float ao = F(c, n.in[1], d);
+        if (in.output == "ao") return {ao, ao, ao};
+        const Vec colour = Eval(c, n.in[0], d);
+        return {colour.x * ao, colour.y * ao, colour.z * ao};
+    }
+    case NormalNode: {
+        const Vec direction = NormalizedVec(Eval(c, n.in[0], d));
+        if (in.output == "dot") { const float dot = Dot(direction, NormalizedVec(Eval(c, n.in[1], d))); return {dot, dot, dot}; }
+        return direction;
+    }
+    case VectorTransform: case TangentNode: {
+        if (n.kind == VectorTransform && n.p[1] == n.p[2]) return Eval(c, n.in[0], d);   // (what Sycles renders, whatever the settings)
+        Vec rows[4], inverse[4];
+        for (int k = 0; k < 4; ++k) { rows[k] = Eval(c, n.in[2 + k], d); inverse[k] = Eval(c, n.in[6 + k], d); }
+        auto along = [](const Vec* m, Vec v) { return Vec{v.x * m[0].x + v.y * m[1].x + v.z * m[2].x, v.x * m[0].y + v.y * m[1].y + v.z * m[2].y, v.x * m[0].z + v.y * m[1].z + v.z * m[2].z}; };
+        // a normal turns by the inverse transposed: the rows of the other matrix, taken as columns
+        auto across = [](const Vec* m, Vec v) { return Vec{v.x * m[0].x + v.y * m[0].y + v.z * m[0].z, v.x * m[1].x + v.y * m[1].y + v.z * m[1].z, v.x * m[2].x + v.y * m[2].y + v.z * m[2].z}; };
+        auto cross = [](Vec a, Vec b) { return Vec{a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; };
+        if (n.kind == TangentNode) {
+            Vec t;
+            if (n.p[0] > 0.5f) t = Eval(c, n.in[1], d);
+            else {
+                const Vec g = c.surface ? c.o : c.g;
+                t = n.p[1] < 0.5f ? Vec{0.0f, -(g.z - 0.5f), g.y - 0.5f} : n.p[1] < 1.5f ? Vec{-(g.z - 0.5f), 0.0f, g.x - 0.5f} : Vec{-(g.y - 0.5f), g.x - 0.5f, 0.0f};
+            }
+            const Vec normal = Eval(c, n.in[0], d);
+            t = across(inverse, t);
+            return cross(normal, NormalizedVec(cross(t, normal)));
+        }
+        Vec v = Eval(c, n.in[0], d);
+        const int type = int(n.p[0]), to = int(n.p[2]);
+        if (to == 1) v = type == 2 ? NormalizedVec(across(rows, v)) : type == 1 ? Plus(along(inverse, v), inverse[3]) : along(inverse, v);
+        else v = type == 2 ? NormalizedVec(across(inverse, v)) : type == 1 ? Plus(along(rows, v), rows[3]) : along(rows, v);
+        return v;
+    }
+    case ViewAngle: {
+        const float cosine = (std::min)(std::fabs(c.cosine), 1.0f);
+        float v = F(c, n.in[0], d);
+        if (n.mode == "fresnel") v = Dielectric(cosine, (std::max)(v, 1e-5f));
+        else if (in.output == "facing") {
+            float power = 1.0f;
+            if (v != 0.5f) { v = (std::min)((std::max)(v, 0.0f), 1.0f - 1e-5f); power = v < 0.5f ? 2.0f * v : 0.5f / (1.0f - v); }
+            v = 1.0f - std::pow(cosine, power);
+        } else v = Dielectric(cosine, 1.0f / (std::max)(1.0f - v, 1e-5f));
+        return {v, v, v};
     }
     case Attribute: {
         if (!c.attributes) return {};
@@ -910,12 +1058,35 @@ float PerlinNoise(float x, float y, float z) { return SNoise3({x, y, z}); }
 float HashToFloat(uint32_t kx) { return Jenkins(1, &kx); }
 float Hash2ToFloat(uint32_t kx, uint32_t ky) { const uint32_t k[2] = {kx, ky}; return Jenkins(2, k); }
 
-void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes) {
+void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes, float cosine) {
     Ctx c{&graph, {g[0], g[1], g[2]}, {o[0], o[1], o[2]}, {uv[0], uv[1], 0.0f}, true};
     c.attributes = attributes;
+    c.cosine = cosine;
     if (number) { out[0] = out[1] = out[2] = F(c, root, 0); return; }
     const Vec v = Eval(c, root, 0);
     out[0] = v.x; out[1] = v.y; out[2] = v.z;
+}
+
+// whether `test` holds for any node that `root` is made of
+template <class Test> bool AnyNode(const Graph& graph, const Input& root, const Test& test) {
+    std::vector<int> open{root.node};
+    std::vector<bool> seen(graph.nodes.size(), false);
+    while (!open.empty()) {
+        const int at = open.back();
+        open.pop_back();
+        if (at < 0 || at >= int(graph.nodes.size()) || seen[size_t(at)]) continue;
+        seen[size_t(at)] = true;
+        if (test(graph.nodes[size_t(at)])) return true;
+        for (const Input& in : graph.nodes[size_t(at)].in) open.push_back(in.node);
+    }
+    return false;
+}
+bool UsesView(const Graph& graph, const Input& root) { return AnyNode(graph, root, [](const Node& n) { return n.kind == ViewAngle; }); }
+bool OnlyView(const Graph& graph, const Input& root) {
+    return UsesView(graph, root) && !AnyNode(graph, root, [](const Node& n) {
+        return n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic
+            || n.kind == Coordinates || n.kind == Mapping || n.kind == Image || n.kind == Attribute || n.kind == WhiteNoise;
+    });
 }
 
 bool Uses3D(const Graph& graph, const Input& root) {

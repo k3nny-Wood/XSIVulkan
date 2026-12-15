@@ -33,6 +33,63 @@ static void Closures() {
     Check(std::fabs(c[0] * d[0] - 0.75f) < 1e-5f && std::fabs(a[2] * d[0] - 1.0f) < 1e-5f, "mixed volume: shares by the factor");
 }
 
+// Fresnel and Layer Weight against the angle of view
+static void Angles() {
+    using namespace volgraph;
+    Graph g;
+    Node fresnel, layer;
+    fresnel.kind = ViewAngle; fresnel.mode = "fresnel"; fresnel.in[0].value = {1.5f, 1.5f, 1.5f};
+    layer.kind = ViewAngle; layer.mode = "layer"; layer.in[0].value = {0.5f, 0.5f, 0.5f};
+    g.nodes = {fresnel, layer};
+    g.Prepare();
+    Input a, b;
+    a.node = 0; a.output = "fac"; b.node = 1; b.output = "facing";
+    const float zero[3] = {0, 0, 0};
+    float out[3];
+    Surface(g, a, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(std::fabs(out[0] - 0.04f) < 1e-4f, "Fresnel face on");
+    Surface(g, a, zero, zero, zero, true, out, nullptr, 0.0f);
+    Check(std::fabs(out[0] - 1.0f) < 1e-4f, "Fresnel at grazing");
+    Surface(g, b, zero, zero, zero, true, out, nullptr, 0.25f);
+    Check(std::fabs(out[0] - 0.75f) < 1e-5f, "Layer Weight facing");
+    Check(UsesView(g, a) && OnlyView(g, a) && !Uses3D(g, a), "Fresnel depends on the view alone");
+}
+
+// Wavelength, Vector Transform and Normal
+static void VectorNodes() {
+    using namespace volgraph;
+    Graph g;
+    g.nodes.resize(12);
+    // 0..7: the object's matrix: turned a quarter about Z, moved by (1, 2, 3), scaled by 2 along X; its inverse
+    const float m[4][3] = {{0, 2, 0}, {-1, 0, 0}, {0, 0, 1}, {1, 2, 3}};
+    const float inv[4][3] = {{0, -1, 0}, {0.5f, 0, 0}, {0, 0, 1}, {-1, 1, -3}};
+    for (int k = 0; k < 4; ++k) {
+        g.nodes[size_t(k)].kind = Constant; g.nodes[size_t(k)].in[0].value = {m[k][0], m[k][1], m[k][2]};
+        g.nodes[size_t(4 + k)].kind = Constant; g.nodes[size_t(4 + k)].in[0].value = {inv[k][0], inv[k][1], inv[k][2]};
+    }
+    Node& t = g.nodes[8];
+    t.kind = VectorTransform; t.p[0] = 1; t.p[1] = 1; t.p[2] = 0;   // a point, object to world
+    t.in[0].value = {1, 0, 0};
+    for (int k = 0; k < 4; ++k) { t.in[2 + k] = {k, "vector", {}}; t.in[6 + k] = {4 + k, "vector", {}}; }
+    Node& back = g.nodes[9];
+    back = t; back.in[0] = {8, "vector", {}}; back.p[1] = 0; back.p[2] = 1;   // and back again
+    Node& n = g.nodes[10];
+    n.kind = NormalNode; n.in[0].value = {0, 0, 3}; n.in[1].value = {0, 2, 2};
+    Node& w = g.nodes[11];
+    w.kind = Wavelength; w.in[0].value = {650, 0, 0};
+    g.Prepare();
+    const float zero[3] = {0, 0, 0};
+    float out[3];
+    Surface(g, {8, "vector", {}}, zero, zero, zero, false, out, nullptr, 1.0f);
+    Check(std::fabs(out[0] - 1.0f) < 1e-5f && std::fabs(out[1] - 4.0f) < 1e-5f && std::fabs(out[2] - 3.0f) < 1e-5f, "Vector Transform: a point from object to world");
+    Surface(g, {9, "vector", {}}, zero, zero, zero, false, out, nullptr, 1.0f);
+    Check(std::fabs(out[0] - 1.0f) < 1e-5f && std::fabs(out[1]) < 1e-5f && std::fabs(out[2]) < 1e-5f, "Vector Transform: and back");
+    Surface(g, {10, "dot", {}}, zero, zero, zero, true, out, nullptr, 1.0f);
+    Check(std::fabs(out[0] - 0.70710678f) < 1e-5f, "Normal node: dot of two directions");
+    Surface(g, {11, "color", {}}, zero, zero, zero, false, out, nullptr, 1.0f);
+    Check(out[0] > out[1] * 5.0f && out[0] > 0.1f && out[2] < 1e-4f, "Wavelength 650 nm is red");
+}
+
 static void Hashes() {
     auto name = [](const char* text) { uint32_t h = 0; for (; *text; ++text) h = h * 37u + uint32_t(*text); return volgraph::Hash2ToFloat(h, 0); };
     Check(std::fabs(name("alpha_6") - 0.737f) < 0.002f, "object random alpha_6");
@@ -42,6 +99,8 @@ static void Hashes() {
 
 int main() {
     Closures();
+    Angles();
+    VectorNodes();
     Hashes();
     // noise is zero on the lattice and stays within about +-1
     Check(std::fabs(PerlinNoise(0, 0, 0)) < 1e-6f && std::fabs(PerlinNoise(3, -2, 7)) < 1e-6f, "noise is zero at lattice points");
