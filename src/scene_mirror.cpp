@@ -258,6 +258,10 @@ struct MaterialInfo {
     float coat = 0.0f, coatRoughness = 0.03f, coatIor = 1.5f, coatTint[3] = {1, 1, 1};   // layers on the base (linear colours)
     float sheen = 0.0f, sheenRoughness = 0.5f, sheenTint[3] = {1, 1, 1}, anisotropy = 0.0f, anisotropyRotation = 0.0f;
     int packedMaps = 0;                            // glTF packed map: 2 roughness from green, 4 metallic from blue
+    // the mesh's vertex colours: 0 its first set (multiplies the colour), 1 the set colourSet names (the Cycles node on
+    // the base colour), 2 none (the nodes that read them paint them)
+    int colourMode = 0;
+    std::string colourSet;
     float subsurface = 0.0f, specularBias = 0.0f;
     float transmission = 0.0f, ior = 1.45f, specularShade[3] = {0, 0, 0};
     float mirror[4] = {0, 0, 0, 0};                // XSI's Reflectivity (DrawItem::mirror); its picture is metallicMap
@@ -280,6 +284,7 @@ std::vector<std::string> g_warnings;   // what the material being read has that 
 std::set<std::string> g_warned;        // ... and what has been said already
 
 void Warn(std::string& text, const std::string& what) { text += "; " + what; g_warnings.push_back(what); }
+void ReportOnce(const std::string& line) { if (g_warned.size() < 200 && g_warned.insert(line).second) Report(line + "\n", true); }
 std::map<std::wstring, std::shared_ptr<const HeightMap>> g_heights;   // by clip and file: read once (empty = could not be)
 std::set<uint32_t> g_leftOut;   // what the view of the latest redraw has not isolated
 
@@ -487,7 +492,8 @@ bool NormalStrength(const CRef& source, int depth, float& strength) {
 // What tells that a material's displacement changed, and the meshes using it must be made again.
 std::string ShiftOf(const MaterialInfo& info) {
     const Displacement& d = info.displacement;
-    const std::string paint = info.paint && info.paint->deep ? "paint " + info.paint->key : std::string();   // (painted per object: read again when it changes)
+    std::string paint = info.paint && info.paint->deep ? "paint " + info.paint->key : std::string();   // (painted per object: read again when it changes)
+    if (info.colourMode) paint += "colours " + std::to_string(info.colourMode) + info.colourSet;
     if (!d.on) return paint;
     std::string layers;
     for (const float* tile : {d.tile, d.tileB, d.tileMask})
@@ -2250,7 +2256,16 @@ struct VolumeReader {
         done[id] = at;
         ++depth;
         key += "{" + program + ":";
-        if (has("CyclesNoiseTexture")) {
+        if (has("CyclesVertexColor") || has("CyclesAttribute")) {
+            const bool layer = has("CyclesVertexColor");
+            const std::string name = TextOf(shader.GetParameter(layer ? L"LayerName" : L"Attribute"), "");
+            if (name.empty()) graph.notes.push_back(std::string(layer ? "a Vertex Color node has no layer name" : "an Attribute node has no name") + ": black, as in the render");
+            n.kind = volgraph::Attribute;
+            const auto at_name = std::find(graph.attributes.begin(), graph.attributes.end(), name);
+            n.p[0] = float(at_name - graph.attributes.begin());
+            if (at_name == graph.attributes.end()) graph.attributes.push_back(name);
+            key += name;
+        } else if (has("CyclesNoiseTexture")) {
             n.kind = volgraph::Noise; n.mode = TextOf(shader.GetParameter(L"type"), "fbm");
             n.p[0] = shader.GetParameter(L"normalize").IsValid() && bool(shader.GetParameter(L"normalize").GetValue()) ? 1.0f : 0.0f;
             if (TextOf(shader.GetParameter(L"NoiseDimensions"), "3d") != "3d") graph.notes.push_back("Noise Texture: only 3D is worked out (taken as 3D)");
@@ -2520,7 +2535,7 @@ bool NeedsPaint(const CRef& source, int depth) {
     const Shader shader = ShaderBehind(source);
     if (!shader.IsValid() || depth > 16) return false;
     const std::string program = shader.GetProgID().GetAsciiString();
-    for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor."})
+    for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;
@@ -2534,7 +2549,7 @@ bool NeedsPaint(const CRef& source, int depth) {
 
 // Paints `slot` over the UV square and hands it to the renderer as texture `baked` (made the first time). `place` gives,
 // for a texel, where on the object it is. Returns the strength an emission picture is to be scaled by.
-struct Place { float g[3], o[3]; };
+struct Place { float g[3], o[3]; const float* attributes; };
 template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, const Where& place, uint32_t& baked, std::string& text) {
     const int side = paint.size;
     const bool colour = slot == PaintColour || slot == PaintEmission;
@@ -2545,7 +2560,7 @@ template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, c
             for (int x = 0; x < side; ++x) {
                 const float uv[2] = {(float(x) + 0.5f) / float(side), (float(y) + 0.5f) / float(side)};
                 const Place at = place(x, y, uv);
-                volgraph::Surface(paint.graph, paint.input[slot], at.g, at.o, uv, !colour, &values[(size_t(y) * side + x) * 3]);
+                volgraph::Surface(paint.graph, paint.input[slot], at.g, at.o, uv, !colour, &values[(size_t(y) * side + x) * 3], at.attributes);
             }
     };
     const int threads = (std::min)((std::max)(int(std::thread::hardware_concurrency()), 1), 16);
@@ -2594,6 +2609,20 @@ template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, c
 // Puts a paint's pictures in a material (without an object the UVs stand in for where on it a place is).
 void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& paint, MaterialInfo& info, std::string& text) {
     paint->graph.Prepare();
+    if (!paint->graph.attributes.empty()) {   // Cycles takes vertex colours only where a node asks for them
+        info.colourMode = 2;
+        const volgraph::Input& base = paint->input[PaintColour];
+        if (paint->use[PaintColour] && base.node >= 0 && paint->graph.nodes[size_t(base.node)].kind == volgraph::Attribute && (base.output == "color" || base.output == "vector")) {
+            // straight into the base colour: on the mesh's points, which needs no UVs
+            info.colourMode = 1;
+            info.colourSet = paint->graph.attributes[size_t(paint->graph.nodes[size_t(base.node)].p[0])];
+            info.color[0] = info.color[1] = info.color[2] = 1.0f;
+            info.texture = 0;
+            info.packedMaps |= 16;   // (the colours are handed over linear)
+            paint->use[PaintColour] = false;
+            text += "; colour from the vertex colours " + info.colourSet;
+        }
+    }
     for (int slot = 0; slot < kPaintSlots; ++slot) if (paint->use[slot] && volgraph::Uses3D(paint->graph, paint->input[slot])) paint->deep = true;
     for (const volgraph::Node& n : paint->graph.nodes) if (n.kind == volgraph::Image) paint->size = (std::min)((std::max)(paint->size, (std::max)(n.imageWidth, n.imageHeight)), 2048);
     for (const std::string& note : paint->graph.notes) Warn(text, note);
@@ -2603,7 +2632,7 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
         const std::wstring key = owner + L"|paint" + std::to_wstring(slot);
         Baked& baked = g_baked[key];
         if (!baked.id || baked.made != paint->key) {
-            const float strength = PaintPicture(*paint, slot, [](int, int, const float uv[2]) { return Place{{uv[0], uv[1], 0.5f}, {uv[0] * 2.0f - 1.0f, uv[1] * 2.0f - 1.0f, 0.0f}}; }, baked.id, text);
+            const float strength = PaintPicture(*paint, slot, [](int, int, const float uv[2]) { return Place{{uv[0], uv[1], 0.5f}, {uv[0] * 2.0f - 1.0f, uv[1] * 2.0f - 1.0f, 0.0f}, nullptr}; }, baked.id, text);
             baked.made = paint->key;
             g_paintStrength[key] = strength;
         }
@@ -2823,7 +2852,30 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
 
 // The pictures of the parts of a mesh whose material is painted on each object: every texel of the UVs gets the place of
 // the object it lies on. `data`: the mesh's vertices (position, normal, UV), `indices`: its triangles.
-void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint32_t>& indices, unsigned long long uvs) {
+float LinearOf(float v) { return v <= 0.04045f ? (std::max)(v, 0.0f) / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); }
+
+// A mesh's colour set by name as the render takes it: linear rgb and alpha for each node. False (and black) without one.
+bool ColourSet(const CRefArray& sets, const std::string& name, long nodes, std::vector<float>& rgba) {
+    rgba.assign(size_t(nodes) * 4, 0.0f);
+    for (LONG s = 0; s < sets.GetCount(); ++s) {
+        const ClusterProperty property(sets[s]);
+        if (name != property.GetName().GetAsciiString()) continue;
+        CFloatArray values;
+        CBitArray set;
+        property.GetValues(values, set);
+        const LONG width = property.GetValueSize();
+        if (width < 3 || values.GetCount() < nodes * width) return false;
+        for (long n = 0; n < nodes; ++n)
+            for (int k = 0; k < 4; ++k) {
+                const float v = k < width ? values[LONG(n * width + k)] : 1.0f;
+                rgba[size_t(n) * 4 + k] = k < 3 ? LinearOf(v) : v;
+            }
+        return true;
+    }
+    return false;
+}
+
+void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint32_t>& indices, unsigned long long uvs, const CRefArray& colourSets) {
     e.painted.resize(e.parts.size());
     float low[3] = {1e30f, 1e30f, 1e30f}, high[3] = {-1e30f, -1e30f, -1e30f};
     for (size_t n = 0; n < data.size() / 8; ++n)
@@ -2837,10 +2889,19 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
         const MaterialInfo& info = MaterialOf(material);
         if (!info.paint || !info.paint->deep) continue;
         const SurfacePaint& paint = *info.paint;
-        const std::string key = paint.key + " " + std::to_string(uvs) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
+        const size_t named = paint.graph.attributes.size();
+        std::vector<std::vector<float>> sets(named);
+        unsigned long long values = 1469598103934665603ull;
+        for (size_t a = 0; a < named; ++a) {
+            if (!ColourSet(colourSets, paint.graph.attributes[a], long(data.size() / 8), sets[a]) && !paint.graph.attributes[a].empty())
+                ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no vertex colours named " + paint.graph.attributes[a] + ": black, as in the render");
+            for (float v : sets[a]) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; }
+        }
+        const std::string key = paint.key + " " + std::to_string(uvs) + " " + std::to_string(values) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
         if (made.made == key) continue;
         const int side = paint.size;
         std::vector<float> at(size_t(side) * side * 3, 0.0f);
+        std::vector<float> with(size_t(side) * side * named * 4, 0.0f);   // the colour sets' values at each texel
         std::vector<uint8_t> covered(size_t(side) * side, 0);
         bool any = false;
         for (uint32_t i = part.first; i + 2 < part.first + part.count && i + 2 < indices.size(); i += 3) {
@@ -2863,10 +2924,16 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                     if (w0 < -1e-4f || w1 < -1e-4f || w2 < -1e-4f) continue;
                     const size_t texel = size_t(((py % side) + side) % side) * side + size_t(((px % side) + side) % side);
                     for (int k = 0; k < 3; ++k) at[texel * 3 + k] = w0 * v[0][k] + w1 * v[1][k] + w2 * v[2][k];
+                    for (size_t a = 0; a < named; ++a)
+                        for (int k = 0; k < 4; ++k)
+                            with[(texel * named + a) * 4 + k] = w0 * sets[a][size_t(indices[i]) * 4 + k] + w1 * sets[a][size_t(indices[i + 1]) * 4 + k] + w2 * sets[a][size_t(indices[i + 2]) * 4 + k];
                     covered[texel] = 1;
                 }
         }
-        if (!any) continue;   // no UVs: the material's own pictures stay
+        if (!any) {   // no UVs: the material's own pictures stay
+            if (named) ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no UVs: vertex colours used by texture nodes cannot be shown on it");
+            continue;
+        }
         for (int pass = 0; pass < 4; ++pass) {   // a few texels past the edges, for the filtering at seams
             std::vector<uint8_t> next = covered;
             for (int y = 0; y < side; ++y)
@@ -2875,7 +2942,12 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
                     if (covered[here]) continue;
                     const size_t around[4] = {size_t(y) * side + (x + 1) % side, size_t(y) * side + (x + side - 1) % side, size_t((y + 1) % side) * side + x, size_t((y + side - 1) % side) * side + x};
                     for (size_t from : around)
-                        if (covered[from]) { for (int k = 0; k < 3; ++k) at[here * 3 + k] = at[from * 3 + k]; next[here] = 1; break; }
+                        if (covered[from]) {
+                            for (int k = 0; k < 3; ++k) at[here * 3 + k] = at[from * 3 + k];
+                            for (size_t k = 0; k < named * 4; ++k) with[here * named * 4 + k] = with[from * named * 4 + k];
+                            next[here] = 1;
+                            break;
+                        }
                 }
             covered.swap(next);
         }
@@ -2885,6 +2957,7 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
             const float strength = PaintPicture(paint, slot, [&](int x, int y, const float*) {
                 Place place{};
                 for (int k = 0; k < 3; ++k) { place.o[k] = at[(size_t(y) * side + x) * 3 + k]; place.g[k] = high[k] > low[k] ? (place.o[k] - low[k]) / (high[k] - low[k]) : 0.5f; }
+                place.attributes = named ? &with[(size_t(y) * side + x) * named * 4] : nullptr;
                 return place;
             }, made.texture[slot], text);
             if (slot == PaintEmission) made.strength = strength;
@@ -4053,7 +4126,7 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
         if (indices != e.baseIndices || HashFloats(normals) != e.normalsHash) e.split.reset();
         e.baseIndices = indices;
     }
-    PaintParts(e, data, e.baseIndices, uvHash);
+    PaintParts(e, data, e.baseIndices, uvHash, acc.GetVertexColors());
     // true displacement
     std::vector<DisplaceRange> ranges;
     bool displaced = false;
@@ -4095,15 +4168,18 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
             e.coloursRead = true;
             // Color At Vertices: the first colour property, four numbers (r, g, b, a) for each node
             std::vector<uint8_t> rgba;
-            if (g_vertexColours) {
-                const CRefArray colours = acc.GetVertexColors();
+            bool own = false;   // a material says for itself which colours its part takes
+            for (const Part& part : e.parts) if (part.source.IsValid() && Material(part.source).IsValid() && MaterialOf(Material(part.source)).colourMode) own = true;
+            CRefArray colours;
+            if (g_vertexColours || own) {
+                colours = acc.GetVertexColors();
                 LONG first = 0;   // (tangents kept as colours are data for the normal map shaders, not paint)
                 for (; first < colours.GetCount(); ++first) {
                     std::string name = ClusterProperty(colours[first]).GetName().GetAsciiString();
                     std::transform(name.begin(), name.end(), name.begin(), [](char c) { return char(tolower(static_cast<unsigned char>(c))); });
                     if (name.find("tangent") == std::string::npos) break;
                 }
-                if (first < colours.GetCount()) {
+                if (g_vertexColours && first < colours.GetCount()) {
                     const ClusterProperty property(colours[first]);
                     CFloatArray values;
                     CBitArray set;
@@ -4116,6 +4192,25 @@ bool Upload(uint32_t id, Entry& e, bool topology, std::string& err, bool onlyIfM
                                 const float v = k < width ? values[LONG(n * width + k)] : 1.0f;
                                 rgba[size_t(n) * 4 + k] = uint8_t((std::min)((std::max)(v, 0.0f), 1.0f) * 255.0f + 0.5f);
                             }
+                    }
+                }
+            }
+            if (own) {
+                const std::vector<uint8_t> painted = rgba;   // the first set, for the materials that take it
+                rgba.assign(size_t(nodes) * 4, 255);
+                for (const Part& part : e.parts) {
+                    const Material material(part.source);
+                    const MaterialInfo* info = material.IsValid() ? &MaterialOf(material) : nullptr;
+                    const int mode = info ? info->colourMode : 0;
+                    std::vector<float> set;
+                    if (mode == 1 && !ColourSet(colours, info->colourSet, nodes, set) && !info->colourSet.empty())
+                        ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no vertex colours named " + info->colourSet + ": black, as in the render");
+                    for (uint32_t i = part.first; i < part.first + part.count && i < e.baseIndices.size(); ++i) {
+                        const size_t n = e.baseIndices[i];
+                        for (int k = 0; k < 4; ++k) {
+                            if (mode == 1) rgba[n * 4 + k] = uint8_t((std::min)((std::max)(set[n * 4 + k], 0.0f), 1.0f) * 255.0f + 0.5f);
+                            else if (mode == 0 && !painted.empty()) rgba[n * 4 + k] = painted[n * 4 + k];
+                        }
                     }
                 }
             }

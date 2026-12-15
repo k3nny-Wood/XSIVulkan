@@ -140,6 +140,24 @@ int main() {
         Node gamma;
         gamma.kind = Gamma; gamma.in[0].value = {0.5f, 1.0f, 0.0f}; gamma.in[1].value = {2, 0, 0};
         Check(is(value(gamma, "color"), 0.25f, 1.0f, 0.0f), "gamma");
+        Graph q;
+        Node named;
+        named.kind = Attribute; named.p[0] = 1;   // the second of the two sets read
+        q.nodes.push_back(named);
+        q.attributes = {"one", "two"};
+        q.root = {0, "color", {}};
+        q.Prepare();
+        const float at[3] = {0, 0, 0}, uv[2] = {0, 0}, sets[8] = {0, 0, 0, 0, 0.6f, 0.3f, 0.0f, 0.25f};
+        std::array<float, 3> out{};
+        Surface(q, q.root, at, at, uv, false, out.data(), sets);
+        Check(is(out, 0.6f, 0.3f, 0.0f), "a vertex colour");
+        q.root.output = "alpha";
+        Surface(q, q.root, at, at, uv, true, out.data(), sets);
+        Check(is(out, 0.25f, 0.25f, 0.25f), "its alpha");
+        q.root.output = "fac";
+        Surface(q, q.root, at, at, uv, true, out.data(), sets);
+        Check(is(out, 0.3f, 0.3f, 0.3f), "its factor is the mean");
+        Check(Uses3D(q, q.root), "vertex colours are a mesh's own");
     }
     printf(failures ? "volume graph test FAILED\n" : "volume graph test OK\n");
     return failures ? 1 : 0;

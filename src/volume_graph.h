@@ -20,7 +20,8 @@ struct Input {
 };
 
 enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi,
-            Checker, Brick, Wave, Magic, CombineXYZ, MixColor, VectorMath, HueSat, Gamma, BrightContrast, Curves };
+            Checker, Brick, Wave, Magic, CombineXYZ, MixColor, VectorMath, HueSat, Gamma, BrightContrast, Curves,
+            Attribute };   // a mesh's colour set by name (p[0]: its place in Graph::attributes)
 
 struct Node {
     Kind kind = Constant;
@@ -41,6 +42,7 @@ struct Graph {
     Input colour, emission, strength;   // the scattering colour, the emission colour and its strength (when wired: useColour, useEmission)
     bool useColour = false, useEmission = false;
     std::vector<std::string> notes;   // what could not be followed
+    std::vector<std::string> attributes;   // the colour sets the nodes read, by name
     void Prepare();         // call once after the nodes are set
 };
 
@@ -56,8 +58,9 @@ void Bake(const Graph& graph, const float low[3], const float size[3], int nx, i
 
 // For surfaces (their pictures are painted over the UVs): the value of `root` at a point of a surface. g is the position in
 // the object's box (0..1, "Generated", what an unconnected procedural texture is evaluated at), o in the object's units,
-// uv the surface's UVs (what an unconnected image texture takes). `number`: a colour counts by its luminance.
-void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3]);
+// uv the surface's UVs (what an unconnected image texture takes). `number`: a colour counts by its luminance. `attributes`:
+// linear rgb and alpha at the point for each of Graph::attributes (null: all black).
+void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes = nullptr);
 // Whether `root` depends on where a point is on the object, not only on its UVs.
 bool Uses3D(const Graph& graph, const Input& root);
 

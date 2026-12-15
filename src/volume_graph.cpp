@@ -318,7 +318,7 @@ VoronoiOut VoronoiFractal(const VoronoiParams& p, Vec coord) {
 }
 
 // ---- evaluation ----
-struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; };
+struct Ctx { const Graph* graph; Vec g, o, uv; bool surface = false; const float* attributes = nullptr; };
 Vec Eval(const Ctx& c, const Input& in, int depth);
 
 // a colour wired to a number becomes its luminance, as in Cycles
@@ -475,6 +475,13 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     const int d = depth + 1;
     switch (n.kind) {
     case Constant: return n.in[0].value;
+    case Attribute: {
+        if (!c.attributes) return {};
+        const float* a = c.attributes + int(n.p[0]) * 4;
+        if (in.output == "alpha") return {a[3], a[3], a[3]};
+        if (in.output == "fac") { const float mean = (a[0] + a[1] + a[2]) / 3.0f; return {mean, mean, mean}; }
+        return {a[0], a[1], a[2]};
+    }
     case Coordinates: return in.output == "uv" ? c.uv : (c.surface || in.output == "object") ? c.o : c.g;   // Generated (the default), Object or UV; on a surface Sycles renders Generated as Object
     case Noise: {
         Vec p = n.in[0].node >= 0 ? Eval(c, n.in[0], d) : Unwired(c);
@@ -780,8 +787,9 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
 
 float PerlinNoise(float x, float y, float z) { return SNoise3({x, y, z}); }
 
-void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3]) {
-    const Ctx c{&graph, {g[0], g[1], g[2]}, {o[0], o[1], o[2]}, {uv[0], uv[1], 0.0f}, true};
+void Surface(const Graph& graph, const Input& root, const float g[3], const float o[3], const float uv[2], bool number, float out[3], const float* attributes) {
+    Ctx c{&graph, {g[0], g[1], g[2]}, {o[0], o[1], o[2]}, {uv[0], uv[1], 0.0f}, true};
+    c.attributes = attributes;
     if (number) { out[0] = out[1] = out[2] = F(c, root, 0); return; }
     const Vec v = Eval(c, root, 0);
     out[0] = v.x; out[1] = v.y; out[2] = v.z;
@@ -799,6 +807,7 @@ bool Uses3D(const Graph& graph, const Input& root) {
         const Node& n = graph.nodes[size_t(at)];
         const bool textured = n.kind == Noise || n.kind == Voronoi || n.kind == Gradient || n.kind == Checker || n.kind == Brick || n.kind == Wave || n.kind == Magic;
         if (textured && n.in[0].node < 0) return true;
+        if (n.kind == Attribute) return true;   // a mesh's own values
         for (const Input& in : n.in) {
             if (in.node >= 0 && in.node < int(graph.nodes.size()) && graph.nodes[size_t(in.node)].kind == Coordinates && in.output != "uv") return true;
             open.push_back(in.node);

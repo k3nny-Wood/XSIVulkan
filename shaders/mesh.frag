@@ -398,7 +398,10 @@ void shadeSurface() {
             }
         }
         const vec4 baseTexel = textureGrad(baseMap, uvA, dxA, dyA);
-        vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb * vColour.rgb, 0.0, 1.0));
+        // vertex colours a Cycles node names come linear (bit 16): they blend between points as the render's do
+        const bool linearColours = (int(extra.maps.z + 0.5) & 16) != 0;
+        vec3 albedo = toLinear(clamp(baseTexel.rgb * pc.color.rgb * (linearColours ? vec3(1.0) : vColour.rgb), 0.0, 1.0));
+        if (linearColours) albedo *= vColour.rgb;
         if (extra.layers.y > 0.5) albedo = mix(albedo, toLinear(clamp(textureGrad(baseMapB, uvB, dxB, dyB).rgb * pc.color.rgb, 0.0, 1.0)), where);
         const vec4 alphaTexel = textureGrad(alphaMap, uvA, dxA, dyA);
         const bool greyAlpha = (int(extras[vItem].maps.z + 0.5) & 8) != 0;

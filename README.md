@@ -144,6 +144,10 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
 - **Bump** on a material's Normal input: its height is painted as slopes over the UVs, with Strength, Distance and
   Invert, and chained Bump nodes are added up. A normal map on the Bump's own Normal input is kept. Very fine relief is
   limited by the picture's size.
+- **Vertex Color** and **Attribute** read the mesh's vertex colour sets by name, taken as sRGB like Sycles does. Fed
+  straight into the base colour they need no UVs; in a chain (Color Ramp, Mix, roughness, alpha) they are painted onto
+  the UVs. A missing or empty name is black, as in the render. Weight maps are black too: Sycles does not hand them to
+  Cycles for meshes (turn one into vertex colours to render it). ICE attributes are not read.
 - Not read: other texture coordinates than UVs, Object and Generated, thin film, pictures on the coat, sheen and anisotropy inputs, images on other settings.
   What cannot be followed in a tiled or blended setup is said in a line of its own in the script editor.
 - Subsurface scattering (after ISX's) is screen space: diffuse light is spread with Burley's profile. On thin parts
