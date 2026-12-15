@@ -141,6 +141,9 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   needs UVs, and detail is limited by the picture's size. Fresnel and Layer Weight count as their face-on value.
 - **Vector Math** (all its operations), **Hue Saturation Value**, **Gamma** and **RGB** are worked out in the same way,
   as are Bright/Contrast and curve nodes inside such a chain.
+- **Separate Color / RGB / HSV**, **Combine Color / RGB / HSV**, **Vector Map Range**, **Mix Vector**, **Vector Rotate**,
+  **Float Curve** and **Blackbody** too. As Sycles renders them, Vector Rotate's angles are radians (Mapping's are
+  degrees). Sycles renders **cycCombineHSV** white; the view shows the colour it should be.
 - **Bump** on a material's Normal input: its height is painted as slopes over the UVs, with Strength, Distance and
   Invert, and chained Bump nodes are added up. A normal map on the Bump's own Normal input is kept. Very fine relief is
   limited by the picture's size.

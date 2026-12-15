@@ -2011,6 +2011,25 @@ char SplitOutput(const CRef& source) {
     return name.empty() ? char(0) : name.back();
 }
 
+// A packed picture split by a node: 2 for its green, 3 for its blue, 0 for anything else (which is painted).
+int PackedChannel(const CRef& source) {
+    const char last = SplitOutput(source);
+    if (!last) return 0;
+    const Shader owner(SIObject(source).GetParent());
+    const bool old = std::string(owner.GetProgID().GetAsciiString()).find("SeparateRGB") != std::string::npos;
+    const Parameter model = owner.GetParameter(L"mode");
+    if (!old && model.IsValid() && !CString(model.GetValue()).IsEmpty() && CString(model.GetValue()) != L"rgb") return 0;
+    const Parameter colour = owner.GetParameter(old ? L"Image" : L"Color");
+    if (!colour.IsValid()) return 0;
+    const CRef from = colour.GetSource();
+    if (!from.IsValid()) return 0;
+    const Shader picture(SIObject(from).GetParent());
+    const Shader behind = picture.IsValid() ? picture : Shader(from);
+    if (!behind.IsValid() || std::string(behind.GetProgID().GetAsciiString()).find("CyclesImageTexture") == std::string::npos) return 0;
+    if (old) return last == 'G' ? 2 : last == 'B' ? 3 : 0;
+    return last == 'B' ? 2 : last == 'C' ? 3 : 0;
+}
+
 enum CyclesKind { CyclesNone, CyclesPrincipled, CyclesSubsurface, CyclesGlass, CyclesRefraction };
 const char* const kCyclesNames[] = {"", "Principled", "Subsurface", "Glass", "Refraction"};
 
@@ -2048,7 +2067,8 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         const bool tinted = name == "BaseColor" || (!principled && name == "Color");
         const int slot = tinted ? PaintColour : name == "Roughness" && kind != CyclesSubsurface ? PaintRoughness : name == "Metallic" ? PaintMetallic : name == "Alpha" ? PaintAlpha
                        : name == "Emission" || name == "EmissionColor" ? PaintEmission : -1;
-        if (wired && slot >= 0 && NeedsPaint(p.GetSource(), 0)) {
+        const int packed = wired && (slot == PaintRoughness || slot == PaintMetallic) ? PackedChannel(p.GetSource()) : 0;
+        if (wired && slot >= 0 && packed != (slot == PaintRoughness ? 2 : 3) && NeedsPaint(p.GetSource(), 0)) {
             painted.push_back({slot, p});
             if (slot == PaintColour) base[0] = base[1] = base[2] = 1.0f;
             continue;
@@ -2101,12 +2121,12 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         else if (name == "Roughness") {
             if (kind != CyclesSubsurface) {
                 info.roughnessMap = map; info.roughness = map ? 1.0f : mix ? mixed[0] : value();
-                if (map && wired && SplitOutput(p.GetSource()) == 'B') info.packedMaps |= 2;   // a picture split by a Separate Color node: its green
+                if (map && wired && PackedChannel(p.GetSource()) == 2) info.packedMaps |= 2;   // a picture split by a Separate Color node: its green
             }
         }
         else if (name == "Metallic") {
             info.metallicMap = map; info.metallic = map ? 1.0f : mix ? mixed[0] : value();
-            if (map && wired && SplitOutput(p.GetSource()) == 'C') info.packedMaps |= 4;   // its blue
+            if (map && wired && PackedChannel(p.GetSource()) == 3) info.packedMaps |= 4;   // its blue
         }
         else if (normal) {
             info.normalMap = map;
@@ -2241,6 +2261,21 @@ struct VolumeReader {
         into = volgraph::Input();
         into.value = {c[0], c[1], c[2]};
         key += std::to_string(c[0]) + "," + std::to_string(c[1]) + "," + std::to_string(c[2]) + ";";
+    }
+    // a vector input: the node on it, else the three numbers the node's page edits, else the port's own value
+    void Vector(const Shader& shader, const wchar_t* port, const wchar_t* numbers, volgraph::Input& into, float fallback) {
+        const Parameter p = shader.GetParameter(port);
+        if (p.IsValid() && p.GetSource().IsValid()) { into = Read(p, fallback); return; }
+        float v[3] = {fallback, fallback, fallback};
+        const wchar_t* axes[3] = {L"x", L"y", L"z"};
+        const wchar_t* upper[3] = {L"X", L"Y", L"Z"};
+        for (int k = 0; k < 3; ++k) {
+            if (*numbers) v[k] = NumberOf(shader.GetParameter((std::wstring(numbers) + upper[k]).c_str()), fallback);
+            else if (p.IsValid()) v[k] = NumberOf(p.GetParameter(axes[k]), fallback);
+        }
+        into = volgraph::Input();
+        into.value = {v[0], v[1], v[2]};
+        key += std::to_string(v[0]) + "," + std::to_string(v[1]) + "," + std::to_string(v[2]) + ";";
     }
     // the sixteen settings of a node that are not inputs, and its inputs, by the order in volume_graph.cpp
     int NodeOf(const Shader& shader) {
@@ -2392,6 +2427,57 @@ struct VolumeReader {
             in(0, L"Vector", 0.0f); in(1, L"Scale", 5.0f); in(2, L"Distortion", 1.0f);
             n.p[0] = NumberOf(shader.GetParameter(L"Depth"), 2.0f);
             key += std::to_string(n.p[0]);
+        } else if (has("CyclesSeparateColor") || has("CyclesSeparateRGB") || has("CyclesSeparateHSV")) {
+            n.kind = volgraph::SeparateColor;
+            const bool old = has("CyclesSeparateRGB"), hsv = has("CyclesSeparateHSV");
+            n.mode = old ? "rgb" : hsv ? "hsv" : "abc";
+            const std::string model = Lower(TextOf(shader.GetParameter(L"mode"), "rgb"));
+            n.p[0] = old ? 0.0f : hsv || model == "hsv" ? 1.0f : model == "hsl" ? 2.0f : 0.0f;
+            Colour(shader, old ? L"Image" : L"Color", n.in[0]);
+            key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesCombineColor") || has("CyclesCombineRGB") || has("CyclesCombineHSV")) {
+            n.kind = volgraph::CombineColor;
+            const bool old = has("CyclesCombineRGB"), hsv = has("CyclesCombineHSV");
+            const std::string model = Lower(TextOf(shader.GetParameter(L"mode"), "rgb"));
+            n.p[0] = old ? 0.0f : hsv || model == "hsv" ? 1.0f : model == "hsl" ? 2.0f : 0.0f;
+            const wchar_t* names[3] = {old ? L"R" : hsv ? L"H" : L"A", old ? L"G" : hsv ? L"S" : L"B", old ? L"B" : hsv ? L"V" : L"C"};
+            for (int k = 0; k < 3; ++k) in(k, names[k], 0.0f);
+            key += std::to_string(n.p[0]);
+        } else if (has("CyclesVectorMapRange")) {
+            n.kind = volgraph::VectorMapRange; n.mode = TextOf(shader.GetParameter(L"Type"), "linear");
+            n.p[0] = !shader.GetParameter(L"Clamp").IsValid() || bool(shader.GetParameter(L"Clamp").GetValue()) ? 1.0f : 0.0f;
+            Vector(shader, L"Vector", L"", n.in[0], 0.0f);
+            const wchar_t* ends[5] = {L"FromMin", L"FromMax", L"ToMin", L"ToMax", L"Steps"};
+            const float without[5] = {0.0f, 1.0f, 0.0f, 1.0f, 4.0f};
+            for (int k = 0; k < 5; ++k) Vector(shader, (std::wstring(ends[k]) + L"Vector").c_str(), ends[k], n.in[k + 1], without[k]);
+            key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesMixVector")) {
+            n.kind = volgraph::MixVector;
+            n.p[0] = shader.GetParameter(L"UseClamp").IsValid() && bool(shader.GetParameter(L"UseClamp").GetValue()) ? 1.0f : 0.0f;
+            n.p[1] = has("NonUniform") ? 1.0f : 0.0f;
+            if (has("NonUniform")) Vector(shader, L"Factor", L"", n.in[0], 0.5f);
+            else in(0, L"Factor", 0.5f);
+            Vector(shader, L"A", L"", n.in[1], 0.0f); Vector(shader, L"B", L"", n.in[2], 0.0f);
+            key += std::to_string(n.p[0]);
+        } else if (has("CyclesVectorRotate")) {
+            n.kind = volgraph::VectorRotate; n.mode = Lower(TextOf(shader.GetParameter(L"Type"), "axis_angle"));
+            n.p[0] = shader.GetParameter(L"Invert").IsValid() && bool(shader.GetParameter(L"Invert").GetValue()) ? 1.0f : 0.0f;
+            Vector(shader, L"Vector", L"", n.in[0], 0.0f); Vector(shader, L"Center", L"Center", n.in[1], 0.0f);
+            Vector(shader, L"Axis", L"Axis", n.in[2], 0.0f); Vector(shader, L"VectorRotation", L"VectorRotation", n.in[3], 0.0f);
+            in(4, L"Angle", 0.0f);
+            key += n.mode + std::to_string(n.p[0]);
+        } else if (has("CyclesBlackbody")) {
+            n.kind = volgraph::Blackbody;
+            in(0, L"Temperature", 1500.0f);
+        } else if (has("CyclesFloatCurve")) {
+            n.kind = volgraph::Curves; n.p[0] = 1.0f;
+            in(0, L"Fac", 1.0f); in(1, L"Value", 0.0f);
+            auto curves = std::make_shared<MixNode>();
+            curves->extrapolate = shader.GetParameter(L"extrapolate").IsValid() && bool(shader.GetParameter(L"extrapolate").GetValue());
+            const unsigned long long hash = ReadCurves(shader, *curves);
+            g_curves[shader.GetFullName().GetWideString()] = {shader, hash};
+            n.curves = curves;
+            key += std::to_string(hash) + (curves->extrapolate ? "on" : "");
         } else if (has("CyclesCombineXYZ")) {
             n.kind = volgraph::CombineXYZ;
             in(0, L"X", 0.0f); in(1, L"Y", 0.0f); in(2, L"Z", 0.0f);
@@ -2535,7 +2621,8 @@ bool NeedsPaint(const CRef& source, int depth) {
     const Shader shader = ShaderBehind(source);
     if (!shader.IsValid() || depth > 16) return false;
     const std::string program = shader.GetProgID().GetAsciiString();
-    for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute"})
+    for (const char* part : {"NoiseTexture", "Voronoi", "GradientTexture", "CheckerTexture", "BrickTexture", "WaveTexture", "MagicTexture", "ColorRamp", "CyclesMath", "MapRange", "CyclesClamp", "SeparateXYZ", "CombineXYZ", "RGBToBW", "VectorMath", "CyclesHSV", "CyclesGamma", "CyclesColor.", "CyclesVertexColor", "CyclesAttribute",
+                             "SeparateColor", "SeparateRGB", "SeparateHSV", "CombineColor", "CombineRGB", "CombineHSV", "MixVector", "VectorRotate", "FloatCurve", "Blackbody"})
         if (program.find(part) != std::string::npos) return true;
     if (program.find("CyclesMapping") != std::string::npos)   // only its turning needs painting: tiling and offset are the picture's own
         for (const wchar_t* name : {L"RotationX", L"RotationY", L"RotationZ"}) if (NumberOf(shader.GetParameter(name), 0.0f) != 0.0f) return true;

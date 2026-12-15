@@ -21,7 +21,8 @@ struct Input {
 
 enum Kind { Constant, Noise, Gradient, Math, MapRange, Clamp, MixFloat, Coordinates, Mapping, SeparateXYZ, RgbToBw, Invert, Ramp, Image, Voronoi,
             Checker, Brick, Wave, Magic, CombineXYZ, MixColor, VectorMath, HueSat, Gamma, BrightContrast, Curves,
-            Attribute };   // a mesh's colour set by name (p[0]: its place in Graph::attributes)
+            Attribute,   // a mesh's colour set by name (p[0]: its place in Graph::attributes)
+            SeparateColor, CombineColor, VectorMapRange, MixVector, VectorRotate, Blackbody };
 
 struct Node {
     Kind kind = Constant;

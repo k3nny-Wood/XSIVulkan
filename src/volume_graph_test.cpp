@@ -158,6 +158,28 @@ int main() {
         Surface(q, q.root, at, at, uv, true, out.data(), sets);
         Check(is(out, 0.3f, 0.3f, 0.3f), "its factor is the mean");
         Check(Uses3D(q, q.root), "vertex colours are a mesh's own");
+        for (int model = 1; model <= 2; ++model) {   // through HSV and HSL and back
+            Graph back;
+            Node split, join;
+            split.kind = SeparateColor; split.mode = "abc"; split.p[0] = float(model); split.in[0].value = {0.7f, 0.2f, 0.4f};
+            join.kind = CombineColor; join.p[0] = float(model);
+            join.in[0] = {0, "a", {}}; join.in[1] = {0, "b", {}}; join.in[2] = {0, "c", {}};
+            back.nodes = {split, join};
+            back.root = {1, "color", {}};
+            back.Prepare();
+            Surface(back, back.root, at, at, uv, false, out.data());
+            Check(is(out, 0.7f, 0.2f, 0.4f), model == 1 ? "HSV and back" : "HSL and back");
+        }
+        Node turn;
+        turn.kind = VectorRotate; turn.mode = "z_axis"; turn.in[0].value = {2, 1, 0}; turn.in[1].value = {1, 1, 0}; turn.in[4].value = {1.5707963f, 1.5707963f, 1.5707963f};
+        Check(is(value(turn, "vector"), 1, 2, 0), "a quarter turn about Z through a centre");
+        Node range;
+        range.kind = VectorMapRange; range.mode = "linear"; range.in[0].value = {0.5f, 2.0f, 0.25f}; range.in[1].value = {0, 0, 0}; range.in[2].value = {1, 4, 1};
+        range.in[3].value = {0, 1, 1}; range.in[4].value = {10, 3, 0};
+        Check(is(value(range, "vector"), 5, 2, 0.75f), "map range for each axis");
+        Node mix;
+        mix.kind = MixVector; mix.in[0].value = {0.25f, 0.25f, 0.25f}; mix.in[1].value = {0, 4, 8}; mix.in[2].value = {4, 0, 8};
+        Check(is(value(mix, "result"), 1, 3, 8), "mix vector");
     }
     printf(failures ? "volume graph test FAILED\n" : "volume graph test OK\n");
     return failures ? 1 : 0;

@@ -1,5 +1,6 @@
 #include "volume_graph.h"
 
+#include "blackbody.h"
 #include "color_mix.h"
 #include <algorithm>
 #include <cmath>
@@ -324,8 +325,10 @@ Vec Eval(const Ctx& c, const Input& in, int depth);
 // a colour wired to a number becomes its luminance, as in Cycles
 float F(const Ctx& c, const Input& in, int depth) {
     const Vec v = Eval(c, in, depth);
-    if (in.node >= 0 && in.output == "color") return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z;
-    if (in.node >= 0 && in.output == "vector") return (v.x + v.y + v.z) / 3.0f;   // a vector wired to a number is averaged
+    const Kind kind = in.node >= 0 && in.node < int(c.graph->nodes.size()) ? c.graph->nodes[size_t(in.node)].kind : Constant;
+    const bool result = in.output == "result";   // the Mix nodes' output
+    if (in.node >= 0 && (in.output == "color" || in.output == "image" || (result && kind == MixColor))) return 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z;
+    if (in.node >= 0 && (in.output == "vector" || (result && kind == MixVector))) return (v.x + v.y + v.z) / 3.0f;   // a vector wired to a number is averaged
     return v.x;
 }
 
@@ -469,6 +472,44 @@ Vec HueSaturation(Vec colour, float hue, float saturation, float value, float fa
     return {(std::max)(Mixf(colour.x, rgb.x, factor), 0.0f), (std::max)(Mixf(colour.y, rgb.y, factor), 0.0f), (std::max)(Mixf(colour.z, rgb.z, factor), 0.0f)};
 }
 
+// Cycles' colour models for Separate and Combine Color (mode: 0 RGB, 1 HSV, 2 HSL)
+Vec FromRgb(Vec c, int mode) {
+    if (mode == 0) return c;
+    const float most = (std::max)({c.x, c.y, c.z}), least = (std::min)({c.x, c.y, c.z}), span = most - least;
+    const float light = (std::min)(1.0f, (most + least) / 2.0f);
+    float h = 0.0f, s = 0.0f;
+    if (mode == 1) s = most != 0.0f ? span / most : 0.0f;
+    else if (most != least) s = light > 0.5f ? span / (2.0f - most - least) : span / (most + least);
+    if (s != 0.0f && span != 0.0f) {
+        h = c.x == most ? (c.y - c.z) / span + (c.y < c.z ? 6.0f : 0.0f) : c.y == most ? (c.z - c.x) / span + 2.0f : (c.x - c.y) / span + 4.0f;
+        h /= 6.0f;
+    }
+    return {h, s, mode == 1 ? most : light};
+}
+
+Vec ToRgb(Vec c, int mode) {
+    if (mode == 0) return c;
+    const float at = (c.x - std::floor(c.x)) * 6.0f;
+    Vec hue{std::clamp(std::fabs(at - 3.0f) - 1.0f, 0.0f, 1.0f), std::clamp(2.0f - std::fabs(at - 2.0f), 0.0f, 1.0f), std::clamp(2.0f - std::fabs(at - 4.0f), 0.0f, 1.0f)};
+    if (mode == 1) return Each(hue, [&](float x) { return ((x - 1.0f) * c.y + 1.0f) * c.z; });
+    const float chroma = (1.0f - std::fabs(2.0f * c.z - 1.0f)) * c.y;
+    return Each(hue, [&](float x) { return (x - 0.5f) * chroma + c.z; });
+}
+
+// one number of a Map Range node; kind: 0 linear, 1 stepped, 2 smooth step, 3 smoother step
+float Remap(int kind, bool clamped, float value, float fromMin, float fromMax, float toMin, float toMax, float steps) {
+    float r = 0.0f;
+    if (fromMax != fromMin) {
+        float f = (value - fromMin) / (fromMax - fromMin);
+        if (kind == 1) f = steps > 0.0f ? std::floor(f * (steps + 1.0f)) / steps : 0.0f;
+        else if (kind == 2) { f = std::clamp(f, 0.0f, 1.0f); f = f * f * (3.0f - 2.0f * f); }
+        else if (kind == 3) { f = std::clamp(f, 0.0f, 1.0f); f = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f); }
+        r = toMin + f * (toMax - toMin);
+    }
+    if (clamped) r = toMin > toMax ? std::clamp(r, toMax, toMin) : std::clamp(r, toMin, toMax);
+    return r;
+}
+
 Vec Eval(const Ctx& c, const Input& in, int depth) {
     if (in.node < 0 || in.node >= int(c.graph->nodes.size()) || depth > 32) return in.value;
     const Node& n = c.graph->nodes[size_t(in.node)];
@@ -522,15 +563,7 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
     }
     case MapRange: {
         const float value = F(c, n.in[0], d), fromMin = F(c, n.in[1], d), fromMax = F(c, n.in[2], d), toMin = F(c, n.in[3], d), toMax = F(c, n.in[4], d), steps = F(c, n.in[5], d);
-        float r = 0.0f;
-        if (fromMax != fromMin) {
-            float f = (value - fromMin) / (fromMax - fromMin);
-            if (n.op == 1) f = steps > 0.0f ? std::floor(f * (steps + 1.0f)) / steps : 0.0f;
-            else if (n.op == 2) { f = std::clamp(f, 0.0f, 1.0f); f = f * f * (3.0f - 2.0f * f); }
-            else if (n.op == 3) { f = std::clamp(f, 0.0f, 1.0f); f = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f); }
-            r = toMin + f * (toMax - toMin);
-        }
-        if (n.p[0] > 0.5f) r = toMin > toMax ? std::clamp(r, toMax, toMin) : std::clamp(r, toMin, toMax);
+        const float r = Remap(n.op, n.p[0] > 0.5f, value, fromMin, fromMax, toMin, toMax, steps);
         return {r, r, r};
     }
     case Clamp: {
@@ -754,9 +787,58 @@ Vec Eval(const Ctx& c, const Input& in, int depth) {
         const float bright = F(c, n.in[1], d), contrast = F(c, n.in[2], d), shift = bright - contrast * 0.5f;
         return Each(Eval(c, n.in[0], d), [=](float x) { return (std::max)((1.0f + contrast) * x + shift, 0.0f); });
     }
-    case Curves: {   // in: factor, colour
+    case SeparateColor: {   // in: colour; mode: its outputs' letters in order; p[0]: the colour model
+        const Vec v = FromRgb(Eval(c, n.in[0], d), int(n.p[0]));
+        const size_t which = in.output.empty() ? 0 : n.mode.find(in.output.back());
+        const float r = which == 2 ? v.z : which == 1 ? v.y : v.x;
+        return {r, r, r};
+    }
+    case CombineColor: return ToRgb({F(c, n.in[0], d), F(c, n.in[1], d), F(c, n.in[2], d)}, int(n.p[0]));
+    case VectorMapRange: {   // in: vector, from min, from max, to min, to max, steps; p[0]: clamp
+        const Vec v = Eval(c, n.in[0], d), a = Eval(c, n.in[1], d), b = Eval(c, n.in[2], d), low = Eval(c, n.in[3], d), high = Eval(c, n.in[4], d), steps = Eval(c, n.in[5], d);
+        const bool clamped = n.p[0] > 0.5f;
+        return {Remap(n.op, clamped, v.x, a.x, b.x, low.x, high.x, steps.x), Remap(n.op, clamped, v.y, a.y, b.y, low.y, high.y, steps.y), Remap(n.op, clamped, v.z, a.z, b.z, low.z, high.z, steps.z)};
+    }
+    case MixVector: {   // in: factor, a, b; p[0]: clamp the factor, p[1]: a factor for each axis
+        Vec f = n.p[1] > 0.5f ? Eval(c, n.in[0], d) : Vec{F(c, n.in[0], d), 0, 0};
+        if (n.p[1] <= 0.5f) f.y = f.z = f.x;
+        if (n.p[0] > 0.5f) f = Each(f, [](float x) { return std::clamp(x, 0.0f, 1.0f); });
+        const Vec a = Eval(c, n.in[1], d), b = Eval(c, n.in[2], d);
+        return {Mixf(a.x, b.x, f.x), Mixf(a.y, b.y, f.y), Mixf(a.z, b.z, f.z)};
+    }
+    // in: vector, centre, axis, euler angles, angle; p[0]: invert. Both in radians: Sycles hands the node's numbers on as they
+    // are (Mapping's it converts from degrees), so the page's "0..360" turns by that many radians in its renders
+    case VectorRotate: {
+        const Vec v = Sub(Eval(c, n.in[0], d), Eval(c, n.in[1], d)), centre = Eval(c, n.in[1], d);
+        Vec r;
+        if (n.op == 4) {   // Euler: Rz * Ry * Rx, or its inverse
+            const Vec e = Eval(c, n.in[3], d);
+            const float rx = e.x, ry = e.y, rz = e.z;
+            const float cx = std::cos(rx), sx = std::sin(rx), cy = std::cos(ry), sy = std::sin(ry), cz = std::cos(rz), sz = std::sin(rz);
+            const float m[3][3] = {{cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx}, {sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx}, {-sy, cy * sx, cy * cx}};
+            r = n.p[0] > 0.5f ? Vec{m[0][0] * v.x + m[1][0] * v.y + m[2][0] * v.z, m[0][1] * v.x + m[1][1] * v.y + m[2][1] * v.z, m[0][2] * v.x + m[1][2] * v.y + m[2][2] * v.z}
+                              : Vec{m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z, m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z, m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z};
+        } else {
+            Vec axis = n.op == 1 ? Vec{1, 0, 0} : n.op == 2 ? Vec{0, 1, 0} : n.op == 3 ? Vec{0, 0, 1} : Eval(c, n.in[2], d);
+            const float length = std::sqrt(Dot(axis, axis));
+            if (length == 0.0f) r = v;
+            else {
+                axis = {axis.x / length, axis.y / length, axis.z / length};
+                const float angle = F(c, n.in[4], d) * (n.p[0] > 0.5f ? -1.0f : 1.0f), cs = std::cos(angle), sn = std::sin(angle), along = Dot(axis, v) * (1.0f - cs);
+                r = {v.x * cs + (axis.y * v.z - axis.z * v.y) * sn + axis.x * along, v.y * cs + (axis.z * v.x - axis.x * v.z) * sn + axis.y * along, v.z * cs + (axis.x * v.y - axis.y * v.x) * sn + axis.z * along};
+            }
+        }
+        return Plus(r, centre);
+    }
+    case Blackbody: {
+        float rgb[3];
+        BlackbodyColour(F(c, n.in[0], d), rgb);
+        return {rgb[0], rgb[1], rgb[2]};
+    }
+    case Curves: {   // in: factor, colour; p[0]: a Float Curve, whose value is one number
         const float f = F(c, n.in[0], d);
-        const Vec v = Eval(c, n.in[1], d);
+        Vec v = Eval(c, n.in[1], d);
+        if (n.p[0] > 0.5f) { const float x = F(c, n.in[1], d); v = {x, x, x}; }
         if (!n.curves || n.curves->last <= n.curves->first) return v;
         const float from[3] = {v.x, v.y, v.z};
         float out[3];
@@ -828,8 +910,10 @@ void Graph::Prepare() {
         } else if (n.kind == Gradient) {
             static const char* names[] = {"Linear", "Quadratic", "Easing", "Diagonal", "Radial", "Quadratic Sphere", "Spherical"};
             for (int i = 0; i < 7; ++i) if (n.mode == names[i]) n.op = i;
-        } else if (n.kind == MapRange) {
+        } else if (n.kind == MapRange || n.kind == VectorMapRange) {
             n.op = n.mode == "stepped" ? 1 : n.mode == "smooth_step" ? 2 : n.mode == "smoother_step" ? 3 : 0;
+        } else if (n.kind == VectorRotate) {
+            n.op = n.mode == "x_axis" ? 1 : n.mode == "y_axis" ? 2 : n.mode == "z_axis" ? 3 : n.mode == "euler" ? 4 : 0;
         } else if (n.kind == Clamp) {
             n.op = n.mode == "range" ? 1 : 0;
         } else if (n.kind == Voronoi) {
