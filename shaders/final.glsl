@@ -247,6 +247,25 @@ vec4 bentThrough(vec3 p, vec3 n, vec3 v, float eta, bool front, float roughness,
     return behind;
 }
 
+// What a mesh's pixel mirrors: from the smoothed reflections where there are any (below)
+vec3 reflectionHere(vec3 p, vec3 n, vec3 v, float roughness);
+
+// What is straight behind an alpha blended surface (its index of refraction is 1: nothing is bent): the pixel itself, with the same
+// reflection it has beside that surface. Taking the plain surroundings instead showed the outline of a blended card, however clear,
+// over a wet road.
+vec4 straightBehind(vec2 uv, vec3 v) {
+    const vec4 lit = textureLod(litMap, uv, 0.0);
+    if (lit.a < 0.5) return emptyAlong(-v, 0.0);
+    if (lit.a < 1.5) return vec4(radianceAt(uv, -v), 1.0);
+    const vec4 gloss = textureLod(reflectMap, uv, 0.0);
+    const bool plain = plainMirror;
+    plainMirror = false;
+    const vec3 p = at(uv), n = normalize(textureLod(normalsMap, uv, 0.0).xyz);
+    const vec3 seen = reflectionHere(p, n, scene.info.w > 0.5 ? v : normalize(-p), gloss.a);
+    plainMirror = plain;
+    return vec4(lit.rgb + gloss.rgb * seen, 1.0);
+}
+
 void glass(vec2 uv, float depth) {
     oDepth = textureLod(glassHostDepthMap, uv, 0.0).r;
     const vec3 p = viewAt(uv, depth);
@@ -262,11 +281,12 @@ void glass(vec2 uv, float depth) {
         const bool mirrors = max(gloss.r, max(gloss.g, gloss.b)) > 0.0, bends = ior > 1.0001;
         const vec3 seen = mirrors || bends ? mirrored(p, n, v, roughness) : vec3(0.0);
         // (the index of refraction bends what is behind; the roughness here is the mirror's, not the glass's)
-        const vec4 behind = bends ? bentThrough(p, n, v, eta, front, 0.0, seen) : throughScreen(p, -v, 0.0);
+        const vec4 behind = bends ? bentThrough(p, n, v, eta, front, 0.0, seen) : straightBehind(uv, v);
         const vec3 back = max(behind.rgb, vec3(0.0)) * scene.exposure.x;
         const vec3 shown = clamp(textureLod(litMap, uv, 0.0).a < 1.5 ? toScreen(back) : toScreen(filmic(back)), 0.0, 1.0);
         // the other see-through surfaces lie between (where the view is bent they are not where they are on the screen)
-        const vec4 between = bends ? vec4(0.0) : textureLod(layersMap, uv, 0.0);
+        vec4 between = bends ? vec4(0.0) : textureLod(layersMap, uv, 0.0);
+        if (scene.trace2.y > 1.5 && between.a > 0.0) between.rgb = toScreen(clamp(between.rgb / between.a, 0.0, 1.0)) * between.a;
         const vec3 under = between.rgb + (1.0 - between.a) * shown * behind.a;
         const float there = between.a + (1.0 - between.a) * behind.a;
         const float cover = clamp(1.0 - tint.a * (1.0 - there), 0.005, 1.0);
@@ -276,12 +296,12 @@ void glass(vec2 uv, float depth) {
     }
     const vec3 passes = tint.a * (1.0 - fresnel) * tint.rgb;   // the share of what is behind that comes through
     const vec3 seen = mirrored(p, n, v, roughness);
-    vec4 behind = bentThrough(p, n, v, eta, front, ior > 1.0001 ? roughness : 0.0, seen);   // (straight through is not blurred)
+    vec4 behind = ior > 1.0001 ? bentThrough(p, n, v, eta, front, roughness, seen) : straightBehind(uv, v);
     if (!(scene.trace2.z > 0.5 && ior > 1.0001)) {   // the other see-through surfaces in between
         const vec4 between = textureLod(layersMap, uv, 0.0);
         if (between.a > 0.0) {
-            const vec3 light = toLinear(clamp(between.rgb / between.a, 0.0, 1.0)) / scene.exposure.x;
-            behind = vec4(mix(behind.rgb, light, between.a), between.a + (1.0 - between.a) * behind.a);
+            // (this surface is a PBR one, so the layers were added up as light: see mesh.frag)
+            behind = vec4(between.rgb / scene.exposure.x + (1.0 - between.a) * behind.rgb, between.a + (1.0 - between.a) * behind.a);
         }
     }
     const vec3 colour = textureLod(glassLitMap, uv, 0.0).rgb + gloss.rgb * seen + passes * behind.rgb;
@@ -333,6 +353,14 @@ vec3 fromHalf(vec3 p, vec3 n, vec3 v, float roughness) {
 }
 #endif
 
+vec3 reflectionHere(vec3 p, vec3 n, vec3 v, float roughness) {
+#ifndef REFLECT_ONLY
+    if (scene.skyInfo.z > 1.5) return fromHalf(p, n, v, roughness);
+    if (scene.skyInfo.z > 0.5) return texelFetch(reflectionMap, ivec2(gl_FragCoord.xy), 0).rgb;
+#endif
+    return mirrored(p, n, v, roughness);
+}
+
 void shadePixel() {
 #ifdef REFLECT_ONLY
     const bool halved = scene.skyInfo.z > 1.5;
@@ -350,11 +378,12 @@ void shadePixel() {
         const float front = textureLod(glassDepthMap, uv, 0.0).r;
         if (front < 0.999999 && front <= textureLod(depthMap, uv, 0.0).r) {
 #ifdef REFLECT_ONLY
-            oColor = vec4(0.0);   // the last pass works a see-through pixel out as a whole
+            // the last pass works out a pixel of glass as a whole; behind an alpha blended surface it wants the mesh's reflection
+            if (abs(textureLod(glassNormalsMap, uv, 0.0).a) > 1.0001) { oColor = vec4(0.0); return; }
 #else
             glass(uv, front);
-#endif
             return;
+#endif
         }
     }
     if (lit.a > 0.5) {   // a mesh
@@ -366,7 +395,7 @@ void shadePixel() {
 #ifdef REFLECT_ONLY
         oColor = vec4(mirrored(p, n, v, gloss.a), gloss.a);
 #else
-        const vec3 seen = scene.skyInfo.z > 1.5 ? fromHalf(p, n, v, gloss.a) : scene.skyInfo.z > 0.5 ? texelFetch(reflectionMap, ivec2(gl_FragCoord.xy), 0).rgb : mirrored(p, n, v, gloss.a);
+        const vec3 seen = reflectionHere(p, n, v, gloss.a);
         // (a Softimage material is shown in its own colours, what it mirrors added to them)
         if (plain) leaveShown(lit.rgb + gloss.rgb * clamp(toScreen(max(seen, vec3(0.0)) * scene.exposure.x), 0.0, 1.0), 1.0);
         else leave((lit.rgb + gloss.rgb * seen) * scene.exposure.x, 1.0);

@@ -84,7 +84,10 @@ XsiVulkan mode.
   direction) are not read. **Albedo tint** multiplies a picture on Albedo (glTF's baseColorFactor; black: none). **Alpha** (glTF alphaMode): *Alpha mode* 0 opaque, 1 mask, 2 blend; the alpha is the albedo picture's alpha
   times *Opacity*. Mask cuts out texels under *Alpha cutoff* (also from shadows and occlusion). Blend mixes the surface
   over what is behind it, in layers: the nearest surface and, behind it, the other blended surfaces, both sides of
-  each, farthest object first. Blended surfaces cast a shadow in proportion to their alpha, ray traced reflections
+  each, farthest object first (the polygons of one mesh are drawn in their own order: list stacked cards farthest first).
+  Layers with PBR materials among them are mixed as light, as a renderer does; Softimage materials alone in screen colours, as XSI does.
+  What is seen straight through a blended surface keeps its own reflections.
+  Blended surfaces cast a shadow in proportion to their alpha, ray traced reflections
   see through them; bounce light still sees masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
   picture's alpha channel through its Alpha output, its grey through its Color output (so a picture of its own makes
   the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).

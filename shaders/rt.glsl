@@ -53,7 +53,7 @@ vec3 metPoint, metDirection, metKept, metLamps;
 vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     vec3 lamps_ = vec3(0.0), kept = vec3(1.0);
     metSurface = false;
-    for (int bounce = 0, passed = 0; ; ) {
+    for (int bounce = 0, passed = 0, layers = 0; ; ) {
     rayQueryEXT query;
     rayQueryInitializeEXT(query, world, gl_RayFlagsOpaqueEXT, 0xFF, from, 0.0, direction, 1e30);   // (see-through surfaces too: passed below)
     while (rayQueryProceedEXT(query)) {}
@@ -83,6 +83,10 @@ vec3 radianceAlong(vec3 from, vec3 direction, float skyBlur) {
     // a see-through surface: what part of the ray goes on, straight, behind it
     const float t = rayQueryGetIntersectionTEXT(query, true);
     vec3 through = vec3(0.0);
+    if (s.cutout.x < 0.0 && layers < 48) {   // alpha blended: where it is clear, and past the sixth layer, it is not shaded, only passed
+        const float alpha = alphaOf(s, uv);
+        if (alpha < 0.004 || (passed >= 6 && alpha < 0.5)) { from += direction * (t + scene.sizes.x * 0.0005); ++layers; continue; }
+    }
     if (passed < 6) {
         if (s.cutout.x < 0.0) through = vec3(1.0 - alphaOf(s, uv));                   // alpha blended (XSI's transparency)
         else if (s.values.w > 0.5 && s.color.w > 1.5) through = toLinear(colour);    // glass: tinted, its mirroring left out

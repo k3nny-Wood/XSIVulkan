@@ -779,6 +779,10 @@ void main() {
     const float alpha = 1.0 - oScatterColour.a;
     if (alpha <= 0.001) discard;
     // (a PBR surface's light is linear and already counted by its alpha)
+    if (scene.trace2.y > 1.5) {   // PBR surfaces among them: mixed as light, as a renderer does; else in screen colours, as XSI does
+        oLayer = vec4(oColor.a < 1.5 ? toLinear(clamp(oColor.rgb, 0.0, 1.0)) * alpha : oColor.rgb * scene.exposure.x, alpha);
+        return;
+    }
     const vec3 shown = oColor.a < 1.5 ? clamp(oColor.rgb, 0.0, 1.0) : toScreen(filmic(oColor.rgb / alpha * scene.exposure.x));
     oLayer = vec4(shown * alpha, alpha);
 }

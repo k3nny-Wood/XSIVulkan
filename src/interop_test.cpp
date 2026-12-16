@@ -851,6 +851,18 @@ static void PbrChecks(unsigned fbo, BindFn bindF, const EnvironmentData& data) {
         Check(abs(clear0.c[1] - behindOnly.c[1]) <= 6, "alpha 0 blends to what is behind");
         Check(abs(solid.c[1] - frontOnly.c[1]) <= 10, "alpha 1 shows the surface itself");
         Check(half.c[1] > behindOnly.c[1] + 20 && half.c[1] < frontOnly.c[1] - 20, "alpha 0.5 is a mix of the two");
+        {   // a clear surface in front pushes the others down a layer: the picture must not change
+            DrawItem dim = front; dim.alpha = 0.5f; dim.emission[0] = dim.emission[1] = dim.emission[2] = 0.15f;
+            DrawItem clear = front; clear.alpha = 0.0f; clear.model[14] = -0.5f;
+            const Px one = two_(back, dim);
+            bindF(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h);
+            glDisable(GL_BLEND); glDepthMask(GL_TRUE);
+            glClearColor(0.2f, 0.3f, 0.4f, 1.0f); glClearDepth(1.0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+            Check(InteropRender(f, {back, dim, clear}, err), "layered alpha frame renders");
+            const Px under = at(-0.5f, -0.5f);
+            printf("alpha layers: nearest %d,%d,%d, under a clear one %d,%d,%d\n", one.c[0], one.c[1], one.c[2], under.c[0], under.c[1], under.c[2]);
+            Check(abs(one.c[0] - under.c[0]) <= 3 && abs(one.c[1] - under.c[1]) <= 3 && abs(one.c[2] - under.c[2]) <= 3, "a layer looks the same nearest and behind a clear surface");
+        }
         // mask: the albedo picture's alpha under the cutoff cuts the surface out, in the colour pass and the depth pass
         const uint8_t hole[4] = {255, 255, 255, 0}, solidPix[4] = {255, 255, 255, 255};
         Check(InteropSetTexture(18, hole, 1, 1, err) && InteropSetTexture(19, solidPix, 1, 1, err), "alpha pictures upload");

@@ -3509,7 +3509,9 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
         (through ? seenClearNumber : seenNumber).push_back(uint32_t(i));
     }
     const bool glass = !clear_.empty(), bent = glass && S.rays && f.refractionRays > 0;
-    lights.trace2[1] = glass ? 1.0f : 0.0f; lights.trace2[2] = bent ? 1.0f : 0.0f; lights.trace2[3] = float((std::min)((std::max)(f.refractionRays, 0), 16));
+    // (2: PBR surfaces among the see-through ones, so the layers are mixed as light and not in screen colours)
+    const bool asLight = std::any_of(clear_.begin(), clear_.end(), [](const DrawItem* d) { return d->pbr != 0; });
+    lights.trace2[1] = glass ? (asLight ? 2.0f : 1.0f) : 0.0f; lights.trace2[2] = bent ? 1.0f : 0.0f; lights.trace2[3] = float((std::min)((std::max)(f.refractionRays, 0), 16));
     const bool smoothed = mirrors && f.smoothReflections;
     const bool halfMirrored = mirrors && f.halfReflections;
     const bool apart = smoothed || halfMirrored;   // the reflections are traced into an image of their own
