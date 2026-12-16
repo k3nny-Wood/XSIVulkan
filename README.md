@@ -210,7 +210,7 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   so). With them left alone, a plane with a portal shows the same as Cycles.
 - **Hair BSDF** (Reflection or Transmission) and **Principled Hair BSDF**: Cycles' own formulas (bsdf_hair.h and the
   Chiang model of bsdf_principled_hair_chiang.h, checked number for number against the Cycles code), lit by the scene's
-  lights; the surroundings light the strand as a diffuse surface of its colour. Meant for **hair and ICE strands**, which
+  lights; the surroundings light the strand as a diffuse surface of its colour. Area lights light a strand from 16 points over their surface (the strand's lobe is too narrow for one direction), and a Principled Hair strand gets hardly any fill in a world with no light. Meant for **hair and ICE strands**, which
   are drawn as tubes; their Cycles material is now used too (it was not read before). Direction along the strand as in
   Cycles. Not done: the Huang model (drawn as Chiang), Random Color / Random Roughness, a wired Tangent, pictures on
   the colours. On a plain mesh Cycles uses the triangles' own edge directions, which cannot be matched; the surface's

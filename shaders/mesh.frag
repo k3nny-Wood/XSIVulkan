@@ -338,7 +338,24 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         const float hairShare = gHair.x > 0.5 ? gHair.y : 0.0;
         if (hairShare > 0.0) {   // a hair shader: light from every side (the far one through the strand), not shadowed by its own tube
             const float open = shadowAt(i, p, dot(n, l) > 0.0 ? n : -n) * direct;
-            colour += hairShare * lightAt(i).color.rgb * (kPi * reach * open) * hairLight(n, v, l);
+            const Light hl = lightAt(i);
+            if (int(hl.positionType.w + 0.5) == 3 && hl.shape.x > 0.5 && hl.axisV.w > 0.0) {
+                // an area light: a hair's highlight is narrow, so it is found where the strand meets the light's whole width, by
+                // points over its surface (new ones each frame, which a still view averages): radiance color / area, each point
+                // weighted by the solid angle it covers
+                const vec2 start = vec2(fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453 + scene.skyInfo.w * 0.7548777),
+                                        fract(sin(dot(gl_FragCoord.yx, vec2(39.3468, 11.1357))) * 24634.6345 + scene.skyInfo.w * 0.5698403));
+                vec3 sum = vec3(0.0);
+                for (int k = 0; k < 16; ++k) {
+                    const vec2 at = fract(start + float(k) * vec2(0.7548777, 0.5698403)) * 2.0 - 1.0;
+                    const vec3 to = hl.positionType.xyz + hl.axisU.xyz * at.x + hl.axisV.xyz * at.y - p;
+                    const float far2 = dot(to, to);
+                    const vec3 wi = to * inversesqrt(far2);
+                    const float facing = dot(-wi, hl.directionCone.xyz);
+                    if (facing > 0.0) sum += hairLight(n, v, wi) * (facing / far2);
+                }
+                colour += hairShare * hl.color.rgb * sum * (open / 16.0);
+            } else colour += hairShare * hl.color.rgb * (kPi * reach * open) * hairLight(n, v, l);
             if (hairShare > 0.999) continue;
         }
         const float keep = 1.0 - hairShare;
@@ -388,7 +405,8 @@ vec3 pbr(vec3 n, vec3 p, vec3 v, vec3 f0, float roughness, float metallic, float
         weight = f * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
     } else {
         if (count == 0) colour += reflectance(n, v, v, v, 0.0, vec3(0.75 * kPi * direct), f0, roughness, metallic, diffuse);   // headlight
-        const vec3 around = scene.trace.x > 0.5 && !seeThrough ? bounced() : vec3(kAmbient * occlusion);
+        vec3 around = scene.trace.x > 0.5 && !seeThrough ? bounced() : vec3(kAmbient * occlusion);
+        if (gHair.x > 2.5) around *= 0.15;   // a world with no light in it: a sparse strand shows hardly any fill (Cycles' black world is black)
         diffuse += around * (1.0 - metallic) * ao;
         weight = f0 * (ao * mix(occlusion, 1.0, mirrorSees(roughness)));
     }
@@ -647,7 +665,7 @@ void shadeSurface() {
         gSheenKind = int(extra.sheenTint.w + 0.5);
         gEdge = extra.edge.rgb; gDiffuseShare = extra.edge.w;
         gToon = extra.toon; gToonColour = albedo;
-        gHair = extra.hair; gHairB = extra.hairB; gHairC = extra.hairC; gHairColour = albedo; gStrand = gHairC.w > 0.5 || gHair.x < 2.5 ? b : t;   // (a mesh with a Principled Hair shader: Cycles takes its u direction)
+        gHair = extra.hair; gHairB = extra.hairB; gHairC = extra.hairC; gHairColour = gHair.x > 2.5 ? sqrt(albedo) : albedo; gStrand = gHairC.w > 0.5 || gHair.x < 2.5 ? b : t;   // (a mesh with a Principled Hair shader: Cycles takes its u direction)
         gBehind = extra.behind.rgb + albedo * extra.behind.w;
         vec3 diffuse, weight;
         vec3 colour = pbr(n, p, toEye, f0, roughness, metallic, ao, occlusion, diffuse, weight) + extra.emission.rgb * toLinear(glows);
