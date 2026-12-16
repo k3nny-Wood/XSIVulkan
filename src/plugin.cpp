@@ -567,6 +567,7 @@ PLUGIN_EXPORT void XsiVulkan_Execute(XSI::CRef ref, LPVOID*) {
         if (ok && InteropWantsMore()) AskRepaint(WindowFromDC(wglGetCurrentDC()), InteropRefined() <= 1 ? 150 : 10);
         // a volume's density comes from nodes whose sliders Softimage reports only when they are let go: while a button is held the view is read again
         else if (ok && MirrorShowsVolumes() && ((GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_MBUTTON) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000)) AskRepaint(WindowFromDC(wglGetCurrentDC()), 100);
+        if (ok) { const int refine = MirrorPaintRefineIn(); if (refine > 0) AskRepaint(WindowFromDC(wglGetCurrentDC()), UINT(refine)); }
         rendered = NowMs();
         if (!ok) {
             // a lost device (the GPU faulted or was reset) cannot be used again: everything is made anew, at most three times a minute

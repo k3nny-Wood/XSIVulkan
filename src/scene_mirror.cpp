@@ -184,6 +184,12 @@ uint32_t g_nextPlaceId = 1;
 bool g_volumesOn = true;
 int g_volumeSteps = 40, g_volumeResolution = 64;
 int g_paintSide = 1024;   // the setting ProceduralResolution
+// A procedural material is painted small (512) while its nodes are new or being changed, and at the setting's size once they have
+// stayed the same for kPaintSettle: what is painted is kept by its nodes (SurfacePaint::key), and when each was first seen.
+struct PaintAge { double born = 0.0; bool coarse = false; };
+std::map<std::string, PaintAge> g_paintAges;
+double g_paintNow = 0.0;       // the time of the update in progress, in milliseconds
+constexpr double kPaintSettle = 450.0;
 
 // The camera meshes are split for: that of one perspective view, taken anew when it has come to rest somewhere else.
 struct SplitCamera {
@@ -252,7 +258,14 @@ struct SurfacePaint {
 };
 
 // the side of the pictures a procedural material is painted into
-inline int PaintSide(const SurfacePaint& paint) { return (std::min)((std::max)(g_paintSide, paint.size), 4096); }
+inline int PaintSide(const SurfacePaint& paint) {
+    const int full = (std::min)((std::max)(g_paintSide, paint.size), 4096), least = (std::min)((std::max)(512, paint.size), full);
+    if (full <= least) return full;
+    PaintAge& age = g_paintAges.emplace(paint.key, PaintAge{g_paintNow, false}).first->second;
+    if (g_paintNow - age.born >= kPaintSettle) return full;
+    age.coarse = true;
+    return least;
+}
 // what the pictures are made of: the nodes, and how large they are painted
 inline std::string PaintKey(const SurfacePaint& paint) { return paint.key + "@" + std::to_string(PaintSide(paint)); }
 
@@ -5756,6 +5769,13 @@ void AddVolume(uint32_t id, const Entry& e, const MATH::CMatrix4& matrix, const 
     g_volumesUsed.insert(id);
     g_volumeItems.push_back(v);
 }
+int MirrorPaintRefineIn() {
+    const double now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    double waiting = 0.0;
+    for (const auto& a : g_paintAges) if (a.second.coarse) waiting = (std::max)(waiting, kPaintSettle - (now - a.second.born));
+    return waiting > 0.0 ? int(waiting) + 30 : 0;
+}
+
 bool MirrorShowsVolumes() { return !g_volumeItems.empty(); }
 
 // the grids of objects that no longer show a volume
@@ -5896,6 +5916,20 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
         }
         if (now.on != g_displace.on || now.cycles != g_displace.cycles || now.budget != g_displace.budget) {
             g_displace = now;
+            for (auto& m : g_meshes) m.second.changed = true;
+            g_pending |= kTimeChanged;
+        }
+    }
+    {   // pictures painted small are painted again at full size once their nodes have stopped changing
+        g_paintNow = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        bool due = false;
+        for (auto it = g_paintAges.begin(); it != g_paintAges.end();) {
+            const double left = kPaintSettle - (g_paintNow - it->second.born);
+            if (it->second.coarse && left <= 0.0) { it->second.coarse = false; due = true; }
+            if (!it->second.coarse && g_paintNow - it->second.born > 20000.0 && g_paintAges.size() > 256) it = g_paintAges.erase(it); else ++it;
+        }
+        if (due) {
+            g_materialsChanged = true;
             for (auto& m : g_meshes) m.second.changed = true;
             g_pending |= kTimeChanged;
         }

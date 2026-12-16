@@ -197,6 +197,8 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   and Bevel inputs) are painted onto each object's UVs; the side of those pictures is a setting, 1024 by default (it was a fixed 512, which
   looked soft up close). On the worn box test scene a change of a node value takes about 0.15 s at 512, 0.6 s at 1024, 2.3 s at 2048.
   A picture inside the node graph that is larger than the setting still sets the size (up to 2048).
+  The pictures are painted at 512 while their nodes are new or being changed (so dragging a slider stays quick, about 0.15 s) and
+  again at the setting's size once the nodes have stayed the same for about half a second; the view repaints by itself then.
 - **IES Texture** (on a Cycles point or spot light): a cycIESTexture wired to the Strength of the light's cycEmission gives the light its
   IES profile. The file is read as Cycles reads it (same parsing, symmetry and angle handling, candela to watts, cubic lookup), baked to a
   256 x 128 picture per profile, and looked up in the light's own space, so a rotated light turns its pattern. Matched against Cycles

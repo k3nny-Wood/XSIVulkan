@@ -32,6 +32,8 @@ bool MirrorReleased();       // until the next redraw
 // not editing the scene.
 // `leftOut` is asked, once the scene has been read, which of the objects that would show are not to (Isolate Selection).
 using MirrorFilter = std::function<std::set<uint32_t>(const IsolationCandidates&)>;
+// Milliseconds until a procedural picture painted small is due to be painted at full size (0: none waiting); ask for a redraw then.
+int MirrorPaintRefineIn();
 bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** work, bool navigating = false, const MirrorFilter& leftOut = {});
 
 // The camera of the view about to be drawn (OpenGL matrices, the picture's height in pixels): true displacement splits
