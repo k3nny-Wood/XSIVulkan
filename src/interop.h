@@ -26,6 +26,9 @@ struct SceneLight {        // world space
     // nothing from `falloffEnd`), 2 light exponent ((1 + distance - start)^-exponent, nothing past `falloffEnd`)
     int falloff;
     float falloffStart, falloffEnd, falloffExponent;
+    // An IES profile (InteropSetIes) for a point or spot light matched to Cycles: 1 + its place in the set, 0 none. The light's own
+    // sideways directions (world space) tell where the profile's horizontal angle starts: axisU the local X axis, axisV the local Y.
+    int ies;
 };
 
 namespace fx { struct Graph; }
@@ -261,6 +264,11 @@ bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const floa
 // begins. Belongs to the environment set last.
 void InteropSetSkyLights(const float* lights, int count, const float rest[27], float threshold);
 void InteropClearEnvironment();
+
+// IES profiles of lights (SceneLight::ies): `count` pictures of kIesWidth x kIesHeight values one after another, each the light's
+// brightness (IES Texture's Fac) over the horizontal angle 0..2 pi across and the vertical angle 0..pi down.
+constexpr int kIesWidth = 256, kIesHeight = 128, kMaxIes = 16;
+bool InteropSetIes(const float* values, int count, std::string& err);
 
 // The table tone map 3 looks colours up in: size^3 colours, red changing fastest (see color_lut.h).
 bool InteropSetColourTable(const float* rgb, int size, std::string& err);

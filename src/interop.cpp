@@ -371,6 +371,8 @@ struct State {
     VkSampler sampler{}, environmentSampler{};
     std::map<std::array<uint32_t, kMaps>, VkDescriptorSet> materials;   // one set per combination of maps in use
     Texture environment, black, background;
+    Texture iesMap;        // the lights' IES profiles, one under another (binding 16 of lightSet)
+    int iesCount = 0;
     Texture colourTable;   // a strip of slices, one for each blue
     bool hasColourTable = false;
     int environmentLevels = 0;
@@ -704,7 +706,7 @@ bool InitVulkan(std::string& err) {
     VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     sl.bindingCount = kMaps; sl.pBindings = slots;
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.setLayout));
-    VkDescriptorSetLayoutBinding sceneSlots[kPostSlots + 3];
+    VkDescriptorSetLayoutBinding sceneSlots[kPostSlots + 4];
     sceneSlots[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 1; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     sceneSlots[6] = {6, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -717,7 +719,8 @@ bool InitVulkan(std::string& err) {
     sceneSlots[13] = {13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // their tiles' lists
     sceneSlots[14] = {14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // point lights' shadow maps
     sceneSlots[15] = {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // the nearest see-through surfaces' depth
-    sl.bindingCount = 16; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
+    sceneSlots[16] = {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};   // IES profiles of the lights
+    sl.bindingCount = 17; sl.pBindings = sceneSlots;   // block, environment, panorama, occlusion, shadow maps, bounce light, item values, far side, reflections, FX programs
     VKCHECK(vkCreateDescriptorSetLayout(S.device, &sl, nullptr, &S.lightLayout));
     for (uint32_t i = 0; i < 6; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     for (uint32_t i = 6; i < kPostSlots; ++i) sceneSlots[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -2502,6 +2505,13 @@ void FillScene(const ViewFrame& f, const std::vector<DrawItem>& items, LightBloc
             out.axisV[r] = v[r] * in.axisV[0] + v[4 + r] * in.axisV[1] + v[8 + r] * in.axisV[2];
         }
         out.axisU[3] = in.radius; out.axisV[3] = in.area;
+        if (in.physical && in.ies > 0 && (in.type == 0 || in.type == 2)) {   // a point or spot light has no sides: they carry its IES profile's axes
+            for (int r = 0; r < 3; ++r) {
+                out.axisU[r] = v[r] * in.axisU[0] + v[4 + r] * in.axisU[1] + v[8 + r] * in.axisU[2];
+                out.axisV[r] = v[r] * in.axisV[0] + v[4 + r] * in.axisV[1] + v[8 + r] * in.axisV[2];
+            }
+            out.axisV[3] = float(in.ies);
+        }
         if (!in.physical && in.falloff) {   // a plain light has no sides: they carry its falloff (scene.glsl)
             out.axisU[0] = float(in.falloff); out.axisU[1] = in.falloffStart; out.axisU[2] = in.falloffEnd; out.axisU[3] = in.falloffExponent;
         }
@@ -3533,6 +3543,7 @@ bool RenderVulkan(Target& t, const ViewFrame& asked, const std::vector<DrawItem>
     const VkImageLayout readable = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     Sampled(t.lightSet, 1, S.environmentSampler, sky ? S.environment.view : S.black.view, readable);
     Sampled(t.lightSet, 2, S.environmentSampler, sky ? S.background.view : S.black.view, readable);
+    Sampled(t.lightSet, 16, S.pointSampler, S.iesCount ? S.iesMap.view : S.textures[0].view, readable);
     Sampled(t.lightSet, 3, S.pointSampler, screen ? t.blurred.view : S.textures[0].view, readable);
     Sampled(t.lightSet, 5, S.environmentSampler, around ? t.bounce.view : S.textures[0].view, readable);
     Sampled(t.lightSet, 8, S.pointSampler, apart ? t.mirrored[smoothed ? 1 : 0].view : S.textures[0].view, readable);
@@ -4241,6 +4252,19 @@ bool InteropSetEnvironment(const EnvironmentImage* levels, int count, const floa
     std::memcpy(S.harmonics, diffuse, sizeof S.harmonics);
     S.environmentLevels = count;
     S.skyLampCount = 0;
+    ++S.content;
+    return true;
+}
+
+bool InteropSetIes(const float* values, int count, std::string& err) {
+    if (count < 0 || count > kMaxIes || (count > 0 && !values)) { err = "too many IES profiles"; return false; }
+    if (!count) { if (S.iesCount) ++S.content; S.iesCount = 0; return true; }
+    if (!InitVulkan(err)) return false;
+    std::vector<float> rgb(size_t(count) * kIesWidth * kIesHeight * 3);
+    for (size_t i = 0; i < size_t(count) * kIesWidth * kIesHeight; ++i) rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = values[i];
+    const EnvironmentImage image{kIesWidth, kIesHeight * count, rgb.data()};
+    if (!BuildEnvironment(S.iesMap, &image, 1, err)) return false;
+    S.iesCount = count;
     ++S.content;
     return true;
 }

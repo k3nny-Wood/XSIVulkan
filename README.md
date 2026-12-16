@@ -193,6 +193,12 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   the scene's lights (matches a Cycles render with one point light); the surroundings' light is the plain diffuse or mirror
   one, a Glossy toon's mirror image is blurred by the cone's width, and in a Mix the toon shape is used for the whole surface
   with the toon's share as the weight.
+- **IES Texture** (on a Cycles point or spot light): a cycIESTexture wired to the Strength of the light's cycEmission gives the light its
+  IES profile. The file is read as Cycles reads it (same parsing, symmetry and angle handling, candela to watts, cubic lookup), baked to a
+  256 x 128 picture per profile, and looked up in the light's own space, so a rotated light turns its pattern. Matched against Cycles
+  renders (point and spot, a made-up profile that is bright to one side, a light turned about all three axes): within a grey level or two.
+  Not followed: a wired Vector or Strength on the IES node (the light's direction and the node's number are used), area lights, and
+  more than 16 different profiles in a scene; an edited file is read again only after a change of its path or Strength.
 - **Ray Portal BSDF**: drawn see-through (like a Transparent shader), as a ray tracer's portal that sends the ray on
   from where it was hit; the Position and Direction it sends the ray on with, and its Color, are not followed (a note says
   so). With them left alone, a plane with a portal shows the same as Cycles.

@@ -34,6 +34,7 @@ layout(std140, set = 1, binding = 0) uniform Scene {
 } scene;
 layout(set = 1, binding = 1) uniform sampler2D environmentMap;   // latitude-longitude, mips blurred by roughness
 layout(set = 1, binding = 2) uniform sampler2D panorama;         // full resolution
+layout(set = 1, binding = 16) uniform sampler2D iesMap;          // the lights' IES profiles, 256 x 128 each, one under another (Light.axisV.w)
 // Up to 16 lights are in the block above, and every pixel takes all of them. More are all here, and when they are culled a
 // pixel takes the ones that reach everywhere and those of its tile of the screen (CullLights in interop.cpp): lightTiles
 // holds how many reach everywhere and their indices, then the first entry and count of each tile's list, then the lists.
@@ -202,6 +203,17 @@ vec3 towardsLight(int i, vec3 p, out float reach) {
         const float far = length(to), start = light.axisU.y, end = light.axisU.z;
         if (light.axisU.x < 1.5) reach *= clamp((end - far) / max(end - start, 1e-5), 0.0, 1.0);
         else reach *= far > end ? 0.0 : pow(1.0 + max(far - start, 0.0), -light.axisU.w);
+    }
+    // an IES profile (axisU, axisV: the light's X and Y axes; axisV.w: 1 + its picture): its brightness in this direction, as Cycles'
+    // IES Texture finds it for the vector from the light, in the light's own space
+    if (physical && placed && light.axisV.w > 0.5) {
+        const vec3 away = normalize(-to), local = vec3(dot(away, light.axisU.xyz), dot(away, light.axisV.xyz), -dot(away, light.directionCone.xyz));
+        const float h = (atan(local.x, local.y) + 3.14159265) * (0.5 / 3.14159265) * 256.0 - 0.5, v = acos(clamp(-local.z, -1.0, 1.0)) * (1.0 / 3.14159265) * 128.0 - 0.5;
+        const int row = (int(light.axisV.w + 0.5) - 1) * 128, h0 = int(floor(h)), v0 = int(floor(v));
+        const float fh = h - float(h0), fv = v - float(v0);
+        const int x0 = (h0 % 256 + 256) % 256, x1 = (h0 + 1) % 256, y0 = clamp(v0, 0, 127), y1 = clamp(v0 + 1, 0, 127);
+        reach *= mix(mix(texelFetch(iesMap, ivec2(x0, row + y0), 0).r, texelFetch(iesMap, ivec2(x1, row + y0), 0).r, fh),
+                     mix(texelFetch(iesMap, ivec2(x0, row + y1), 0).r, texelFetch(iesMap, ivec2(x1, row + y1), 0).r, fh), fv);
     }
     if (physical && placed) {
         const float shaped = reach;

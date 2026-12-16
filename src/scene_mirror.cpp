@@ -1,6 +1,9 @@
 #include <windows.h>
 #include <oleauto.h>
 #pragma comment(lib, "oleaut32.lib")   // (VariantInit and the like: ShapeFollowsTime)
+#include <fstream>
+#include <sstream>
+#include "ies.h"
 #include <xsi_application.h>
 #include <xsi_comapihandler.h>
 #include <xsi_bitarray.h>
@@ -6292,6 +6295,40 @@ double Number(const Primitive& primitive, const wchar_t* name, double fallback) 
     return v.IsEmpty() ? fallback : double(v);
 }
 
+// IES profiles of lights: the pictures made of the files (IES Texture on a light's Strength), kept by file and strength.
+std::map<std::string, int> g_iesSlots;       // key -> its place (0 based) in g_iesPictures
+std::vector<float> g_iesPictures;            // kIesWidth x kIesHeight each, one after another
+bool g_iesChanged = false;
+
+// 1 + the place of the profile that IES Texture node `node` gives, 0 when it cannot be read (note says why)
+int IesSlotOf(const Shader& node, std::string& note) {
+    const CParameterRefArray& ins = node.GetParameters();
+    const Parameter path(ins.GetItem(L"FilePath")), strength(ins.GetItem(L"Strength")), vector(ins.GetItem(L"Vector"));
+    if (!path.IsValid()) return 0;
+    const std::wstring file = path.GetValue().GetAsText().GetWideString();
+    const float amount = strength.IsValid() ? float(double(strength.GetValue())) : 1.0f;
+    if (vector.IsValid() && vector.GetSource().IsValid()) note = "IES Texture's wired Vector is not followed (the light's own direction is used)";
+    if (strength.IsValid() && strength.GetSource().IsValid()) note = "IES Texture's wired Strength is not followed (its number is used)";
+    char key[64];
+    snprintf(key, sizeof key, "|%.6g", amount);
+    const std::string name = std::string(CString(file.c_str()).GetAsciiString()) + key;
+    const auto known = g_iesSlots.find(name);
+    if (known != g_iesSlots.end()) return known->second + 1;
+    if (g_iesSlots.size() >= size_t(kMaxIes)) { note = "more IES profiles than the view takes"; return 0; }
+    std::ifstream in(file, std::ios::binary);
+    std::stringstream text;
+    text << in.rdbuf();
+    IESFile profile;
+    if (file.empty() || !in || !profile.load(text.str())) { note = "IES file not found or not an IES profile: drawn without it"; return 0; }
+    const size_t at = g_iesPictures.size();
+    g_iesPictures.resize(at + size_t(kIesWidth) * kIesHeight);
+    profile.bake(kIesWidth, kIesHeight, amount, &g_iesPictures[at]);
+    const int slot = int(g_iesSlots.size());
+    g_iesSlots[name] = slot;
+    g_iesChanged = true;
+    return slot + 1;
+}
+
 // A Sycles light: its shape from the object, its colour from the cycEmission shader (without one it gives no light).
 bool CyclesLight(const Other& o, const CString& type, RenderLight& light, std::string& note) {
     if (type == L"cyclesPoint") light.kind = kRenderPoint;
@@ -6305,7 +6342,16 @@ bool CyclesLight(const Other& o, const CString& type, RenderLight& light, std::s
     light.colour[0] = light.colour[1] = light.colour[2] = 1.0f;
     ColourOf(Parameter(inputs.GetItem(L"Color")), light.colour);
     const Parameter strength(inputs.GetItem(L"Strength"));
-    const double amount = strength.IsValid() ? double(strength.GetValue()) : 1.0;
+    double amount = strength.IsValid() ? double(strength.GetValue()) : 1.0;
+    if (strength.IsValid() && strength.GetSource().IsValid()) {   // an IES Texture on the Strength: its Fac is the strength
+        const Parameter port(strength.GetSource());
+        const Shader node(port.IsValid() ? port.GetParent() : CRef());
+        if (IsProgram(node, "CyclesIESTexture") && (light.kind == kRenderPoint || light.kind == kRenderSpot)) {
+            light.ies = IesSlotOf(node, note);
+            if (light.ies > 0) amount = 1.0;
+            else if (note.empty()) note = "IES Texture could not be read";
+        }
+    }
     for (float& c : light.colour) c *= float(amount);
     const Primitive shape = o.object.GetActivePrimitive();
     light.power = float(Number(shape, L"power", 0.0));
@@ -6380,6 +6426,8 @@ void RenderLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
     int listed = 0;
+    g_iesChanged = false;
+    g_iesChanged = false;
     ForEachLight([&](const Other& o, const Placed* at) {
         if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid() || !IsVisible(o.renderVisibility)) return;
         RenderLight light{};
@@ -6401,6 +6449,10 @@ void RenderLights(ViewFrame& frame) {
                  light.colour[0], light.colour[1], light.colour[2], light.power);
         text += line;
     });
+    if (g_iesChanged) {
+        std::string error;
+        if (!InteropSetIes(g_iesPictures.data(), int(g_iesSlots.size()), error)) text += "IES profiles: " + error + "\n";
+    }
     if (listed > kLightsReported) text += std::to_string(listed - kLightsReported) + " more lights\n";
     static int reports = 0;
     if (text != reported && reports < 12) { ++reports; reported = text; Report(text.empty() ? std::string("no lights\n") : text, true); }

@@ -32,6 +32,13 @@ SceneLight ToViewportLight(const RenderLight& in) {
     } else {
         out.type = in.kind == kRenderSpot ? 2 : 0;
         out.radius = in.radius;
+        if (in.ies > 0) {   // the profile's angles are measured in the light's own space
+            out.ies = in.ies;
+            float x = 0, y = 0;
+            for (int k = 0; k < 3; ++k) { x += m[k] * m[k]; y += m[4 + k] * m[4 + k]; }
+            x = x > 1e-24f ? 1.0f / std::sqrt(x) : 1.0f; y = y > 1e-24f ? 1.0f / std::sqrt(y) : 1.0f;
+            for (int k = 0; k < 3; ++k) { out.axisU[k] = m[k] * x; out.axisV[k] = m[4 + k] * y; }
+        }
         if (out.type == 2) {
             out.cosHalfCone = std::cos(in.spotDegrees * pi / 360.0f);
             out.blend = in.spotBlend < 0.0f ? 0.0f : in.spotBlend > 1.0f ? 1.0f : in.spotBlend;

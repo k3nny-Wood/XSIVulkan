@@ -25,7 +25,7 @@ if not exist "%XSISDK_ROOT%\include\xsi_application.h" (
   echo Softimage SDK not found at "%XSISDK_ROOT%": the add-on was not built.
   goto fail
 )
-cl /nologo /MP /W3 /EHsc /std:c++17 /O2 %CRT% /LD /D_WINDOWS /DWIN64 /I third_party\vulkan /I src /I third_party\sky\include /I "%XSISDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_definitions.cpp src\scene_mirror.cpp src\instance_place.cpp src\scene_timing.cpp src\megascans.cpp src\render_stall.cpp src\image_file.cpp src\isolation.cpp src\color_mix.cpp src\xsi_textures.cpp src\xsi_shaders.cpp src\fx_tree.cpp src\volume_graph.cpp src\sky_texture.cpp third_party\sky\source\sky_hosek.cpp third_party\sky\source\sky_multiple_scattering.cpp third_party\sky\source\sky_single_scattering.cpp %COMMON% /Fe:"%PLUGDIR%\XsiVulkanViewport.64.dll" /link /IMPLIB:build\plugin\XsiVulkanViewport.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib opengl32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib
+cl /nologo /MP /W3 /EHsc /std:c++17 /O2 %CRT% /LD /D_WINDOWS /DWIN64 /I third_party\vulkan /I src /I third_party\sky\include /I "%XSISDK_ROOT%\include" /Fo:build\plugin\ src\plugin.cpp src\xsi_definitions.cpp src\scene_mirror.cpp src\instance_place.cpp src\scene_timing.cpp src\megascans.cpp src\render_stall.cpp src\image_file.cpp src\isolation.cpp src\color_mix.cpp src\xsi_textures.cpp src\xsi_shaders.cpp src\ies.cpp src\fx_tree.cpp src\volume_graph.cpp src\sky_texture.cpp third_party\sky\source\sky_hosek.cpp third_party\sky\source\sky_multiple_scattering.cpp third_party\sky\source\sky_single_scattering.cpp %COMMON% /Fe:"%PLUGDIR%\XsiVulkanViewport.64.dll" /link /IMPLIB:build\plugin\XsiVulkanViewport.lib /LIBPATH:"%XSISDK_ROOT%\lib\nt-x86-64" sicppsdk.lib sicoresdk.lib opengl32.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib
 if errorlevel 1 goto fail
 if /i "%~1"=="plugin" (echo Built: %PLUGDIR%\XsiVulkanViewport.64.dll & exit /b 0)
 cl /nologo /MP /W4 /EHsc /std:c++17 /O2 /MD /wd4100 /I src /Fo:build\test\ src\fx_test.cpp src\fx_graph.cpp /Fe:build\fx_test.exe
@@ -41,6 +41,10 @@ if errorlevel 1 goto fail
 cl /nologo /MP /W3 /EHsc /std:c++17 /O2 /MD /I src /I third_party\sky\include /Fo:build\test\ src\sky_test.cpp src\sky_texture.cpp third_party\sky\source\sky_hosek.cpp third_party\sky\source\sky_multiple_scattering.cpp third_party\sky\source\sky_single_scattering.cpp /Fe:build\sky_test.exe
 if errorlevel 1 goto fail
 cl /nologo /MP /W3 /EHsc /std:c++17 /O2 /MD /I src /Fo:build\test\ src\bevel_test.cpp /Fe:build\bevel_test.exe
+if errorlevel 1 goto fail
+cl /nologo /MP /W3 /EHsc /std:c++17 /O2 /MD /I src /Fo:build\test\ src\ies_test.cpp src\ies.cpp /Fe:build\ies_test.exe
+if errorlevel 1 goto fail
+build\ies_test.exe
 if errorlevel 1 goto fail
 build\bevel_test.exe
 if errorlevel 1 goto fail

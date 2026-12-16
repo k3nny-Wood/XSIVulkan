@@ -14,6 +14,7 @@ struct RenderLight {
     float width, height;   // area: sides, along the object's X and Y before its scaling
     int ellipse;           // area: a disc or ellipse instead of a rectangle
     float spreadDegrees;   // area: 180 sends light everywhere in front
+    int ies;               // point, spot: 1 + the place of its IES profile (InteropSetIes), 0 none
 };
 
 SceneLight ToViewportLight(const RenderLight& light);
