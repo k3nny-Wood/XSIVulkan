@@ -342,11 +342,12 @@ private:
 Rect WholeView::last_{};
 }  // namespace
 
-// ---- the frame rate in a view's top left corner (Vulkan View Options > Frame rate on / off) ----
+// ---- the frame rate in a view's bottom right corner (Vulkan View Options > Frame rate on / off) ----
 namespace {
 bool g_showFps = false;
 struct FpsView { std::vector<double> starts; double spent = 0.0; };   // redraws of the last second; the view's own time, smoothed
 std::map<HDC, FpsView> g_fps;
+int g_fpsCharWidth = 8;   // pixels a character advances (the font is fixed pitch)
 std::map<HGLRC, GLuint> g_fontLists;   // 96 characters from the space on, per OpenGL context (~0u: could not be made)
 
 // Drawn after XSI's overlay with plain OpenGL bitmaps; every state touched is read first and put back by hand (no
@@ -368,6 +369,8 @@ void DrawFps(double start, double spentMs) {
     if (!base) {
         const HFONT font = CreateFontW(-15, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
         const HGDIOBJ old = SelectObject(dc, font);
+        SIZE one{};
+        if (GetTextExtentPoint32A(dc, "0", 1, &one) && one.cx > 0) g_fpsCharWidth = one.cx;
         base = glGenLists(96);
         // (the first call fails now and then on some drivers: once more before giving up)
         if (!base || (!wglUseFontBitmapsA(dc, 32, 96, base) && !wglUseFontBitmapsA(dc, 32, 96, base))) { if (base) glDeleteLists(base, 96); base = ~0u; }
@@ -392,7 +395,7 @@ void DrawFps(double start, double spentMs) {
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glListBase(base - 32);
     const GLsizei length = GLsizei(strlen(text));
-    const GLint x = vp[0] + 12, y = vp[1] + vp[3] - 22;
+    const GLint x = (std::max)(vp[0] + vp[2] - 12 - GLint(length) * g_fpsCharWidth, vp[0] + 4), y = vp[1] + 12;   // bottom right
     glColor3f(0.0f, 0.0f, 0.0f);   // a shadow first, readable on light and dark pictures alike (the colour is taken at the position)
     windowPos(x + 1, y - 1);
     glCallLists(length, GL_UNSIGNED_BYTE, text);
@@ -829,7 +832,7 @@ PLUGIN_EXPORT XSI::CStatus XsiVkFrameRate_Init(XSI::CRef&) { return XSI::CStatus
 PLUGIN_EXPORT XSI::CStatus XsiVkFrameRate_Execute(XSI::CRef&) {
     g_showFps = !g_showFps;
     g_fps.clear();
-    Log(g_showFps ? "frame rate shown in the Vulkan views (top left)" : "frame rate hidden");
+    Log(g_showFps ? "frame rate shown in the Vulkan views (bottom right)" : "frame rate hidden");
     XSI::CValue unused;
     XSI::Application().ExecuteCommand(L"Refresh", XSI::CValueArray(), unused);   // (shows or hides it at once)
     return XSI::CStatus::OK;

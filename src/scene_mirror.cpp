@@ -183,6 +183,8 @@ std::map<std::pair<uint32_t, uint32_t>, uint32_t> g_placeIds;
 uint32_t g_nextPlaceId = 1;
 bool g_volumesOn = true;
 int g_volumeSteps = 40, g_volumeResolution = 64;
+int g_paintSide = 1024;   // the setting ProceduralResolution
+
 // The camera meshes are split for: that of one perspective view, taken anew when it has come to rest somewhere else.
 struct SplitCamera {
     bool valid = false;
@@ -245,9 +247,14 @@ struct SurfacePaint {
     volgraph::Input input[kPaintSlots];
     bool use[kPaintSlots] = {};
     bool deep = false;     // depends on where on the object
-    int size = 512;        // the painted pictures' side
+    int size = 0;          // the painted pictures' side where a picture in the graph needs more than the setting (PaintSide)
     std::string key;       // what they are made of
 };
+
+// the side of the pictures a procedural material is painted into
+inline int PaintSide(const SurfacePaint& paint) { return (std::min)((std::max)(g_paintSide, paint.size), 4096); }
+// what the pictures are made of: the nodes, and how large they are painted
+inline std::string PaintKey(const SurfacePaint& paint) { return paint.key + "@" + std::to_string(PaintSide(paint)); }
 
 struct MaterialInfo {
     std::shared_ptr<const SurfacePaint> paint;
@@ -544,7 +551,7 @@ bool NormalStrength(const CRef& source, int depth, float& strength) {
 // What tells that a material's displacement changed, and the meshes using it must be made again.
 std::string ShiftOf(const MaterialInfo& info) {
     const Displacement& d = info.displacement;
-    std::string paint = info.paint && info.paint->deep ? "paint " + info.paint->key : std::string();   // (painted per object: read again when it changes)
+    std::string paint = info.paint && info.paint->deep ? "paint " + PaintKey(*info.paint) : std::string();   // (painted per object: read again when it changes)
     if (info.colourMode) paint += "colours " + std::to_string(info.colourMode) + info.colourSet;
     if (!d.on) return paint;
     std::string layers;
@@ -2946,7 +2953,7 @@ bool NeedsPaint(const CRef& source, int depth) {
 // for a texel, where on the object it is. Returns the strength an emission picture is to be scaled by.
 struct Place { float g[3], o[3]; const float* attributes; };
 template <class Where> float PaintPicture(const SurfacePaint& paint, int slot, const Where& place, uint32_t& baked, std::string& text, float least = 1.0f) {
-    const int side = paint.size;
+    const int side = PaintSide(paint);
     const bool colour = slot == PaintColour || slot == PaintEmission;
     const bool heights = slot == PaintBump;
     std::vector<float> values(size_t(side) * size_t(side) * 3, 0.0f);
@@ -3040,7 +3047,7 @@ template <class Where> float PaintAngles(const SurfacePaint& paint, const Where&
     if (!slots) { baked = 0; return 1.0f; }
     bool only = true;   // nothing that differs across the surface: a few texels are enough
     for (int slot = 0; slot < kPaintSlots; ++slot) if (slots & (1 << slot)) only = only && volgraph::OnlyView(paint.graph, paint.input[slot]);
-    const int side = only ? 4 : (std::min)(paint.size, 512), width = side * columns, height = side * kAngles;
+    const int side = only ? 4 : (std::min)(PaintSide(paint), 512), width = side * columns, height = side * kAngles;
     std::vector<float> values(size_t(width) * size_t(height) * 3, 0.0f);
     int column = 0;
     std::vector<int> slotOf;
@@ -3049,7 +3056,7 @@ template <class Where> float PaintAngles(const SurfacePaint& paint, const Where&
     auto rows = [&](int from, int to) {
         for (int y = from; y < to; ++y)
             for (int x = 0; x < side; ++x) {
-                const int X = x * paint.size / side, Y = y % side * paint.size / side;
+                const int X = x * PaintSide(paint) / side, Y = y % side * PaintSide(paint) / side;
                 const float uv[2] = {(float(x) + 0.5f) / float(side), (float(y % side) + 0.5f) / float(side)};
                 const Place at = full(X, Y, uv);
                 const float t = float(y / side) / float(kAngles - 1);
@@ -3132,7 +3139,7 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
             Baked& baked = g_baked[key];
             float angle[8];
             peak = PaintAngles(*paint, flat, baked.id, angle, text);
-            baked.made = paint->key;
+            baked.made = PaintKey(*paint);
             info.angleMap = baked.id;
             std::memcpy(info.angle, angle, sizeof angle);
             text += "; follows the angle of view";
@@ -3142,9 +3149,9 @@ void WearPaint(const std::wstring& owner, const std::shared_ptr<SurfacePaint>& p
         if (!paint->use[slot]) continue;
         const std::wstring key = owner + L"|paint" + std::to_wstring(slot);
         Baked& baked = g_baked[key];
-        if (!baked.id || baked.made != paint->key) {
+        if (!baked.id || baked.made != PaintKey(*paint)) {
             const float strength = PaintPicture(*paint, slot, flat, baked.id, text, peak);
-            baked.made = paint->key;
+            baked.made = PaintKey(*paint);
             g_paintStrength[key] = strength;
         }
         if (slot == PaintColour) { info.texture = baked.id; info.color[0] = info.color[1] = info.color[2] = 1.0f; Untile(info.tile); }
@@ -3943,9 +3950,9 @@ void PaintParts(Entry& e, const std::vector<float>& data, const std::vector<uint
         bool rayed = false;
         for (const volgraph::Node& n : paint.graph.nodes) rayed = rayed || n.kind == volgraph::Raycast;
         if (!bevels.empty() || rayed) { for (float v : data) { uint32_t bits; memcpy(&bits, &v, 4); values = (values ^ bits) * 1099511628211ull; } for (uint32_t i : indices) values = (values ^ i) * 1099511628211ull; }
-        const std::string key = paint.key + " " + std::to_string(uvs) + " " + std::to_string(values) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
+        const std::string key = PaintKey(paint) + " " + std::to_string(uvs) + " " + std::to_string(values) + " " + std::to_string(part.first) + " " + std::to_string(part.count) + " " + std::to_string(data.size());
         if (made.made == key) continue;
-        const int side = paint.size;
+        const int side = PaintSide(paint);
         std::vector<float> at(size_t(side) * side * 3, 0.0f);
         std::vector<float> with(size_t(side) * side * named * 4, 0.0f);   // the colour sets' values at each texel
         std::vector<uint8_t> covered(size_t(side) * side, 0);
@@ -5870,6 +5877,17 @@ bool MirrorSync(std::vector<DrawItem>& items, std::string& err, const char** wor
             g_volumesOn = volumesOn; g_volumeSteps = volumeSteps; g_volumeResolution = volumeResolution;
             g_pending |= kTimeChanged;
         }
+        {
+            int paintSide = 1024;
+            if (effects.IsValid()) { const CValue v = effects.GetParameterValue(L"ProceduralResolution"); if (!v.IsEmpty()) paintSide = int(LONG(v)); }
+            paintSide = (std::min)((std::max)(paintSide, 128), 4096);
+            if (paintSide != g_paintSide) {   // every procedural picture is painted again at the new size
+                g_paintSide = paintSide;
+                g_materialsChanged = true;
+                for (auto& m : g_meshes) m.second.changed = true;
+                g_pending |= kTimeChanged;
+            }
+        }
         InteropSetVolumeSteps(g_volumeSteps);
         if (colours != g_vertexColours) {
             g_vertexColours = colours;
@@ -6295,38 +6313,40 @@ double Number(const Primitive& primitive, const wchar_t* name, double fallback) 
     return v.IsEmpty() ? fallback : double(v);
 }
 
-// IES profiles of lights: the pictures made of the files (IES Texture on a light's Strength), kept by file and strength.
-std::map<std::string, int> g_iesSlots;       // key -> its place (0 based) in g_iesPictures
-std::vector<float> g_iesPictures;            // kIesWidth x kIesHeight each, one after another
-bool g_iesChanged = false;
+// IES profiles of lights: the pictures made of the files (IES Texture on a light's Strength). A picture is kept by file and
+// time of writing (an edited file is read again); the view's set is the ones this frame's lights use, in order of use.
+std::map<std::string, std::vector<float>> g_iesCache;
+std::vector<std::string> g_iesFrame, g_iesUploaded;   // keys: this frame's set, and the set the renderer holds
 
-// 1 + the place of the profile that IES Texture node `node` gives, 0 when it cannot be read (note says why)
-int IesSlotOf(const Shader& node, std::string& note) {
+// 1 + the place of the profile that IES Texture node `node` gives, 0 when it cannot be read (note says why). `amount`: its Strength.
+int IesSlotOf(const Shader& node, std::string& note, double& amount) {
     const CParameterRefArray& ins = node.GetParameters();
     const Parameter path(ins.GetItem(L"FilePath")), strength(ins.GetItem(L"Strength")), vector(ins.GetItem(L"Vector"));
     if (!path.IsValid()) return 0;
     const std::wstring file = path.GetValue().GetAsText().GetWideString();
-    const float amount = strength.IsValid() ? float(double(strength.GetValue())) : 1.0f;
+    amount = strength.IsValid() ? double(strength.GetValue()) : 1.0;
     if (vector.IsValid() && vector.GetSource().IsValid()) note = "IES Texture's wired Vector is not followed (the light's own direction is used)";
     if (strength.IsValid() && strength.GetSource().IsValid()) note = "IES Texture's wired Strength is not followed (its number is used)";
-    char key[64];
-    snprintf(key, sizeof key, "|%.6g", amount);
-    const std::string name = std::string(CString(file.c_str()).GetAsciiString()) + key;
-    const auto known = g_iesSlots.find(name);
-    if (known != g_iesSlots.end()) return known->second + 1;
-    if (g_iesSlots.size() >= size_t(kMaxIes)) { note = "more IES profiles than the view takes"; return 0; }
-    std::ifstream in(file, std::ios::binary);
-    std::stringstream text;
-    text << in.rdbuf();
-    IESFile profile;
-    if (file.empty() || !in || !profile.load(text.str())) { note = "IES file not found or not an IES profile: drawn without it"; return 0; }
-    const size_t at = g_iesPictures.size();
-    g_iesPictures.resize(at + size_t(kIesWidth) * kIesHeight);
-    profile.bake(kIesWidth, kIesHeight, amount, &g_iesPictures[at]);
-    const int slot = int(g_iesSlots.size());
-    g_iesSlots[name] = slot;
-    g_iesChanged = true;
-    return slot + 1;
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (file.empty() || !GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info)) { note = "IES file not found: drawn without it"; return 0; }
+    char stamp[48];
+    snprintf(stamp, sizeof stamp, "|%lu.%lu", (unsigned long)info.ftLastWriteTime.dwHighDateTime, (unsigned long)info.ftLastWriteTime.dwLowDateTime);
+    const std::string name = std::string(CString(file.c_str()).GetAsciiString()) + stamp;
+    for (size_t i = 0; i < g_iesFrame.size(); ++i) if (g_iesFrame[i] == name) return int(i) + 1;
+    if (g_iesFrame.size() >= size_t(kMaxIes)) { note = "more IES profiles than the view takes"; return 0; }
+    if (!g_iesCache.count(name)) {
+        std::ifstream in(file, std::ios::binary);
+        std::stringstream text;
+        text << in.rdbuf();
+        IESFile profile;
+        if (!in || !profile.load(text.str())) { note = "not an IES profile: drawn without it"; return 0; }
+        if (g_iesCache.size() >= 64) g_iesCache.clear();
+        std::vector<float>& picture = g_iesCache[name];
+        picture.resize(size_t(kIesWidth) * kIesHeight);
+        profile.bake(kIesWidth, kIesHeight, 1.0f, picture.data());
+    }
+    g_iesFrame.push_back(name);
+    return int(g_iesFrame.size());
 }
 
 // A Sycles light: its shape from the object, its colour from the cycEmission shader (without one it gives no light).
@@ -6347,8 +6367,9 @@ bool CyclesLight(const Other& o, const CString& type, RenderLight& light, std::s
         const Parameter port(strength.GetSource());
         const Shader node(port.IsValid() ? port.GetParent() : CRef());
         if (IsProgram(node, "CyclesIESTexture") && (light.kind == kRenderPoint || light.kind == kRenderSpot)) {
-            light.ies = IesSlotOf(node, note);
-            if (light.ies > 0) amount = 1.0;
+            double scale = 1.0;
+            light.ies = IesSlotOf(node, note, scale);
+            if (light.ies > 0) amount = scale;
             else if (note.empty()) note = "IES Texture could not be read";
         }
     }
@@ -6426,8 +6447,7 @@ void RenderLights(ViewFrame& frame) {
     static std::string reported;
     std::string text;
     int listed = 0;
-    g_iesChanged = false;
-    g_iesChanged = false;
+    g_iesFrame.clear();
     ForEachLight([&](const Other& o, const Placed* at) {
         if (frame.lights.size() >= size_t(kMaxLights) || !o.object.IsValid() || !IsVisible(o.renderVisibility)) return;
         RenderLight light{};
@@ -6449,9 +6469,12 @@ void RenderLights(ViewFrame& frame) {
                  light.colour[0], light.colour[1], light.colour[2], light.power);
         text += line;
     });
-    if (g_iesChanged) {
+    if (g_iesFrame != g_iesUploaded) {
+        std::vector<float> pictures;
+        for (const std::string& key : g_iesFrame) pictures.insert(pictures.end(), g_iesCache[key].begin(), g_iesCache[key].end());
         std::string error;
-        if (!InteropSetIes(g_iesPictures.data(), int(g_iesSlots.size()), error)) text += "IES profiles: " + error + "\n";
+        if (InteropSetIes(pictures.data(), int(g_iesFrame.size()), error)) g_iesUploaded = g_iesFrame;
+        else text += "IES profiles: " + error + "\n";
     }
     if (listed > kLightsReported) text += std::to_string(listed - kLightsReported) + " more lights\n";
     static int reports = 0;

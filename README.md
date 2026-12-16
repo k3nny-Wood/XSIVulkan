@@ -51,7 +51,7 @@ Close Softimage (or unload the add-on) before rebuilding, because it keeps the D
 **Menu:** a viewport's display mode menu has **Vulkan View Options**: the effects and environment settings, the frame
 rate readout, flipping normal maps and re-reading the scene.
 
-**Frame rate:** Vulkan View Options > **Frame rate on / off** (`Application.XsiVkFrameRate()`) shows in the top left
+**Frame rate:** Vulkan View Options > **Frame rate on / off** (`Application.XsiVkFrameRate()`) shows in the bottom right
 corner of every Vulkan view the redraws per second over the last second, the milliseconds between them, and the time
 the Vulkan view itself took (reading the scene, rendering, Softimage's overlay; smoothed). A view that has nothing new
 to draw does not redraw, so it says "still". Off when Softimage starts.
@@ -193,12 +193,16 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   the scene's lights (matches a Cycles render with one point light); the surroundings' light is the plain diffuse or mirror
   one, a Glossy toon's mirror image is blurred by the cone's width, and in a Mix the toon shape is used for the whole surface
   with the toon's share as the weight.
+- **Procedural resolution** (Effects settings, "Procedural materials"): materials made of procedural nodes (noise, wear, masks, Geometry
+  and Bevel inputs) are painted onto each object's UVs; the side of those pictures is a setting, 1024 by default (it was a fixed 512, which
+  looked soft up close). On the worn box test scene a change of a node value takes about 0.15 s at 512, 0.6 s at 1024, 2.3 s at 2048.
+  A picture inside the node graph that is larger than the setting still sets the size (up to 2048).
 - **IES Texture** (on a Cycles point or spot light): a cycIESTexture wired to the Strength of the light's cycEmission gives the light its
   IES profile. The file is read as Cycles reads it (same parsing, symmetry and angle handling, candela to watts, cubic lookup), baked to a
   256 x 128 picture per profile, and looked up in the light's own space, so a rotated light turns its pattern. Matched against Cycles
   renders (point and spot, a made-up profile that is bright to one side, a light turned about all three axes): within a grey level or two.
   Not followed: a wired Vector or Strength on the IES node (the light's direction and the node's number are used), area lights, and
-  more than 16 different profiles in a scene; an edited file is read again only after a change of its path or Strength.
+  more than 16 different profiles in a scene. The node's Strength is a plain multiplier (any number of changes costs nothing); an edited file is read again.
 - **Ray Portal BSDF**: drawn see-through (like a Transparent shader), as a ray tracer's portal that sends the ray on
   from where it was hit; the Position and Direction it sends the ray on with, and its Color, are not followed (a note says
   so). With them left alone, a plane with a portal shows the same as Cycles.
