@@ -14,6 +14,7 @@ Every Cycles shader node is covered now except AOV Output and Camera Data, which
 - **Shaders:** Metallic (both Fresnel models), Translucent, Sheen (also on the Principled BSDF), Holdout, Toon, Hair and Principled Hair, Ray Portal (drawn see-through), Volume Scatter and Volume Absorption (alone or mixed with Principled Volume).
 - **Displacement:** Vector Displacement in object, tangent and world space.
 - **Hair and ICE strands now read their Cycles material.** Before, they were plain grey.
+- **Hair is lit by the scene's lights.** Area lights light a strand from several points over their surface, and a Principled Hair strand no longer glows with a flat brown fill in a world with no light.
 - **Meshes without UVs** get generated UVs when a procedural material is on them, so Generated and Object coordinates show as in Cycles.
 
 Most of these were checked against Cycles renders of the same scene.
