@@ -193,6 +193,9 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   the scene's lights (matches a Cycles render with one point light); the surroundings' light is the plain diffuse or mirror
   one, a Glossy toon's mirror image is blurred by the cone's width, and in a Mix the toon shape is used for the whole surface
   with the toon's share as the weight.
+- **Ray Portal BSDF**: drawn see-through (like a Transparent shader), as a ray tracer's portal that sends the ray on
+  from where it was hit; the Position and Direction it sends the ray on with, and its Color, are not followed (a note says
+  so). With them left alone, a plane with a portal shows the same as Cycles.
 - **Hair BSDF** (Reflection or Transmission) and **Principled Hair BSDF**: Cycles' own formulas (bsdf_hair.h and the
   Chiang model of bsdf_principled_hair_chiang.h, checked number for number against the Cycles code), lit by the scene's
   lights; the surroundings light the strand as a diffuse surface of its colour. Meant for **hair and ICE strands**, which

@@ -3396,6 +3396,11 @@ bool ReadLeaf(const Shader& shader, VolumeReader& reader, Leaf& leaf, int depth)
     } else if (has("CyclesEmission")) {
         leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.roughness = Fixed(1.0f);
         leaf.emission = times(colour(L"Color"), NumberOf(shader.GetParameter(L"Strength"), 1.0f));
+    } else if (has("CyclesRayPortalBSDF")) {
+        // A portal sends the ray on from its Position along its Direction (a ray tracing trick a viewport cannot follow): drawn as
+        // a see-through surface, which is where the ray goes on when Position is the point hit and Direction is left alone.
+        reader.Once("Ray Portal BSDF: drawn see-through; the position and direction it sends the ray on from are not followed");
+        leaf.clear = true; leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.alpha = Fixed(0.0f); leaf.roughness = Fixed(1.0f);
     } else if (has("CyclesTransparentBSDF")) { leaf.clear = true; leaf.solid = false; leaf.colour = Fixed(0.0f); leaf.alpha = Fixed(0.0f); leaf.roughness = Fixed(1.0f); }
     else if (has("CyclesMetallicBSDF")) {
         leaf.roughness = number(L"Roughness", 0.5f); leaf.metallic = Fixed(1.0f); leaf.specular = 1.0f;
@@ -3509,7 +3514,7 @@ bool ClosureOf(const Shader& surface, MaterialInfo& info, std::string& text) {
     const std::string program = surface.GetProgID().GetAsciiString();
     bool ours = false;
     for (const char* part : {"CyclesMixClosure", "CyclesAddClosure", "CyclesDiffuseBSDF", "CyclesGlossyBSDF", "CyclesEmission", "CyclesTransparentBSDF",
-                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesToonBSDF", "CyclesHairBSDF", "CyclesPrincipledHairBSDF", "CyclesHoldout"})
+                             "CyclesMetallicBSDF", "CyclesTranslucentBSDF", "CyclesSheenBSDF", "CyclesToonBSDF", "CyclesRayPortalBSDF", "CyclesHairBSDF", "CyclesPrincipledHairBSDF", "CyclesHoldout"})
         ours = ours || program.find(part) != std::string::npos;
     if (!ours) return false;
     auto paint = std::make_shared<SurfacePaint>();
