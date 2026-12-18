@@ -257,5 +257,5 @@ float tracedShadow(int i, vec3 p, vec3 n) {
         const float farthest = placed || type == 3 ? length(aim) - lift : 1e30;
         if (farthest > 0.0 && !shadowBlocked(from, normalize(mat3(scene.inverseView) * aim), farthest, fract(chance * 13.7 + float(k) * 0.618034))) seen += 1.0;
     }
-    return all > 0.0 ? seen / all : 1.0;
+    return all > 0.0 ? seen / all : 0.0;   // all of it below the horizon: the surface faces away, whatever its normal map says
 }

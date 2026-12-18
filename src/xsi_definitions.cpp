@@ -345,7 +345,7 @@ PLUGIN_EXPORT CStatus XsiVkEffects_Define(CRef& in_context) {
     flag(L"LightCulling", L"Light culling", true);
     real(L"LightCutoff", L"Left out below (share of white)", 0.001, 0.0001, 0.05);
     flag(L"Shadows", L"Shadows", true);
-    whole(L"ShadowLights", L"Lights casting shadows", 3, 0, 8);
+    whole(L"ShadowLights", L"Lights casting shadows (maps: 8 at most)", 3, 0, 64);
     real(L"ShadowSoftness", L"Softness", 2.0, 0.0, 16.0);
     real(L"ShadowStrength", L"Strength", 1.0, 0.0, 1.0);
     flag(L"RayShadows", L"Shadows by rays instead of shadow maps", false);

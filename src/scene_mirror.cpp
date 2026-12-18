@@ -2187,10 +2187,11 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         Layering m;
         const Parameter blend = normal && wired ? NormalColorOf(p.GetSource(), 0) : p;
         const bool layered = wired && (tinted || normal || (name == "Roughness" && kind != CyclesSubsurface)) && LayeringOf(blend, m);
-        const bool mix = !layered && wired && (tinted || name == "Roughness" || name == "Metallic") && NeedsNodes(p);
+        const bool glows = name == "EmissionColor", seeThrough = name == "Alpha";
+        const bool mix = !layered && wired && (tinted || name == "Roughness" || name == "Metallic" || glows || seeThrough) && NeedsNodes(p);
         if (layered) LayerOf(m, tinted ? LayerKind::Colour : normal ? LayerKind::Normal : LayerKind::Number, name, info, layers, map,
                              tinted ? info.textureB : normal ? info.normalB : info.roughnessB, text);
-        else if (mix) MixOf(shader, p, tinted, map, mixed, text);
+        else if (mix) MixOf(shader, p, tinted || glows, map, mixed, text);
         else if (wired && (tinted || name == "Roughness" || name == "Metallic" || normal || name == "EmissionColor")) {
             CRef clipRef;
             std::string loaded;
@@ -2216,7 +2217,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
             if (ImageNodeOf(p.GetSource(), 0, node, clipRef)) {
                 float tile[4];
                 TilingOf(node, tile, text);
-                TakeTiling(info.tile, layers.tiled, tile, name, text);
+                if (!seeThrough || !Untiled(tile)) TakeTiling(info.tile, layers.tiled, tile, name, text);   // (a plain mask leaves the other pictures their tiling)
             }
         }
         auto colour = [&](float out[3]) {
@@ -2252,6 +2253,7 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         else if (name == "Transmission" || name == "TransmissionWeight") info.transmission = value();
         else if (name == "Emission" || name == "EmissionColor") {
             if (map) { info.emissiveMap = map; emitted[0] = emitted[1] = emitted[2] = 1.0f; }   // a picture gives the colour; the strength still scales it
+            else if (mix) std::memcpy(emitted, mixed, sizeof emitted);
             else colour(emitted);
         }
         else if (name == "EmissionStrength") strength = value();
@@ -2264,7 +2266,8 @@ void CyclesOf(const Shader& shader, CyclesKind kind, MaterialInfo& info, std::st
         else if (name == "SheenTint") { if (!wired) colour(info.sheenTint); }
         else if (name == "Anisotropic") info.anisotropy = (std::min)((std::max)(value(), 0.0f), 1.0f);
         else if (name == "AnisotropicRotation") info.anisotropyRotation = value();
-        else if (name == "Alpha" && !wired) { info.alpha = (std::min)((std::max)(value(), 0.0f), 1.0f); if (info.alpha < 0.999f) info.alphaMode = 2; }   // Cycles blends by alpha
+        else if (seeThrough && mix && map) { info.alphaMap = map; info.alphaGrey = true; info.alphaMode = 2; }   // a picture faded or combined by Mix nodes
+        else if (seeThrough && (mix || !wired)) { info.alpha = (std::min)((std::max)(mix ? mixed[0] : value(), 0.0f), 1.0f); if (info.alpha < 0.999f) info.alphaMode = 2; }   // Cycles blends by alpha
     }
     if (principled || kind == CyclesGlass) {   // how much a dielectric reflects follows its index of refraction
         const float ior = (std::max)(info.ior, 1.0f), at = (ior - 1.0f) / (ior + 1.0f);
@@ -2355,6 +2358,10 @@ struct VolumeReader {
         const std::string program = shader.GetProgID().GetAsciiString();
         if (program.find("CyclesObjectInfo") != std::string::npos) return ObjectValue(name);
         if (program.find("CyclesGeometry") != std::string::npos) return GeometryValue(name);
+        if (program.find("CyclesUVMap") != std::string::npos) {   // a named UV set: read on the mesh's points like a colour set
+            const std::string set = TextOf(shader.GetParameter(L"Attribute"), "");
+            if (!set.empty()) return OwnValue(("uv:" + set).c_str(), "vector");
+        }
         const int node = NodeOf(shader);
         if (node < 0) return in;
         in.node = node;
@@ -3892,6 +3899,24 @@ void OwnValues(const Entry& e, const std::string& what, const std::vector<float>
         return;
     }
     if (what == "island") { each(Islands(e, nodes, indices)); return; }
+    if (what.compare(0, 3, "uv:") == 0) {   // a UV Map node's own UV set (u, v, 0), in node order like the colour sets
+        std::fill(out.begin(), out.end(), 0.0f);
+        const std::string name = what.substr(3);
+        const CRefArray sets = acc.GetUVs();
+        for (LONG s = 0; s < sets.GetCount(); ++s) {
+            const ClusterProperty set(sets[s]);
+            if (name != set.GetName().GetAsciiString()) continue;
+            CFloatArray values;
+            CBitArray flags;
+            set.GetValues(values, flags);
+            const LONG width = set.GetValueSize();
+            if (width < 2 || values.GetCount() < LONG(nodes) * width) break;
+            for (size_t n = 0; n < nodes; ++n) { out[n * 4] = values[LONG(n * width)]; out[n * 4 + 1] = values[LONG(n * width + 1)]; }
+            return;
+        }
+        ReportOnce(std::string(e.object.GetName().GetAsciiString()) + " has no UV set named " + name + ": a UV Map node reads 0");
+        return;
+    }
     MATH::CMatrix4 m = e.object.GetKinematics().GetGlobal().GetTransform().GetMatrix4();
     if (what.size() == 2 && (what[0] == 'm' || what[0] == 'i') && what[1] >= '0' && what[1] <= '3') {   // a row of the object's matrix (or its inverse)
         MATH::CMatrix4 turn = m;
@@ -4142,6 +4167,34 @@ const MaterialInfo& MaterialOf(const Material& material) {
     return found;
 }
 
+// The UV sets the Cycles UV Map nodes behind a shader name (an empty name is the material's own UVs).
+void UvMapNames(const CRef& source, int depth, std::set<std::wstring>& names, std::set<ULONG>& seen) {
+    const Shader shader = ShaderBehind(source);
+    if (!shader.IsValid() || depth > 24 || !seen.insert(ULONG(shader.GetObjectID())).second) return;
+    if (IsProgram(shader, "CyclesUVMap")) {
+        const Parameter set = shader.GetParameter(L"Attribute");
+        names.insert(set.IsValid() ? std::wstring(CString(set.GetValue()).GetWideString()) : std::wstring());
+        return;
+    }
+    CParameterRefArray& params = shader.GetParameters();
+    for (LONG i = 0; i < params.GetCount(); ++i) {
+        const CRef from = Parameter(params[i]).GetSource();
+        if (from.IsValid()) UvMapNames(from, depth + 1, names, seen);
+    }
+}
+
+// The UVs a material's pictures lie on: its current UV set, or the one set all its UV Map nodes name. (Painted per object,
+// each UV Map node reads its own set while painting, on the material's UVs.)
+void TakeUvSet(const Material& material, const Shader& surface, MaterialInfo& info) {
+    const ClusterProperty set = material.GetCurrentUV();
+    if (set.IsValid()) info.uvName = set.GetName().GetWideString();
+    if (info.paint && info.paint->deep) return;
+    std::set<std::wstring> names;
+    std::set<ULONG> seen;
+    UvMapNames(surface.GetRef(), 0, names, seen);
+    if (names.size() == 1 && !names.begin()->empty()) info.uvName = *names.begin();
+}
+
 const MaterialInfo& MaterialOfBase(const Material& material) {
     const uint32_t id = uint32_t(material.GetObjectID());
     const auto known = g_materials.find(id);
@@ -4154,16 +4207,14 @@ const MaterialInfo& MaterialOfBase(const Material& material) {
     const std::string program = surface.IsValid() ? surface.GetProgID().GetAsciiString() : "";
     const CyclesKind kind = CyclesKindOf(program);
     if (surface.IsValid() && ClosureOf(surface, info, image)) {
-        const ClusterProperty set = material.GetCurrentUV();
-        if (set.IsValid()) info.uvName = set.GetName().GetWideString();
+        TakeUvSet(material, surface, info);
         if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) Report(std::string("material ") + material.GetName().GetAsciiString() + image + "\n", true);
         SayWarnings(material);
         return g_materials[id] = info;
     }
     if (kind != CyclesNone) {
         CyclesOf(surface, kind, info, image);
-        const ClusterProperty set = material.GetCurrentUV();
-        if (set.IsValid()) info.uvName = set.GetName().GetWideString();
+        TakeUvSet(material, surface, info);
         if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
             char values[360];
             snprintf(values, sizeof values, ": Cycles %s colour %.2f %.2f %.2f roughness %.2f metallic %.2f ior %.2f transmission %.2f subsurface %.3f radius %.3f %.3f %.3f emission %.2f %.2f %.2f", kCyclesNames[kind],
@@ -4176,8 +4227,7 @@ const MaterialInfo& MaterialOfBase(const Material& material) {
     }
     if (surface.IsValid() && std::string(surface.GetProgID().GetAsciiString()).find("XsiVkPBR") != std::string::npos) {
         PbrOf(material, surface, info, image);
-        const ClusterProperty set = material.GetCurrentUV();
-        if (set.IsValid()) info.uvName = set.GetName().GetWideString();
+        TakeUvSet(material, surface, info);
         if (g_reportedMaterials.size() < 40 && g_reportedMaterials.insert(id).second) {
             char values[320];
             snprintf(values, sizeof values, ": PBR albedo %.2f %.2f %.2f roughness %.2f metallic %.2f depth %.3f emission %.3f %.3f %.3f ior %.2f specular bias %.2f transmission %.2f", info.color[0], info.color[1], info.color[2], info.roughness, info.metallic, info.heightScale,

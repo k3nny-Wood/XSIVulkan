@@ -90,7 +90,8 @@ XsiVulkan mode.
   Blended surfaces cast a shadow in proportion to their alpha, ray traced reflections
   see through them; bounce light still sees masked and blended meshes as solid. A Cycles Principled BSDF blends when its Alpha is under 1, or when an image is wired to Alpha: the
   picture's alpha channel through its Alpha output, its grey through its Color output (so a picture of its own makes
-  the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output).
+  the surface transparent, and so does the albedo picture's own alpha when it is wired from the Alpha output). Mix, Invert,
+  Bright/Contrast and curve nodes between a picture and Alpha (or the emission colour) are worked out, so a Multiply fades a mask.
   Not yet: volume attenuation, texture transforms. Note: Softimage leaves a new colour input at black, so set Albedo yourself; a black Specular color counts
   as white.
 - **Displacement** has two modes (the node's **Displacement** setting). **0, parallax** (the default) shifts texture
@@ -141,6 +142,8 @@ of Sycles 2.1 and the renamed ones of 2.4 are both read.
   picture split by a **Separate Color** node for roughness or metallic (glTF's packed picture).
 - **Tiling:** a **cycMapping** on an image's Vector, fed by the UVs (cycTextureCoordinate's UV output or cycUVMap),
   tiles and shifts the picture (Scale and Location; types Point and Texture).
+- **UV sets:** a **cycUVMap** reads the UV set its Attribute names, also inside mixed and node-painted materials, so a
+  mask or decal can lie on a second UV set. A name the mesh does not have reads 0 (said in the script log).
 - **Blending two textures with a mask:** see [below](#blending-two-tiling-textures-with-a-mask).
 - **Procedural textures and shader mixes:** Noise, Voronoi, Gradient, Checker, Brick, Wave and Magic textures, ColorRamp
   and Math nodes, a turned **cycMapping**, and Mix Closure and Add Closure of Principled, Diffuse, Glossy, Glass,
@@ -333,7 +336,7 @@ ground shadow and shadows by rays.
   points spread over the light, placed differently from pixel to pixel and from frame to frame, so refinement and
   temporal anti-aliasing average them into a smooth soft edge; without either, a soft edge is grainy. Rays stop at
   the first thing in the way. Alpha masked surfaces are cut out as in the maps, alpha blended ones let their share of
-  the light through (on average), and Cycles glass casts a full shadow. These lights draw no maps,
+  the light through (on average), and Cycles glass casts a full shadow. Up to 64 lights may cast shadows this way (**Lights casting shadows**; maps stop at eight). These lights draw no maps,
   so a point light costs no more than another, and get no contact shadows (the rays find those). The ground
   shadow and volumes trace them too (one ray per light at each step through a volume). Off by default: a still
   scene's maps are kept and cost nothing while the camera orbits, whereas the rays cost every frame (about one ray per
